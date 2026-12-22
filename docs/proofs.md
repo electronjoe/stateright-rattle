@@ -9,8 +9,9 @@ trace, and a checker says whether it is right. Rattle proves for each public fun
 | `sr_kernel` | `kernel/` | Invariants, traces, "eventually" and "can always recover" on finite graphs |
 | `sr_kernel_word` | `kernel/word/` | Temporal logic and fairness on a lasso |
 | `sr_kernel_fair` | `kernel/fair/` | Absence of fair paths, for weak and strong fairness |
+| `sr_kernel_ltl` | `kernel/ltl/` | Any formula of linear temporal logic on every fair path |
 
-Check them with `tools/prove.sh //kernel:sr_kernel //kernel/word:sr_kernel_word //kernel/fair:sr_kernel_fair`.
+Check them with `tools/prove.sh //kernel/...`.
 The claims themselves are short. Read `specs/Claims.antt` of a crate and the `ensures` clauses in its
 `src/lib.rt`. `specs/Parts.antt`, `lemmas/` and `proofs/` can be skipped, since the compiler checks them.
 
@@ -83,23 +84,43 @@ where `Missing::Cycle` becomes any number that isn't a class.
 | `no_fair_run` | `sound` | No infinite path from a root is fair to every class. |
 | `leads_to` | `sound` | On every fair path from a root, `trigger` is followed by `goal`. |
 
-A generalized Büchi condition is a weak class that is always enabled, so `no_fair_run` also shows that a
-product automaton has no accepting run.
+### `sr_kernel_ltl`
+
+A `Problem` is a table of rows with its `root`, a graph with roots, the truth of each atom by state and slot,
+and classes of actions. `AllSatisfy` says that every infinite path from a root that is fair to every class
+satisfies the formula at position 0 (`Meets`).
+
+| Function | Clause | Meaning of `true` |
+|---|---|---|
+| `verified` | `spells` | Row `root` does spell a formula. |
+| | `sound` | Every fair path from a root satisfies the formula that row `root` spells. |
+
+No tableau has to be trusted, because the kernel defines a product of its own and checks the certificate against
+it. A node is a state with a guess: one bit for each row whose truth at the next position matters, which are the
+operand of each next, and each until and release. A step of the graph and a guess for its target determine the
+truth of all rows at its source. The certificate has a set of nodes that contains every violating path after
+its first step, and rounds as in `sr_kernel_fair`. An until that is true and a release that is false act as
+weak classes, which their second operand fulfils.
+
+`tests/kernel_ltl/src/search.rt` builds such certificates with the search of `stateright/`.
 
 ## How to read them
 
 - *Only one direction.* `false` and `None` promise nothing. A checker may refuse a correct verdict, for
   example if its certificate is malformed. Only `satisfies`, `weakly_fair` and `strongly_fair` decide.
-- *Infinite paths.* `eventually`, `no_fair_run` and `leads_to` speak of infinite paths only. A state without
-  successors ends every path into it, so a behavior that stops there would go unnoticed. Callers have to
-  complete the graph first, and `complete` checks that they did.
+- *Infinite paths.* `eventually`, `no_fair_run`, `leads_to` and `verified` speak of infinite paths only. A state
+  without successors ends every path into it, so a behavior that stops there would go unnoticed. Callers have
+  to complete the graph first, and `complete` checks that they did.
 - *No classical axiom.* `Often` ("infinitely often") and `LeadsTo` are stated as "it isn't the case that it
   never happens after `i`". A classical reader can take that for "it happens at some `j ≥ i`". Nothing here
-  computes such a `j`.
+  computes such a `j`. For the same reason `Meets` of `sr_kernel_ltl` states or, until and release by double
+  negation, while `Truth` of `sr_kernel_word` states them directly. `same_meaning` in
+  `kernel/ltl/lemmas/Meaning.antt` proves that the two agree if the law of excluded middle holds.
 - *Extreme values.* `s >= usize::MAX` can't be an index, and ranks are below `usize::MAX`, so nothing
   overflows. `#![total]` makes the compiler check that no function panics or loops forever.
 - *Time.* Each check is linear in the graph and its certificate. `unfair` is linear for each level, and
-  `satisfies` for each row of the table.
+  `satisfies` for each row of the table. `verified` tries every guess on every edge, so a round takes time in
+  proportion to edges × rows × 2^aims. Its caller has to limit the aims.
 
 ## What is trusted
 
@@ -109,16 +130,14 @@ product automaton has no accepting run.
 - The caller. A checker can't know whether `out`, the roots and the sets describe the user's model.
   `certify/` builds them from the client's rows, adds the stutters, translates the protocol's operators to
   the kernel's and matches the shapes above. That code isn't proved to be right.
-- The search itself, for verdicts that aren't certified. For "Verified" of any other linear formula, the kernel could
-  show that the product automaton has no accepting run, but nobody has proved that the tableau accepts every word
-  that violates the formula.
+- The search itself, for verdicts that aren't certified.
 - Everything outside `kernel/`. The compiler proves only that this code is memory-safe. It could still panic, run
   forever or give a wrong answer.
 
 ## Planted bugs
 
 A theorem can be true and say nothing. So `tools/mutants.py` plants one bug at a time in a checker and
-builds its crate. The build must refuse each one, and on 22 December 2026 it refused all 51:
+builds its crate. The build must refuse each one, and on 22 December 2026 it refused all 73:
 
 - `sr_kernel` (22): invariant skips the predicate, invariant skips the certificate, closed skips the roots,
   closed skips the edges, reaches skips the root, a trace may jump, a trace may end elsewhere, complete allows
@@ -136,26 +155,26 @@ builds its crate. The build must refuse each one, and on 22 December 2026 it ref
   component without a class may have edges, an edge within a component may take the class, a missing class
   permits every edge, pending may lack a trigger, a path may leave pending, leads_to skips the certificate,
   leads_to skips the closed set.
+- `sr_kernel_ltl` (22): the root may be missing, the table isn't checked, starts may lack a root, the live set
+  may stay open, rounds aren't checked, nodes may be left over, a row may refer to itself, an until may take
+  any aim, a guess is always false, a start is one where the formula holds, what live nodes lead to may be
+  dead, a component may rise, a component may have edges without a reason, a weak class may be disabled, the
+  class may be taken, an until may be fulfilled, a true release may be blamed, until ignores its first
+  operand, release ends without its second operand, next reads the present, guesses share a code, strong
+  classes pass no states on.
 
 ## Roadmap
 
 The most valuable first.
 
-1. **Soundness of the tableau.** Goal: if a word violates formula `f`, then the product of its path with the
-   tableau of `¬f` has a run that satisfies every until class. With `no_fair_run` this proves "Verified" for
-   every formula. Check the finished product instead of verifying its construction. For each node (a state
-   and a set `O` of obligations) and each edge below it, the checker recomputes the expansion of `O` by the
-   edge's letter, and tests that each branch has a product edge whose target holds the branch's obligations
-   and whose `taken` bits are right. Lemmas:
-   - *One step*, by induction over the work list of `expand`: if all of `O` are true at position `i`, then
-     some branch has all its `next` obligations true at `i + 1`, and postpones an until only if its right
-     side is false at `i`. The two branches of an until are `until_step` in `kernel/word/lemmas/Words.antt`,
-     and those of a release are its dual.
-   - *Run*: iterate it from the initial node. A choice of branch needs `Truth` at `i`, which is undecidable,
-     so the run is a relation and not a function. `Sketch` in `kernel/fair/lemmas/Peeling.antt` is such a
-     relation, and `peeled_dooms` is already stated for it.
-   - *Acceptance*: if an until is postponed from `i` on, then its right side is never true from `i` on, so the
-     until is false at `i`, although it is an obligation there.
+1. **Certify every "Verified" of a linear formula.** The proof is done (`verified`), but `certify/` doesn't use it
+   yet. It has to build a `Problem` and its `Certificate`, as `tests/kernel_ltl/src/search.rt` does, and to
+   leave formulas with many aims uncertified, since the product has 2^aims nodes for each state. To avoid that
+   limit, check a certificate over the sets of obligations of the engine's own tableau. The missing step is by
+   induction over the work list of `expand`: if all obligations are true at position `i`, then some branch has
+   all its `next` obligations true at `i + 1`, and it postpones an until only if the right side is false at `i`.
+   `settle` in `kernel/ltl/lemmas/Settling.antt` handles the rest, since it speaks of positions whose node
+   nobody can compute.
 2. **Terminal states.** Prove the completion that adds a self-loop to each state without successors: the
    infinite paths of the completed graph are exactly the infinite paths of the original and the finite ones
    that end in a terminal state, with the last state repeated. Then "Verified" can speak of the client's own
@@ -183,5 +202,5 @@ The most valuable first.
    and each result follows from the specification. Negative answers need a proof of the search itself.
 9. **Branching time.** No `ctlstar` verdict is certified yet. For CTL, a certificate is a set of states for each
    subformula. E f until g needs a rank that some edge lowers, as in `recovers`, and A f until g one that every
-   edge lowers, as in `eventually`. The complement of each is checked in the same way. For CTL\*, each quantifier
-   becomes a linear question from every state, so it waits for item 1.
+   edge lowers, as in `eventually`. The complement of each is checked in the same way. For CTL\*, each
+   quantifier becomes a linear question from every state, and `verified` answers one for a set of roots.
