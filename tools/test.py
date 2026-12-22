@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Builds and runs the test programs: every folder of tests/ with a BUILD.bazel, or those named.
+
+A test is a program that exits with 0. It runs as a child of its own, so a panic fails only that one.
+"""
+
+import concurrent.futures
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build
+
+ROOT = build.ROOT
+
+
+def main():
+    wanted = [Path(t).resolve() for t in sys.argv[1:]]
+    all_crates = build.crates()
+    names = [
+        n for n, (d, prog, _) in all_crates.items()
+        if prog and (d in wanted if wanted else (ROOT / "tests") in d.parents)
+    ]
+
+    def one(name):
+        out = ROOT / "bin" / name.replace("_", "-")
+        code, text = build.build(all_crates, name, False, out)
+        if code:
+            return name, "does not build", text, 0
+        start = time.time()
+        try:
+            done = subprocess.run([out], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return name, "timed out", "", 120
+        status = "ok" if done.returncode == 0 else f"failed with {done.returncode}"
+        return name, status, done.stdout + done.stderr, time.time() - start
+
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        for name, status, text, seconds in pool.map(one, names):
+            print(f"{status:16} {name} ({seconds:.1f} s)")
+            if status != "ok":
+                failed += 1
+                print(text[-4000:])
+    print(f"{len(names) - failed} passed, {failed} failed")
+    sys.exit(1 if failed or not names else 0)
+
+
+if __name__ == "__main__":
+    main()

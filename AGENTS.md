@@ -20,3 +20,17 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
   without recording it in `docs/proofs.md` with the reason.
 - `stateright/1` has to stay compatible with the unmodified 0.4.0 clients.
 - Keep credits: ported algorithms name their origin, and `NOTICE` lists licenses.
+
+## Layout
+
+| Folder | Crate | Contents |
+|---|---|---|
+| `json/` | `sr_json` | JSON reader and writer |
+| `kernel/` | `sr_kernel` | Proved checkers of certificates and traces |
+| `stateright/` | `stateright` | `Model`, exact graphs, temporal logic |
+| `checker/` | `sr_checker` | The classic fingerprinting checkers |
+| `semantics/` | `sr_semantics` | Consistency testers and history checkers |
+| `actors/` | `sr_actors` | Actor models, networks, registers |
+| `protocol/`, `backend/` | `sr_protocol`, `sr_engine` | `stateright/1` and the TL backend |
+| `engine*/`, `history/` | programs | The executables |
+| `tests/*/` | programs | Tests: a program that exits with 0. Run `tools/test.py` |
