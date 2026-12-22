@@ -19,6 +19,7 @@ pub use formula::{
     weak,
 };
 pub use host::{Hop, Model, Options, Report, Stats, Trace, Verdict};
+pub use sr_both::Options as Comparison;
 pub use sr_protocol::Budget;
 
 /// Which engine answers.
@@ -26,6 +27,10 @@ pub use sr_protocol::Budget;
 pub enum Backend {
     /// The exact engine of Stateright-TL.
     Tl,
+    /// The fingerprinting checker of Stateright. It answers fewer temporal queries.
+    Upstream,
+    /// Both, with an error if they disagree.
+    Both,
 }
 
 impl Backend {
@@ -33,6 +38,8 @@ impl Backend {
     pub fn parse(name: &str) -> Option<Backend> {
         match name {
             "stateright-tl" => Some(Backend::Tl),
+            "stateright" => Some(Backend::Upstream),
+            "both" => Some(Backend::Both),
             _ => None,
         }
     }

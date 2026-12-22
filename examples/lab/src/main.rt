@@ -259,6 +259,7 @@ fn run(lesson: &'static str, backend: Backend, arg: i64, mode: Mode) -> Result<(
     let mut options = Options::new();
     options.backend = backend;
     options.mode = mode;
+    options.comparison = Comparison::from_env();
     let report = model.check(&properties, &options)?;
     let Some(g) = report.complete else {
         return Err("the graph is incomplete".to_string());

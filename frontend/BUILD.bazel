@@ -4,6 +4,8 @@ rattle_library(
     name = "sr_frontend",
     deps = [
         "//backend:sr_engine",
+        "//backend-both:sr_both",
+        "//backend-upstream:sr_upstream",
         "//json:sr_json",
         "//protocol:sr_protocol",
         "@rattle//library/std",

@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 use crate::formula::{Expr, Property};
 use crate::plan::Plan;
-use crate::{Backend, Mode};
+use crate::{Backend, Comparison, Mode};
 use sr_json::Value;
 use sr_protocol::{Action, Budget, Kind, Peer, Request, Row};
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ pub struct Options {
     pub backend: Backend,
     pub mode: Mode,
     pub limits: Budget,
+    /// Recording and replay, for `Backend::Both`.
+    pub comparison: Comparison,
 }
 
 impl Options {
@@ -34,6 +36,7 @@ impl Options {
                 product_nodes: None,
                 product_edges: None,
             },
+            comparison: Comparison::none(),
         }
     }
 }
@@ -269,6 +272,8 @@ impl<S: Clone + Eq + Hash> Model<S> {
         request.validate()?;
         let report = match options.backend {
             Backend::Tl => sr_engine::run(&request, &mut host)?,
+            Backend::Upstream => sr_upstream::run(&request, &mut host)?,
+            Backend::Both => sr_both::run(&request, &mut host, &options.comparison)?,
         };
         let complete = match report.get("complete") {
             None => None,
