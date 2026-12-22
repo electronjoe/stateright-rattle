@@ -1,0 +1,141 @@
+-- What the parts of the checker promise each other. No public clause uses these.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel.specs.Claims use Edge
+from Rattle.sr_kernel_fair.types use Class
+from Rattle.sr_kernel_ltl.specs.Claims use letter
+from Rattle.sr_kernel_ltl.types use Certificate, Problem, Round
+from Rattle.sr_kernel_word.specs.Parts use bit
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, false, length, ltb, not, true, ⊤, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+-- The table
+
+abbrev pub row : List Op → ℕ → Op
+row table r = get_or table r (Op.Const false)
+
+abbrev pub Aims_at : Certificate → (r aim : ℕ) → Type 0
+Aims_at certificate r aim =
+    (get_or certificate.place r 0 < length certificate.aims)
+    × (get_or certificate.aims (get_or certificate.place r 0) 0 ≡ aim)
+
+abbrev pub Fits : Certificate → ℕ → Op → Type 0
+Fits certificate r (Op.Const _) = ⊤
+Fits certificate r (Op.Atom _) = ⊤
+Fits certificate r (Op.Not f) = f < r
+Fits certificate r (Op.And f g) = (f < r) × (g < r)
+Fits certificate r (Op.Or f g) = (f < r) × (g < r)
+Fits certificate r (Op.Next f) = (f < r) × Aims_at certificate r f
+Fits certificate r (Op.Until f g) = (f < r) × (g < r) × Aims_at certificate r r
+Fits certificate r (Op.Release f g) = (f < r) × (g < r) × Aims_at certificate r r
+
+-- The truth of rows at a position, from the letter that is read there and the guess about the next one
+
+abbrev pub value_of : Op → (values : List Bool) → (after : Bool) → (atom : ℕ → Bool) → Bool
+value_of (Op.Const value) vals after atom = value
+value_of (Op.Atom a) vals after atom = atom a
+value_of (Op.Not f) vals after atom = not (bit vals f)
+value_of (Op.And f g) vals after atom = bit vals f && bit vals g
+value_of (Op.Or f g) vals after atom = bit vals f || bit vals g
+value_of (Op.Next f) vals after atom = after
+value_of (Op.Until f g) vals after atom = bit vals g || (bit vals f && after)
+value_of (Op.Release f g) vals after atom = bit vals g && (bit vals f || after)
+
+-- The first `n` rows.
+abbrev pub values : Problem → Certificate → (s k : ℕ) → (guess : List Bool) → (n : ℕ) → List Bool
+values problem certificate s k guess zero = []
+values problem certificate s k guess (suc n) =
+    values problem certificate s k guess n
+    ++ [ value_of (row problem.table n) (values problem certificate s k guess n)
+        (bit guess (get_or certificate.place n 0)) (letter problem.atoms s k) ]
+
+abbrev pub all_values : Problem → Certificate → (s k : ℕ) → (guess : List Bool) → List Bool
+all_values problem certificate s k guess = values problem certificate s k guess (length problem.table)
+
+-- The codes of guesses
+
+abbrev pub shift : ℕ → Bool → ℕ
+shift code bit = cond (ltb code 1048576) (code + code + cond bit 1 0) code
+
+abbrev pub code : List Bool → ℕ → ℕ
+code [] start = start
+code (b ∷ bits) start = code bits (shift start b)
+
+abbrev pub source : (aims : List ℕ) → (values : List Bool) → ℕ → ℕ
+source [] vals start = start
+source (aim ∷ aims) vals start = source aims vals (shift start (bit vals aim))
+
+-- Edges between nodes. A node is a state and the code of a guess.
+
+abbrev pub In_set : List (List Bool) → (s e : ℕ) → Type 0
+In_set live s e = bit (get_or live s []) e ≡ true
+
+abbrev pub component : Round → (s e : ℕ) → ℕ
+component round s e = get_or (get_or round.component s []) e 0
+
+-- Row `r` waits for its second operand.
+abbrev pub Open : Op → (r : ℕ) → (values : List Bool) → Type 0
+Open (Op.Const _) r vals = ⊥
+Open (Op.Atom _) r vals = ⊥
+Open (Op.Not _) r vals = ⊥
+Open (Op.And _ _) r vals = ⊥
+Open (Op.Or _ _) r vals = ⊥
+Open (Op.Next _) r vals = ⊥
+Open (Op.Until f g) r vals = (bit vals r ≡ true) × (bit vals g ≡ false)
+Open (Op.Release f g) r vals = (bit vals r ≡ false) × (bit vals g ≡ true)
+
+abbrev pub Idle : Class → (s k : ℕ) → Type 0
+Idle class s k = ((class.strong ≡ true) ⊎ (bit class.enabled s ≡ true)) × (bit (get_or class.taken s []) k ≡ false)
+
+abbrev pub Held : Problem → (blamed : ℕ) → (values : List Bool) → (s k : ℕ) → Type 0
+Held problem blamed vals s k =
+    ((class : Class) × (get_elem? problem.classes blamed ≡ Some class) × Idle class s k)
+    ⊎ ((length problem.classes ≤ blamed)
+        × (blamed - length problem.classes < length problem.table)
+        × Open (row problem.table (blamed - length problem.classes)) (blamed - length problem.classes) vals)
+
+abbrev pub Falls : Problem → Round → (values : List Bool) → (s k from t to : ℕ) → Type 0
+Falls problem round vals s k from t to =
+    (component round t to < component round s from)
+    ⊎ ((component round t to ≡ component round s from)
+        × Held problem (get_or round.blames (component round s from) 0) vals s k)
+
+abbrev pub Closes : (root : ℕ) → (starts : List Bool) → (live : List (List Bool)) → (values : List Bool)
+    → (s from t to : ℕ) → Type 0
+Closes root starts live vals s from t to =
+    ((bit starts s ≡ true) → (bit vals root ≡ false) → In_set live t to)
+    × (In_set live s from → In_set live t to)
+
+abbrev pub Goes_well : Problem → Certificate → (live : List (List Bool)) → (closing : Bool) → Round
+    → (s k t : ℕ) → (guess : List Bool) → Type 0
+Goes_well problem certificate live closing round s k t guess =
+    ((closing ≡ true) → Closes problem.root certificate.starts live
+        (all_values problem certificate s k guess) s
+        (source certificate.aims (all_values problem certificate s k guess) 0) t (code guess 0))
+    × ((closing ≡ false)
+        → In_set live s (source certificate.aims (all_values problem certificate s k guess) 0)
+        → In_set live t (code guess 0)
+        → Falls problem round (all_values problem certificate s k guess) s k
+            (source certificate.aims (all_values problem certificate s k guess) 0) t (code guess 0))
+
+abbrev pub All_go_well : Problem → Certificate → (live : List (List Bool)) → (closing : Bool) → Round → Type 0
+All_go_well problem certificate live closing round = (s k t : ℕ) → Edge problem.out s k t
+    → (guess : List Bool) → length guess ≡ length certificate.aims
+    → Goes_well problem certificate live closing round s k t guess
+
+-- Rounds
+
+abbrev pub Goes_on : List Class → Round → (s e : ℕ) → Type 0
+Goes_on classes round s e = (class : Class)
+    × (get_elem? classes (get_or round.blames (component round s e) 0) ≡ Some class)
+    × (class.strong ≡ true) × (bit class.enabled s ≡ false)
+
+abbrev pub Settles : Problem → Certificate → List Round → (live : List (List Bool)) → Type 0
+Settles problem certificate [] live = (s e : ℕ) → ¬ In_set live s e
+Settles problem certificate (round ∷ rounds) live = (next : List (List Bool))
+    × All_go_well problem certificate live false round
+    × ((s e : ℕ) → In_set live s e → Goes_on problem.classes round s e → In_set next s e)
+    × Settles problem certificate rounds next

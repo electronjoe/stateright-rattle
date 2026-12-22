@@ -1,0 +1,158 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.sr_kernel.specs.Claims use Among, Edge
+from Rattle.sr_kernel_fair.specs.Lemmas.Peeling use inside, same_class
+from Rattle.sr_kernel_ltl.crate.needs use
+    all_edges-returns-goal, all_guesses-returns-goal, edges_from-returns-goal, goes_on-returns-goal,
+    rest-loop-next-preserved-goal, rest_of-loop-next-preserved-goal, verified-returns-clause-sound-goal,
+    verified-returns-clause-spells-goal
+from Rattle.sr_kernel_ltl.specs use
+    Fits, Formula, Goes_on, Goes_well, In_set, Settles, Spells, bit, component, row
+from Rattle.sr_kernel_ltl.specs.Lemmas.Rows use Named, all_named, name
+from Rattle.sr_kernel_ltl.specs.Lemmas.Verdict use verifies
+from Rattle.sr_kernel_word.specs.Lemmas.Words use length_more, one_more
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, inl, inr, length, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.List use append-nil, append_assoc
+from std.Path use subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+pub verified-returns-clause-spells {𝓁} : verified-returns-clause-spells-goal {𝓁}
+verified-returns-clause-spells known is =
+    spelled (all_named known.args.problem.now.table known.args.certificate.now fits
+        (length known.args.problem.now.table) omega)
+  where
+    fits : (r : ℕ) → r < length known.args.problem.now.table
+        → Fits known.args.certificate.now r (row known.args.problem.now.table r)
+    fits = grind_qf
+    small : known.args.problem.now.root < length known.args.problem.now.table
+    small = grind_qf
+    spelled : (names : List Formula) × (length names ≡ length known.args.problem.now.table)
+              × Named known.args.problem.now.table names
+        → (formula : Formula) × Spells known.args.problem.now.table known.args.problem.now.root formula
+    spelled (names, long, named) =
+        (name names known.args.problem.now.root,
+          named known.args.problem.now.root (omega only (long, small)))
+
+pub verified-returns-clause-sound {𝓁} : verified-returns-clause-sound-goal {𝓁}
+verified-returns-clause-sound known is =
+    verifies known.args.problem.now known.args.certificate.now
+      (record { component = known.new.result; blames = known.new-2.result; })
+      grind_qf grind_qf grind_qf grind_qf grind_qf grind_qf
+
+pub all_edges-returns {𝓁} : all_edges-returns-goal {𝓁}
+all_edges-returns known _ s k t at =
+    known.loop-s.invariant s (omega (in_graph known.args.problem.now.out s k t at, known.loop-s-test.is,
+        known.len.ensures.value, reaches)) k t at
+  where
+    reaches : length known.args.problem.now.out ≤ known.loop-s.s
+    reaches = grind_qf
+    in_graph : (out : List (List ℕ)) (s k t : ℕ) → Edge out s k t → s < length out
+    in_graph [] s k t at = absurd (cc only (at))
+    in_graph (targets ∷ out) zero k t at = omega
+    in_graph (targets ∷ out) (suc s) k t at = let less = in_graph out s k t at in omega
+
+pub edges_from-returns {𝓁} : edges_from-returns-goal {𝓁}
+edges_from-returns known _ k t at =
+    known.loop-k.invariant k t (omega (inside known.targets_of-targets.result.now k t here,
+        known.loop-k-test.is, known.len.ensures.value)) at
+  where
+    here : get_elem? known.targets_of-targets.result.now k ≡ Some t
+    here = grind_qf
+
+pub all_guesses-returns {𝓁} : all_guesses-returns-goal {𝓁}
+all_guesses-returns known is more long = elim known.after-if-all_guesses.branch [
+  | inl way ↦ split way.deref-then-all_guesses.result.now
+      grind_qf (λ rest size. known.all_guesses.ensures.value way.if-all_guesses.is rest omega)
+      (λ rest size. way.all_guesses-then-all_guesses.ensures.value way.if-all_guesses-then-all_guesses.is rest
+          omega)
+      more long
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+  where
+    Good : List Bool → Type 0
+    Good guess = Goes_well known.args.problem.now known.args.certificate.now known.args.live.now
+        known.args.closing known.args.round.now known.args.s known.args.k known.args.t guess
+    off : known.deref.result.now ≡ known.args.guess.now ++ false ∷ []
+    off = grind_qf
+    moved : (guess longer : List Bool) (b : Bool) (more : List Bool) → longer ≡ guess ++ b ∷ []
+        → longer ++ more ≡ guess ++ b ∷ more
+    moved guess longer b more is =
+        subst (λ l. l ++ more ≡ guess ++ b ∷ more) (sym is) (append_assoc guess (b ∷ []) more)
+    split : (on : List Bool) → on ≡ known.args.guess.now ++ true ∷ []
+        → ((more : List Bool) → suc (length more) ≡ known.args.left → Good (known.deref.result.now ++ more))
+        → ((more : List Bool) → suc (length more) ≡ known.args.left → Good (on ++ more))
+        → (more : List Bool) → length more ≡ known.args.left → Good (known.args.guess.now ++ more)
+    split on on_is without with_it [] long = absurd (omega (long, known.if-left-eq0.is))
+    split on on_is without with_it (false ∷ more) long =
+        subst Good (moved known.args.guess.now known.deref.result.now false more off) (without more long)
+    split on on_is without with_it (true ∷ more) long =
+        subst Good (moved known.args.guess.now on true more on_is) (with_it more long)
+
+pub rest-loop-next-preserved {𝓁} : rest-loop-next-preserved-goal {𝓁}
+rest-loop-next-preserved known =
+    subst (λ all. (length all ≤ length known.args.live.now)
+          × ((s : ℕ) → s < length all → (e : ℕ) → In_set known.args.live.now s e
+              → Goes_on known.args.classes.now known.args.round.now s e → In_set all s e))
+      (sym known.push.ensures.value)
+      (omega (length_more known.loop-next.next known.rest_of.result, known.loop-next-test.is,
+          known.len.ensures.value, known.len-2.ensures.value),
+        one_more
+          (λ s bits. (e : ℕ) → In_set known.args.live.now s e
+              → Goes_on known.args.classes.now known.args.round.now s e → bit bits e ≡ true)
+          known.loop-next.next known.rest_of.result [] known.loop-next.invariant.1 last)
+  where
+    last : (e : ℕ) → In_set known.args.live.now (length known.loop-next.next) e
+        → Goes_on known.args.classes.now known.args.round.now (length known.loop-next.next) e
+        → bit known.rest_of.result e ≡ true
+    last e lives on =
+        let same : known.len-s.result ≡ length known.loop-next.next = known.len-s.ensures.value in
+        let there : bit known.row_of.result.now e ≡ true = grind_qf in
+        known.rest_of.ensures.value e there
+          (subst (λ s. Goes_on known.args.classes.now known.args.round.now s e) (sym same) on)
+
+pub rest_of-loop-next-preserved {𝓁} : rest_of-loop-next-preserved-goal {𝓁}
+rest_of-loop-next-preserved known =
+    subst (λ all. (length all ≤ length known.args.live.now)
+          × ((e : ℕ) → e < length all → bit known.args.live.now e ≡ true
+              → Goes_on known.args.classes.now known.args.round.now known.args.s e → bit all e ≡ true))
+      (sym known.push.ensures.value)
+      (omega (length_more known.loop-next.next known.after-if-bit.value, known.loop-next-test.is,
+          known.len.ensures.value, known.len-2.ensures.value),
+        one_more
+          (λ e b. bit known.args.live.now e ≡ true
+              → Goes_on known.args.classes.now known.args.round.now known.args.s e → b ≡ true)
+          known.loop-next.next known.after-if-bit.value false known.loop-next.invariant.1 last)
+  where
+    last : bit known.args.live.now (length known.loop-next.next) ≡ true
+        → Goes_on known.args.classes.now known.args.round.now known.args.s (length known.loop-next.next)
+        → known.after-if-bit.value ≡ true
+    last lives on =
+        let same : known.len-e.result ≡ length known.loop-next.next = known.len-e.ensures.value in
+        let further : known.goes_on-further.result ≡ true = known.goes_on-further.ensures.value
+              (subst (Goes_on known.args.classes.now known.args.round.now known.args.s) (sym same) on) in
+        grind_qf
+
+pub goes_on-returns {𝓁} : goes_on-returns-goal {𝓁}
+goes_on-returns known (class, is, strong, off) = elim known.after-if-blamed-len.branch [
+  | inl way ↦ way.value-is
+  | inr way ↦ absurd (elim way.not-then-blamed-len.branch [
+      | inl how ↦ omega (inside known.args.classes.now known.number-blamed.result class at, how.if-blamed-len.is,
+          known.len.ensures.value)
+      | inr (inl how) ↦ (let same = same_class how.element-classes.value class (sym how.element-classes.is ∙ at) in
+          grind_qf only (same, how.if-strong.is, strong))
+      | inr (inr how) ↦ (let same = same_class how.element-classes.value class (sym how.element-classes.is ∙ at) in
+          grind_qf)
+    ])
+]
+  where
+    here : known.number-blamed.result
+        ≡ get_or known.args.round.now.blames (component known.args.round.now known.args.s known.args.e) 0
+    here = grind_qf
+    at : get_elem? known.args.classes.now known.number-blamed.result ≡ Some class
+    at = subst (λ n. get_elem? known.args.classes.now n ≡ Some class) (sym here) is

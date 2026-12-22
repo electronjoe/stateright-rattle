@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "sr_kernel_ltl",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//kernel:sr_kernel",
+        "//kernel/fair:sr_kernel_fair",
+        "//kernel/word:sr_kernel_word",
+        "@rattle//library/std",
+    ],
+)

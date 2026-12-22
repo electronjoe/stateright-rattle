@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+//! Decides random formulas on random graphs with fairness. The kernel has to confirm each answer: either
+//! `verified` accepts the certificate, or the lasso is a fair path on which the formula is false.
+
+mod search;
+
+use search::{Lasso, decide};
+use sr_kernel::lasso;
+use sr_kernel_fair::Class;
+use sr_kernel_ltl::{Certificate, Problem, verified};
+use sr_kernel_word::{Op, satisfies, strongly_fair, weakly_fair};
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn bits(&mut self, out: &[Vec<usize>], one_in: usize) -> Vec<Vec<bool>> {
+        out.iter().map(|row| row.iter().map(|_| self.below(one_in) == 0).collect()).collect()
+    }
+}
+
+fn formula(r: &mut Random) -> Vec<Op> {
+    let mut table = vec![Op::Atom(0), Op::Atom(1), Op::Const(r.below(2) == 0)];
+    for n in 3..4 + r.below(6) {
+        // Mostly the latest rows, so that operators nest.
+        let f = if r.below(2) == 0 { n - 1 } else { r.below(n) };
+        let g = r.below(n);
+        table.push(match r.below(8) {
+            0 => Op::Not(f),
+            1 => Op::And(f, g),
+            2 => Op::Or(f, g),
+            3 => Op::Next(f),
+            4 => Op::Until(g, f),
+            5 => Op::Release(g, f),
+            6 => Op::Until(f, g),
+            _ => Op::Release(f, g),
+        });
+    }
+    table
+}
+
+fn random(r: &mut Random) -> Problem {
+    let n = 1 + r.below(4);
+    let out: Vec<Vec<usize>> = (0..n).map(|_| (0..r.below(3) + 1).map(|_| r.below(n)).collect()).collect();
+    let atoms = vec![r.bits(&out, 2), r.bits(&out, 3)];
+    let classes = (0..r.below(3))
+        .map(|_| {
+            let taken = r.bits(&out, 3);
+            let enabled = taken.iter().map(|row| row.contains(&true) || r.below(3) == 0).collect();
+            Class { strong: r.below(2) == 0, enabled, taken }
+        })
+        .collect();
+    let table = formula(r);
+    Problem { root: table.len() - 1, table, out, roots: vec![0], atoms, classes }
+}
+
+fn confirm(p: &Problem, found: &Lasso) {
+    assert!(lasso(&p.out, &p.roots, found.prefix[0].0, &found.prefix, &found.cycle));
+    let word = [found.prefix.clone(), found.cycle.clone()].concat();
+    let knot = found.prefix.len();
+    for class in &p.classes {
+        let enabled: Vec<bool> = word.iter().map(|&(s, _)| class.enabled[s]).collect();
+        let taken: Vec<bool> = word.iter().map(|&(s, k)| class.taken[s][k]).collect();
+        let fair = if class.strong { strongly_fair } else { weakly_fair };
+        assert_eq!(fair(&enabled, &taken, knot), Some(true));
+    }
+    let atoms: Vec<Vec<bool>> = p.atoms.iter().map(|a| word.iter().map(|&(s, k)| a[s][k]).collect()).collect();
+    assert_eq!(satisfies(&p.table, p.root, &atoms, word.len(), knot), Some(false));
+}
+
+/// A claim that is true, in a graph of two states that lead to each other.
+fn small() -> (Problem, Certificate) {
+    let p = Problem {
+        table: vec![Op::Const(true), Op::Atom(0), Op::Until(0, 1), Op::Const(false), Op::Release(3, 2)],
+        root: 4,
+        out: vec![vec![0, 1], vec![0]],
+        roots: vec![0],
+        atoms: vec![vec![vec![false, false], vec![true]]],
+        classes: vec![Class { strong: true, enabled: vec![true, false], taken: vec![vec![false, true], vec![false]] }],
+    };
+    let Ok(c) = decide(&p) else { panic!() };
+    (p, c)
+}
+
+fn refusals() {
+    let (p, c) = small();
+    assert!(verified(&p, &c));
+    let mut n = 0;
+    let mut refused = |change: &dyn Fn(&mut Problem, &mut Certificate)| {
+        let (mut p, mut c) = small();
+        change(&mut p, &mut c);
+        n += 1;
+        assert!(!verified(&p, &c), "change {}", n);
+    };
+    refused(&|p, _| p.root = 5);
+    refused(&|p, _| p.classes.clear());
+    refused(&|p, _| p.classes[0].enabled[0] = false);
+    refused(&|p, _| p.atoms.clear());
+    refused(&|p, _| p.table[4] = Op::Release(3, 4));
+    refused(&|p, _| p.out[0].push(7));
+    refused(&|p, _| p.roots.push(9));
+    refused(&|_, c| c.aims.clear());
+    refused(&|_, c| c.aims[0] = 5);
+    refused(&|_, c| c.place.clear());
+    refused(&|_, c| c.starts.clear());
+    refused(&|_, c| c.inside.clear());
+    refused(&|_, c| c.rounds.clear());
+    refused(&|_, c| c.rounds[0].component.clear());
+    refused(&|_, c| c.rounds[0].blames.clear());
+}
+
+fn main() {
+    refusals();
+    let mut r = Random(1);
+    let (mut proved, mut nested, mut violated) = (0, 0, 0);
+    for _ in 0..6000 {
+        let p = random(&mut r);
+        match decide(&p) {
+            Ok(c) => {
+                assert!(verified(&p, &c));
+                proved += 1;
+                nested += (c.rounds.len() > 0 && c.aims.len() > 1) as usize;
+            }
+            Err(found) => {
+                confirm(&p, &found);
+                violated += 1;
+            }
+        }
+    }
+    println!("{} verified, {} of them with several aims and a round, {} violated", proved, nested, violated);
+    assert!(proved > 1000 && nested > 300 && violated > 1000);
+}

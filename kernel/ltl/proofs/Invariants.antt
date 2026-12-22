@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sr_kernel.specs.Claims use Among, Edge
+from Rattle.sr_kernel_ltl.crate.given use
+    all_below-given, all_edges-given, all_fit-given, code-given, copy-given, copy_of-given, edges_from-given,
+    has_all-given, is_empty-given, none-given, rest-given, rest_of-given, settles-given, source-given, values-given
+from Rattle.sr_kernel_ltl.specs use Fits, Goes_on, Goes_well, In_set, Settles, bit, row
+from Rattle.sr_kernel_ltl.specs.Parts use code as code_, source as source_, values as values_
+from RattleGenerated.Prelude use Bool, List, [], length, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+abbrev pub settles {𝓁} : settles-given {𝓁, _}
+settles = record {
+  loop-round = λ now. Settles now.problem.now now.certificate.now now.round-iterator now.live
+      → Settles now.problem.now now.certificate.now now.certificate.now.rounds now.args.live.now;
+}
+
+abbrev pub all_below {𝓁} : all_below-given {𝓁, _}
+all_below = record {
+  loop-x = λ now. (k : ℕ) → k < now.x → get_or now.numbers.now k 0 < now.limit;
+  loop-x-measure = λ now. length now.numbers - now.x;
+}
+
+abbrev pub all_fit {𝓁} : all_fit-given {𝓁, _}
+all_fit = record {
+  loop-r = λ now. (k : ℕ) → k < now.r → Fits now.certificate.now k (row now.table.now k);
+  loop-r-measure = λ now. length now.table - now.r;
+}
+
+abbrev pub all_edges {𝓁} : all_edges-given {𝓁, _}
+all_edges = record {
+  loop-s = λ now. (s : ℕ) → s < now.s → (k t : ℕ) → Edge now.problem.now.out s k t → (guess : List Bool)
+      → length guess ≡ length now.certificate.now.aims
+      → Goes_well now.problem.now now.certificate.now now.live.now now.closing now.round.now s k t guess;
+  loop-s-measure = λ now. length now.problem.out - now.s;
+}
+
+abbrev pub edges_from {𝓁} : edges_from-given {𝓁, _}
+edges_from = record {
+  loop-k = λ now. (k t : ℕ) → k < now.k → Edge now.problem.now.out now.s k t → (guess : List Bool)
+      → length guess ≡ length now.certificate.now.aims
+      → Goes_well now.problem.now now.certificate.now now.live.now now.closing now.round.now now.s k t guess;
+  loop-k-measure = λ now. length now.targets - now.k;
+}
+
+abbrev pub all_guesses-size : {A B C D E F : Type 0}
+    → A → B → C → D → E → (s k t : ℕ) → F → (left : ℕ) → ℕ
+all_guesses-size _ _ _ _ _ _ _ _ _ left = left
+
+abbrev pub values {𝓁} : values-given {𝓁, _}
+values = record {
+  loop-values = λ now. (length now.values ≤ length now.problem.now.table)
+      × (now.values ≡ values_ now.problem.now now.certificate.now now.s now.k now.guess.now (length now.values));
+  loop-values-measure = λ now. length now.problem.table - length now.values;
+}
+
+abbrev pub source {𝓁} : source-given {𝓁, _}
+source = record {
+  loop-aim = λ now. source_ now.aim-iterator now.values.now now.code ≡ source_ now.aims.now now.values.now 0;
+}
+
+abbrev pub code {𝓁} : code-given {𝓁, _}
+code = record { loop-bit = λ now. code_ now.bit-iterator now.code ≡ code_ now.bits.now 0; }
+
+abbrev pub rest {𝓁} : rest-given {𝓁, _}
+rest = record {
+  loop-next = λ now. (length now.next ≤ length now.live.now)
+      × ((s : ℕ) → s < length now.next → (e : ℕ) → In_set now.live.now s e
+          → Goes_on now.classes.now now.round.now s e → In_set now.next s e);
+  loop-next-measure = λ now. length now.live - length now.next;
+}
+
+abbrev pub rest_of {𝓁} : rest_of-given {𝓁, _}
+rest_of = record {
+  loop-next = λ now. (length now.next ≤ length now.live.now)
+      × ((e : ℕ) → e < length now.next → bit now.live.now e ≡ true
+          → Goes_on now.classes.now now.round.now now.s e → bit now.next e ≡ true);
+  loop-next-measure = λ now. length now.live - length now.next;
+}
+
+abbrev pub is_empty {𝓁} : is_empty-given {𝓁, _}
+is_empty = record {
+  loop-s = λ now. (s : ℕ) → s < now.s → (e : ℕ) → ¬ In_set now.live.now s e;
+  loop-s-measure = λ now. length now.live - now.s;
+}
+
+abbrev pub none {𝓁} : none-given {𝓁, _}
+none = record {
+  loop-bit = λ now. ((e : ℕ) → ¬ (bit now.bit-iterator e ≡ true)) → (e : ℕ) → ¬ (bit now.bits.now e ≡ true);
+}
+
+abbrev pub copy {𝓁} : copy-given {𝓁, _}
+copy = record { loop-bits = λ now. now.copied ++ now.bits-iterator ≡ now.live.now }
+
+abbrev pub copy_of {𝓁} : copy_of-given {𝓁, _}
+copy_of = record { loop-bit = λ now. now.copied ++ now.bit-iterator ≡ now.bits.now }
+
+abbrev pub has_all {𝓁} : has_all-given {𝓁, _}
+has_all = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → bit now.set.now s ≡ true)
+      → (s : ℕ) → Among now.states.now s → bit now.set.now s ≡ true;
+}

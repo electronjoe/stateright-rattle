@@ -1,0 +1,68 @@
+-- Something that falls or stays the same settles. Nothing here speaks of code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use inl, inr, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from std.Path use subst, sym, ◌∙◌
+
+same_unless : (a b : ℕ) → ¬ (¬ (a ≡ b)) → a ≡ b
+same_unless a b nay = split omega
+  where
+    split : (a ≡ b) ⊎ (a ≢ b) → a ≡ b
+    split (inl is) = is
+    split (inr other) = absurd (nay other)
+
+-- At each position `j` there is an `x` with `at j x`, although nobody may be able to compute it. All of them
+-- have the same component, which never rises while they are live. So it is constant from some point on. If
+-- `Held` then can't go on forever, they aren't live forever.
+pub settle : {X : Type 0} (at live : ℕ → X → Type 0) (comp : ℕ → X → ℕ) (Held : ℕ → ℕ → X → Type 0)
+    → ((j : ℕ) → ¬ (¬ ((x : X) × at j x)))
+    → ((j : ℕ) (x y : X) → at j x → at j y → comp j x ≡ comp j y)
+    → ((j : ℕ) (x y : X) → at j x → at (suc j) y → live j x → live (suc j) y
+        → (comp (suc j) y < comp j x) ⊎ ((comp (suc j) y ≡ comp j x) × Held (comp j x) j x))
+    → ((i c : ℕ) → ((j : ℕ) (x : X) → i ≤ j → at j x → live j x × (comp j x ≡ c) × ¬ (¬ Held c j x)) → ⊥)
+    → (i : ℕ) → ¬ ((j : ℕ) (x : X) → i ≤ j → at j x → live j x)
+settle {X} at live comp Held some one step unfair i₀ stays₀ =
+    some i₀ (λ first. sink (suc (comp i₀ first.0)) i₀ first.0 first.1 omega stays₀)
+  where
+    settled : (i : ℕ) (x : X) → at i x → ((j : ℕ) (y : X) → i ≤ j → at j y → live j y)
+        → ((j : ℕ) (y : X) → i ≤ j → at j y → comp j y ≡ comp i x) → ⊥
+    settled i x here stays same = unfair i (comp i x) (λ j y from there.
+          (stays j y from there, same j y from there, λ none. some (suc j) (λ next.
+              none (held j y from there next.0 next.1
+                (step j y next.0 there next.1 (stays j y from there) (stays (suc j) next.0 omega next.1))))))
+      where
+        held : (j : ℕ) (y : X) → i ≤ j → at j y → (z : X) → at (suc j) z
+            → (comp (suc j) z < comp j y) ⊎ ((comp (suc j) z ≡ comp j y) × Held (comp j y) j y)
+            → Held (comp i x) j y
+        held j y from there z then (inl lower) =
+            absurd (omega only (lower, same j y from there, same (suc j) z omega then))
+        held j y from there z then (inr (_, it)) = subst (λ c. Held c j y) (same j y from there) it
+    sink : (fuel i : ℕ) (x : X) → at i x → comp i x < fuel → ((j : ℕ) (y : X) → i ≤ j → at j y → live j y) → ⊥
+    sink zero i x here small stays = omega
+    sink (suc fuel) i x here small stays = settled i x here stays (λ j y from there.
+          subst (λ n. (y : X) → at n y → comp n y ≡ comp i x) (let is : i + (j - i) ≡ j = omega in is)
+            (constant (sink fuel) (j - i)) y there)
+      where
+        constant : ((n : ℕ) (y : X) → at n y → comp n y < fuel → ((j : ℕ) (z : X) → n ≤ j → at j z → live j z) → ⊥)
+            → (m : ℕ) (y : X) → at (i + m) y → comp (i + m) y ≡ comp i x
+        constant below zero =
+            subst (λ n. (y : X) → at n y → comp n y ≡ comp i x) (let none : i ≡ i + 0 = omega in none)
+              (λ y there. one i y x there here)
+        constant below (suc m) =
+            subst (λ n. (y : X) → at n y → comp n y ≡ comp i x)
+              (let next : suc (i + m) ≡ i + suc m = omega in next) (after (constant below m))
+          where
+            after : ((z : X) → at (i + m) z → comp (i + m) z ≡ comp i x)
+                → (y : X) → at (suc (i + m)) y → comp (suc (i + m)) y ≡ comp i x
+            after before y now = same_unless (comp (suc (i + m)) y) (comp i x) (λ nay.
+                  some (i + m) (λ last. nay (either last.0 (before last.0 last.1)
+                        (step (i + m) last.0 y last.1 now (stays (i + m) last.0 omega last.1)
+                          (stays (suc (i + m)) y omega now)))))
+              where
+                either : (z : X) → comp (i + m) z ≡ comp i x
+                    → (comp (suc (i + m)) y < comp (i + m) z)
+                        ⊎ ((comp (suc (i + m)) y ≡ comp (i + m) z) × Held (comp (i + m) z) (i + m) z)
+                    → comp (suc (i + m)) y ≡ comp i x
+                either z same (inl lower) =
+                    absurd (below (suc (i + m)) y now omega (λ j z from. stays j z omega))
+                either z same (inr (is, _)) = is ∙ same

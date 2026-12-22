@@ -1,0 +1,45 @@
+-- What the answer claims. To audit it, read this file, `Formula` and `Spells` in the claims of
+-- `sr_kernel_word`, `Route` and `Fair` in those of `sr_kernel_fair`, and the `ensures` clauses of
+-- `verified` in src/lib.rt.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel_fair.specs.Claims use Fair, Route
+from Rattle.sr_kernel_ltl.types use Problem
+from Rattle.sr_kernel_word.specs.Claims use
+    Formula, Word, atom, both, constant, either, negation, next, release, until
+from RattleGenerated.Prelude use Bool, List, [], false, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+-- Which atoms are true when a path leaves state `s` by a slot.
+abbrev pub letter : (atoms : List (List (List Bool))) → (s slot a : ℕ) → Bool
+letter atoms s slot a = get_or (get_or (get_or atoms a []) s []) slot false
+
+-- The infinite word that a path reads.
+abbrev pub reads : (atoms : List (List (List Bool))) → (walk slot : ℕ → ℕ) → Word
+reads atoms walk slot a i = letter atoms (walk i) (slot i) a
+
+-- `Q` is true at some `j` from `i` on, and `P` from `i` until then.
+abbrev pub Eventually : (P Q : ℕ → Type 0) → ℕ → Type 0
+Eventually P Q i = ¬ ((j : ℕ) → i ≤ j → ¬ (Q j × ((k : ℕ) → i ≤ k → k < j → P k)))
+
+-- `Q` is true at every `j` from `i` on, unless `P` was true before, but not before `i`.
+abbrev pub Unless : (P Q : ℕ → Type 0) → ℕ → Type 0
+Unless P Q i = (j : ℕ) → i ≤ j → ¬ ((¬ Q j) × ((k : ℕ) → i ≤ k → k < j → ¬ P k))
+
+-- The formula is true at position `i` of an infinite word. This is `Truth` of `sr_kernel_word` with the
+-- classical "or" and "there is", so that nobody has to compute at which position something will happen.
+abbrev pub Meets : Formula → Word → ℕ → Type 0
+Meets (constant value) word i = value ≡ true
+Meets (atom a) word i = word a i ≡ true
+Meets (negation f) word i = ¬ Meets f word i
+Meets (both f g) word i = Meets f word i × Meets g word i
+Meets (either f g) word i = ¬ ((¬ Meets f word i) × ¬ Meets g word i)
+Meets (next f) word i = Meets f word (suc i)
+Meets (until f g) word i = Eventually (Meets f word) (Meets g word) i
+Meets (release f g) word i = Unless (Meets f word) (Meets g word) i
+
+-- Every infinite path from a root that is fair to every class satisfies the formula.
+abbrev pub AllSatisfy : Problem → Formula → Type 0
+AllSatisfy problem formula = (walk slot : ℕ → ℕ)
+    → Route problem.out problem.roots walk slot → Fair problem.classes walk slot
+    → Meets formula (reads problem.atoms walk slot) 0
