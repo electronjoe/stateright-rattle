@@ -5,6 +5,7 @@ rattle_binary(
     deps = [
         "//checker:sr_checker",
         "//stateright",
+        "//tests/checker_models",
         "@rattle//library/std",
     ],
 )

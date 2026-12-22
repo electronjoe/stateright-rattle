@@ -1,2 +1,138 @@
 #![dialect(Rust)]
-fn main() {}
+//! Orders, exact counts, reports and helpers of the checkers. Mostly from the unit tests of
+//! Stateright-TL's `src/checker/{bfs,dfs,on_demand,path,rewrite,rewrite_plan}.rs` and `checker.rs`.
+
+mod counts;
+mod symmetry;
+mod text;
+
+use checker_models::{DGraph, Guess, LinearEquation};
+use sr_checker::{Check, Checker, Path, StateRecorder, fingerprint};
+use std::time::Duration;
+use stateright::Property;
+
+fn main() {
+    path_from_indices();
+    bfs_order();
+    dfs_order();
+    first_violations();
+    leads_to_on_demand();
+    asks_for_each_state();
+    on_demand_skips_reachability();
+    counts::run();
+    symmetry::run();
+    text::run();
+}
+
+fn solvable() -> LinearEquation {
+    LinearEquation { a: 2, b: 10, c: 14 }
+}
+
+fn path_from_indices() {
+    let path = Path::from_action_indices(&solvable(), &[0, 0, 0, 1]).unwrap();
+    assert_eq!(*path.last_state(), (2, 1));
+    // The original panics on these.
+    assert!(Path::from_action_indices(&solvable(), &[]).is_err());
+    assert!(Path::from_action_indices(&solvable(), &[999]).is_err());
+    assert!(Path::from_action_indices(&solvable(), &[0, 999]).is_err());
+    assert!(Path::from_actions(&solvable(), (1, 0), &[]).is_none());
+    let walk = vec![Guess::IncreaseX, Guess::IncreaseY];
+    let path = Path::from_actions(&solvable(), (0, 0), &walk).unwrap();
+    assert_eq!(path.encode(&solvable()), Ok("0/0/1".to_string()));
+    assert!(path.encode(&solvable()).is_ok());
+    assert_eq!(path.into_states(), vec![(0, 0), (1, 0), (1, 1)]);
+}
+
+fn bfs_order() {
+    let recorder = StateRecorder::new();
+    solvable().checker().visitor(recorder.clone()).spawn_bfs().join();
+    assert_eq!(
+        recorder.states(),
+        vec![(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2), (3, 0), (2, 1)]
+    );
+}
+
+fn dfs_order() {
+    let recorder = StateRecorder::new();
+    solvable().checker().visitor(recorder.clone()).spawn_dfs().join();
+    let mut expected = Vec::new();
+    for y in 0..28u8 {
+        expected.push((0u8, y));
+    }
+    assert_eq!(recorder.states(), expected);
+}
+
+fn first_violations() {
+    // "six" is never reached, so the check visits every violating state.
+    let graph = || {
+        DGraph::with_properties(vec![
+            Property::always("below 2", |_, s| *s < 2),
+            Property::sometimes("six", |_, s| *s == 6),
+        ])
+        .with_path(vec![0, 1, 2, 3, 4])
+    };
+    for done in [graph().checker().spawn_bfs().join(), graph().checker().spawn_dfs().join()] {
+        assert_eq!(done.discovery("below 2").unwrap().into_states(), vec![0, 1, 2]);
+        assert!(done.discovery("six").is_none());
+        assert_eq!((done.state_count(), done.unique_state_count(), done.max_depth()), (5, 5, 5));
+    }
+}
+
+fn finish(checker: &Checker<DGraph>) {
+    while !checker.is_done() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn leads_to_on_demand() {
+    // Like the Explorer, this waits for the checker to finish rather than join its threads.
+    let checked = |path: Vec<u8>| {
+        let checker = DGraph::with_property(Property::leads_to("odd", |_, s| *s == 2, |_, s| *s % 2 == 1))
+            .with_path(path)
+            .checker()
+            .spawn_on_demand();
+        checker.run_to_completion();
+        finish(&checker);
+        checker
+    };
+    assert_eq!(checked(vec![1, 2, 4]).discovery("odd").unwrap().into_states(), vec![1, 2, 4]);
+    checked(vec![1, 2, 3]).assert_properties();
+}
+
+/// Not in the original's tests.
+fn asks_for_each_state() {
+    let checker = DGraph::with_property(Property::sometimes("three", |_, s| *s == 3))
+        .with_path(vec![0, 1, 3])
+        .with_path(vec![0, 2])
+        .checker()
+        .spawn_on_demand();
+    let wait_for = |count: usize| {
+        while checker.unique_state_count() < count {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(checker.unique_state_count(), 1);
+    // A state that isn't pending yet is ignored.
+    checker.check_fingerprint(fingerprint(&3u8));
+    checker.check_fingerprint(fingerprint(&0u8));
+    wait_for(3);
+    assert!(!checker.is_done());
+    checker.check_fingerprint(fingerprint(&1u8));
+    wait_for(4);
+    assert!(checker.discovery("three").is_none());
+    checker.check_fingerprint(fingerprint(&3u8));
+    finish(&checker);
+    assert_eq!(checker.discovery("three").unwrap().into_states(), vec![0, 1, 3]);
+    checker.join();
+}
+
+fn on_demand_skips_reachability() {
+    let checker = DGraph::with_property(Property::always_reachable("zero", |_, s| *s == 0))
+        .with_path(vec![0, 1])
+        .checker()
+        .spawn_on_demand();
+    checker.run_to_completion();
+    finish(&checker);
+    let why = checker.verify_no_discovery("zero").unwrap_err();
+    assert!(why.contains("always_reachable requires BFS or DFS"));
+}

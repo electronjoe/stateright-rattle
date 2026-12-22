@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+//! From the unit tests of Stateright-TL's `src/checker/simulation.rs`.
+
+mod threads;
+
+use checker_models::{DGraph, Guess, LinearEquation};
+use sr_checker::{Check, Checker, Chooser, Random, UniformChooser};
+use stateright::{Fairness, Model, Property};
+
+fn main() {
+    ignored_action();
+    loops();
+    loop_after_a_trigger();
+    symmetric_cycles();
+    unfair_loops();
+    boundaries();
+    solution();
+    random_numbers();
+    without_a_start();
+    threads::run();
+}
+
+/// Always chooses the first initial state and the first action left.
+#[derive(Clone)]
+struct First;
+
+impl<M: Model> Chooser<M> for First {
+    type State = ();
+
+    fn new_state(&self, _: u64) {}
+
+    fn choose_initial_state(&self, _: &mut (), _: &[M::State]) -> usize {
+        0
+    }
+
+    fn choose_action(&self, _: &mut (), _: &M::State, _: &[M::Action]) -> usize {
+        0
+    }
+}
+
+/// From 0, action 0 is ignored and the others add themselves.
+struct Ignores;
+
+impl Model for Ignores {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
+        if *s == 0 {
+            actions.extend([0, 1, 2]);
+        }
+    }
+
+    fn next_state(&self, s: &u8, a: u8) -> Option<u8> {
+        if a == 0 { None } else { Some(*s + a) }
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::always("below 2", |_, s| *s < 2)]
+    }
+}
+
+fn ignored_action() {
+    // Ignoring action 0 moves action 2 to the front of the actions left.
+    let done = Ignores.checker().spawn_simulation(0, First).join();
+    assert_eq!(done.discovery("below 2").unwrap().into_actions(), vec![0, 2]);
+}
+
+fn odd() -> DGraph {
+    DGraph::with_property(Property::eventually("odd", |_, s| *s % 2 == 1))
+}
+
+fn loops() {
+    let done = odd().with_path(vec![0, 2, 4, 2]).checker().spawn_simulation(0, UniformChooser).join();
+    let path = done.discovery("odd").unwrap();
+    assert_eq!(path.loop_start(), Some(1));
+    assert_eq!(path.into_states(), vec![0, 2, 4, 2]);
+}
+
+fn loop_after_a_trigger() {
+    let graph = || DGraph::with_property(Property::leads_to("odd", |_, s| *s == 2, |_, s| *s % 2 == 1));
+    let done = graph().with_path(vec![1, 2, 4, 2]).checker().spawn_simulation(0, UniformChooser).join();
+    let path = done.discovery("odd").unwrap();
+    assert_eq!((path.loop_start(), path.into_states()), (Some(1), vec![1, 2, 4, 2]));
+    // The cycle passes 1 before reaching the trigger.
+    let checker = graph().with_path(vec![0, 1, 2, 4, 0]).checker().target_state_count(1_000);
+    checker.spawn_simulation(0, UniformChooser).join().assert_no_discovery("odd");
+}
+
+fn ten_states(graph: DGraph, representative: fn(&u8) -> u8) -> Checker<DGraph> {
+    graph.checker().symmetry_fn(representative).target_state_count(10).spawn_simulation(0, First).join()
+}
+
+fn symmetric_cycles() {
+    let answer = || DGraph::with_property(Property::leads_to("answer", |_, s| *s == 2, |_, s| *s == 1));
+    // Each request at 2 is answered at 1 on the next lap.
+    ten_states(answer().with_path(vec![0, 1, 2, 0]), |s| *s).assert_no_discovery("answer");
+    // An answer in the prefix alone does not satisfy a recurring request.
+    let path = ten_states(answer().with_path(vec![1, 2, 0, 2]), |s| *s).assert_any_discovery("answer");
+    assert_eq!(path.loop_start(), Some(1));
+    assert_eq!(path.into_states(), vec![1, 2, 0, 2]);
+    // States 0 and 3 are interchangeable. Both lead to the response at 1.
+    ten_states(answer().with_path(vec![0, 1, 2, 3, 1]), |s| *s % 3).assert_no_discovery("answer");
+
+    // The representative repeats at 2, before the concrete cycle closes.
+    let graph = DGraph::with_properties(vec![
+        Property::eventually("odd", |_, s| *s % 2 == 1),
+        Property::leads_to("response", |_, _| true, |_, s| *s % 2 == 1),
+    ]);
+    let done = ten_states(graph.with_path(vec![0, 2, 0]), |s| *s % 2);
+    assert_eq!(done.assert_any_discovery("odd").loop_start(), None);
+    assert_eq!(done.assert_any_discovery("response").loop_start(), None);
+}
+
+fn unfair_loops() {
+    // 0 and 2 cycle, and both can take the fair move to 1.
+    let graph = odd().with_path(vec![0, 2, 0, 1]).with_path(vec![2, 1]).with_fairness(|_, a| *a == 1);
+    let checker = graph.checker().target_state_count(1_000);
+    checker.spawn_simulation(0, UniformChooser).join().assert_no_discovery("odd");
+    // Identity symmetry must give the same result as no reduction.
+    let graph = DGraph::with_property(Property::eventually("done", |_, s| *s == 1))
+        .with_path(vec![0, 0, 1])
+        .with_fairness(|_, a| *a == 1);
+    ten_states(graph, |s| *s).assert_no_discovery("done");
+    // 0 and 2 are interchangeable. The move to 3 stays enabled at both.
+    let graph = DGraph::with_property(Property::eventually("done", |_, s| *s == 3))
+        .with_path(vec![0, 2, 0, 3])
+        .with_path(vec![2, 3])
+        .with_fairness(|_, a| *a == 3);
+    ten_states(graph, |s| *s % 2).assert_no_discovery("done");
+}
+
+/// From 0, action 0 loops, 1 finishes, 2 leaves the boundary and 3 is ignored.
+struct FairRun(&'static [u8]);
+
+impl Model for FairRun {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &u8, actions: &mut Vec<u8>) {
+        if *s == 0 {
+            actions.extend_from_slice(self.0);
+        }
+    }
+
+    fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
+        if a == 3 { None } else { Some(a) }
+    }
+
+    fn within_boundary(&self, s: &u8) -> bool {
+        *s != 2
+    }
+
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        vec![Fairness::weak(|_, a| *a == 1 || *a == 3)]
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::eventually("done", |_, s| *s == 1)]
+    }
+}
+
+fn boundaries() {
+    let run = |actions: &'static [u8]| FairRun(actions).checker().target_state_count(10);
+    // First tries 3, then 0. The enabled move to 1 is never taken, and an ignored attempt at a fair
+    // action doesn't count.
+    run(&[3, 1, 0]).spawn_simulation(0, First).join().assert_no_discovery("done");
+    run(&[2, 1]).spawn_simulation(0, First).join().assert_no_discovery("done");
+    // With no successor in the boundary the initial state is a dead end.
+    run(&[2]).spawn_simulation(0, First).join().assert_discovery("done", &[]);
+    // Symmetry preserves a concrete fair loop.
+    let done = run(&[0]).symmetry_fn(|s| *s).spawn_simulation(0, First).join();
+    let path = done.assert_any_discovery("done");
+    assert_eq!((path.loop_start(), path.into_states()), (Some(0), vec![0, 0]));
+}
+
+fn solution() {
+    let equation = LinearEquation { a: 2, b: 10, c: 14 };
+    let done = equation.checker().spawn_simulation(0, UniformChooser).join();
+    done.assert_properties();
+    done.assert_discovery("solvable", &[Guess::IncreaseX, Guess::IncreaseY, Guess::IncreaseX]);
+}
+
+/// Not in the original's tests.
+fn random_numbers() {
+    // The first outputs of SplitMix64 from its reference implementation, for the seed 0.
+    let mut random = Random::new(0);
+    assert_eq!(random.next(), 0xe220a8397b1dcdaf);
+    assert_eq!(random.next(), 0x6e789e6aa1b965f4);
+    let mut counts = [0; 3];
+    for _ in 0..3_000 {
+        counts[random.below(3)] += 1;
+    }
+    assert!(counts.iter().all(|n| *n > 900));
+}
+
+/// The original panics on the first, and runs forever on the second.
+fn without_a_start() {
+    let done = DGraph::with_properties(vec![Property::always("true", |_, _| true)])
+        .checker()
+        .spawn_simulation(0, UniformChooser)
+        .join();
+    assert_eq!(done.state_count(), 0);
+    let net = checker_models::Net(vec![1], vec![], Some(1));
+    assert_eq!(net.checker().spawn_simulation(0, UniformChooser).join().state_count(), 0);
+}

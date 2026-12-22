@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+use checker_models::{DGraph, LinearEquation, TwoPhaseSys};
+use sr_checker::report::WriteReporter;
+use sr_checker::{Check, Checker, CheckerBuilder, StableHasher, fingerprint};
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::hash::Hasher;
+use stateright::{Model, Property};
+
+pub fn run() {
+    reports();
+    fingerprints();
+    let done = TwoPhaseSys(3).checker().spawn_bfs().join();
+    let why = done.verify_no_discovery("abort agreement").unwrap_err();
+    assert!(why.starts_with("Unexpected \"abort agreement\" example Path[") && why.contains("Last state: "));
+    assert!(done.verify_no_discovery("no such property").is_err());
+}
+
+fn written<M: Model>(checker: Checker<M>) -> String
+where
+    M::State: Clone + PartialEq,
+    M::Action: Clone + PartialEq + Debug,
+{
+    let mut out: Vec<u8> = Vec::new();
+    checker.report(&mut WriteReporter::new(&mut out));
+    String::from_utf8(out).unwrap()
+}
+
+fn reports() {
+    let solvable = || LinearEquation { a: 2, b: 10, c: 14 };
+    let text = written(solvable().checker().spawn_bfs());
+    assert!(text.contains("Done. states=15, unique=12, depth=4, sec="));
+    let end = "Discovered \"solvable\" example Path[3]:\n- IncreaseX\n- IncreaseX\n- IncreaseY\n\
+               Action index path: 0/0/0/1\n";
+    assert!(text.ends_with(end));
+
+    // A counterexample that ends in a cycle.
+    let graph = DGraph::with_property(Property::eventually("odd", |_, s| *s % 2 == 1)).with_path(vec![0, 2, 4, 2]);
+    let text = written(CheckerBuilder::new(graph).spawn_bfs());
+    let end = "Discovered \"odd\" counterexample Path[3]:\n- 2\nLoop:\n- 4\n- 2\n\
+               Action index path: 0/0/0/0\n";
+    assert!(text.ends_with(end));
+
+    let text = written(solvable().checker().spawn_dfs());
+    assert!(text.contains("Done. states=55, unique=55, depth=28, sec="));
+    let mut end = "Discovered \"solvable\" example Path[27]:\n".to_string();
+    end.push_str(&"- IncreaseY\n".repeat(27));
+    end.push_str("Action index path: 0");
+    end.push_str(&"/1".repeat(27));
+    end.push('\n');
+    assert!(text.ends_with(&end));
+}
+
+/// Pinned, since saved fingerprints should stay valid.
+fn fingerprints() {
+    assert_eq!(fingerprint(&0u8), fingerprint(&0u64));
+    assert_ne!(fingerprint(&"a"), fingerprint(&"a\0"));
+    assert_ne!(fingerprint(&(1u8, 2u8)), fingerprint(&(2u8, 1u8)));
+    let mut seen = HashSet::new();
+    for i in 0..200_000usize {
+        let print = fingerprint(&i);
+        assert!(print != 0 && seen.insert(print));
+    }
+    let mut hasher = StableHasher::new();
+    hasher.write(b"stateright");
+    assert_eq!((fingerprint(&0u64), hasher.finish()), (16164041574530332367, 15672072743848575045));
+}
