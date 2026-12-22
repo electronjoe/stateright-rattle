@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+use sr_protocol::{Assumption, Kind, Node, Op, Query};
+
+/// Which property of the classic checkers a query becomes. The numbers are rows of the formula table
+/// that are state predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Test {
+    Invariant(usize),
+    Reach(usize),
+    Recover(usize),
+    Eventually(usize),
+    LeadsTo(usize, usize),
+    /// `G p` as `leads_to(!p, false)`, whose counterexample is an infinite path.
+    Always(usize),
+    /// `G F p` as `leads_to(true, p)`.
+    Recur(usize),
+    /// `F G p`. See `check.rt`.
+    Stable(usize),
+}
+
+pub struct Plan {
+    pub test: Test,
+    pub fair: Vec<Assumption>,
+}
+
+/// As many as there are callbacks in `check.rt`.
+pub const CLASSES: usize = 16;
+
+impl Plan {
+    /// The error says why these checkers can't answer the query.
+    pub fn new(nodes: &[Node], q: &Query) -> Result<Plan, &'static str> {
+        let predicates = predicates(nodes);
+        let pred = |id: usize| {
+            if predicates[id] { Ok(id) } else { Err("Unsupported: expected a state predicate") }
+        };
+        if q.fair.len() > CLASSES {
+            return Err("Unsupported: at most 16 fairness classes");
+        }
+        let test = match q.kind {
+            Kind::Invariant => Test::Invariant(pred(q.root)?),
+            Kind::Reach => Test::Reach(pred(q.root)?),
+            Kind::Recover => Test::Recover(pred(q.root)?),
+            Kind::CtlStar => return Err("Unsupported: use Stateright-TL for CTL*"),
+            Kind::Ltl => {
+                let n = &nodes[q.root];
+                // An atom's operands mean nothing, and may not be rows of the table.
+                let Some(a) = nodes.get(n.left) else {
+                    return Err("Invalid operand");
+                };
+                match (n.op, a.op) {
+                    (Op::LeadsTo, _) => Test::LeadsTo(pred(n.left)?, pred(n.right)?),
+                    (Op::Always, Op::Eventually) => Test::Recur(pred(a.left)?),
+                    (Op::Eventually, Op::Always) => Test::Stable(pred(a.left)?),
+                    (Op::Always, Op::Implies) if nodes[a.right].op == Op::Eventually => {
+                        Test::LeadsTo(pred(a.left)?, pred(nodes[a.right].left)?)
+                    }
+                    (Op::Eventually, _) => Test::Eventually(pred(n.left)?),
+                    (Op::Always, _) => Test::Always(pred(n.left)?),
+                    _ => return Err("Unsupported: use Stateright-TL for this LTL formula"),
+                }
+            }
+        };
+        Ok(Plan { test, fair: q.fair.clone() })
+    }
+}
+
+/// Which rows are Boolean combinations of state atoms.
+fn predicates(nodes: &[Node]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let is = match n.op {
+            Op::State => true,
+            Op::Not => out[n.left],
+            Op::And | Op::Or | Op::Implies => out[n.left] && out[n.right],
+            _ => false,
+        };
+        out.push(is);
+    }
+    out
+}

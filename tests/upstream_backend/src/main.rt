@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+//! The upstream backend with a client in the same process: each supported shape, the reasons for
+//! refusing the others, the limits and a client that changes. `tests/differential_upstream.py`
+//! compares the executable with the original on random graphs.
+
+use sr_json::Value;
+use sr_protocol::{Action, Assumption, Budget, Kind, Node, Op, Peer, Query, Request, Row};
+
+/// Gives the edges of a graph whose states are numbered in the order of discovery. `p` is row 0 of the
+/// formula table and holds in the states of `truth`. Row 1 is a step atom, on edges marked `true`.
+#[derive(Clone)]
+struct Client {
+    edges: Vec<Vec<(usize, bool)>>,
+    truth: Vec<usize>,
+    asked: usize,
+    changes: bool,
+}
+
+impl Peer for Client {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        self.asked += 1;
+        let mut actions = Vec::new();
+        for (to, marked) in &self.edges[id] {
+            let truth = if *marked { vec![1] } else { vec![] };
+            let name = if self.changes && self.asked > self.edges.len() { "new" } else { "old" };
+            actions.push(Action { name: name.to_string(), to: *to, truth });
+        }
+        Ok(Row { truth: if self.truth.contains(&id) { vec![0] } else { vec![] }, actions })
+    }
+}
+
+fn node(op: Op, left: usize, right: usize) -> Node {
+    Node { op, name: if op.operands() == 0 { "atom".to_string() } else { String::new() }, left, right }
+}
+
+fn table(more: Vec<Node>) -> Vec<Node> {
+    let mut nodes = vec![node(Op::State, 0, 0), node(Op::Step, 0, 0)];
+    nodes.extend(more);
+    nodes
+}
+
+fn request(nodes: Vec<Node>, kind: Kind, classes: usize) -> Request {
+    let root = if matches!(kind, Kind::Ltl | Kind::CtlStar) { nodes.len() - 1 } else { 0 };
+    let limits = Budget { states: None, edges: None, depth: None, product_nodes: None, product_edges: None };
+    let fair = vec![Assumption { id: 1, strong: false }; classes];
+    Request { tlc: false, limits, initial: vec![0], nodes, queries: vec![Query { kind, root, fair }] }
+}
+
+fn answer(request: &Request, client: &Client) -> Result<Value, String> {
+    request.validate()?;
+    let report = sr_upstream::run(request, client.clone())?;
+    Ok(report.get("results").unwrap().as_list().unwrap()[0].clone())
+}
+
+/// The verdict, or the reason why there is none.
+fn verdict(request: &Request, client: &Client) -> String {
+    let result = answer(request, client).unwrap();
+    let text = match result.get("reason") {
+        Some(why) => why,
+        None => result.get("verdict").unwrap(),
+    };
+    text.as_str().unwrap().to_string()
+}
+
+/// 0 and 1 alternate, and a marked edge leads from 0 to 2, where `p` holds forever.
+fn client() -> Client {
+    Client { edges: vec![vec![(1, false), (2, true)], vec![(0, false)], vec![]], truth: vec![2], asked: 0, changes: false }
+}
+
+fn main() {
+    shapes();
+    limits();
+    refusals();
+    failures();
+}
+
+fn shapes() {
+    let c = client();
+    assert_eq!(verdict(&request(table(vec![]), Kind::Invariant, 0), &c), "Violated");
+    assert_eq!(verdict(&request(table(vec![]), Kind::Reach, 0), &c), "Witness");
+    assert_eq!(verdict(&request(table(vec![]), Kind::Recover, 0), &c), "Verified");
+    let mut never = c.clone();
+    never.truth.clear();
+    assert_eq!(verdict(&request(table(vec![]), Kind::Reach, 0), &never), "Unreachable");
+
+    let eventually = |classes: usize| request(table(vec![node(Op::Eventually, 0, 0)]), Kind::Ltl, classes);
+    assert_eq!(verdict(&eventually(0), &c), "Violated");
+    // The marked step is enabled only every other time.
+    assert_eq!(verdict(&eventually(1), &c), "Violated");
+    let mut strong = eventually(1);
+    strong.queries[0].fair[0].strong = true;
+    assert_eq!(verdict(&strong, &c), "Verified");
+
+    let nested = |outer: Op, inner: Op| request(table(vec![node(inner, 0, 0), node(outer, 2, 0)]), Kind::Ltl, 0);
+    assert_eq!(verdict(&nested(Op::Always, Op::Eventually), &c), "Violated");
+    assert_eq!(verdict(&nested(Op::Eventually, Op::Always), &c), "Violated");
+    let mut fair = nested(Op::Eventually, Op::Always);
+    fair.queries[0].fair = strong.queries[0].fair.clone();
+    assert_eq!(verdict(&fair, &c), "Verified");
+    assert_eq!(verdict(&nested(Op::Always, Op::Not), &c), "Violated");
+    let leads = request(table(vec![node(Op::LeadsTo, 0, 0)]), Kind::Ltl, 0);
+    assert_eq!(verdict(&leads, &c), "Verified");
+    let implied = vec![node(Op::Not, 0, 0), node(Op::Eventually, 0, 0), node(Op::Implies, 2, 3), node(Op::Always, 4, 0)];
+    assert_eq!(verdict(&request(table(implied), Kind::Ltl, 0), &c), "Violated");
+
+    // The dead end in 2 repeats through a stutter with slot -1.
+    let result = answer(&nested(Op::Always, Op::Not), &c).unwrap();
+    assert_eq!(
+        result.render(),
+        "{\"verdict\":\"Violated\",\"trace\":{\"start\":0,\"prefix\":[{\"slot\":1,\"action\":\"old\",\"to\":2}],\
+         \"cycle\":[{\"slot\":-1,\"action\":\"\",\"to\":2}]}}"
+    );
+}
+
+fn limits() {
+    let c = client();
+    let with = |change: fn(&mut Budget)| {
+        let mut r = request(table(vec![]), Kind::Recover, 0);
+        change(&mut r.limits);
+        verdict(&r, &c)
+    };
+    assert_eq!(with(|b| b.states = Some(2)), "States");
+    assert_eq!(with(|b| b.states = Some(3)), "Verified");
+    assert_eq!(with(|b| b.states = Some(0)), "States");
+    assert_eq!(with(|b| b.depth = Some(0)), "Depth");
+    assert_eq!(with(|b| b.depth = Some(1)), "Verified");
+    // Three steps and the stutter.
+    assert_eq!(with(|b| b.edges = Some(3)), "Edges");
+    assert_eq!(with(|b| b.edges = Some(4)), "Verified");
+}
+
+fn refusals() {
+    let c = client();
+    let ltl = |more: Vec<Node>| verdict(&request(table(more), Kind::Ltl, 0), &c);
+    let other = "Unsupported: use Stateright-TL for this LTL formula";
+    assert_eq!(ltl(vec![node(Op::Next, 0, 0)]), other);
+    assert_eq!(ltl(vec![node(Op::Until, 0, 0)]), other);
+    let atom = "Unsupported: expected a state predicate";
+    assert_eq!(ltl(vec![node(Op::Always, 1, 0)]), atom);
+    assert_eq!(ltl(vec![node(Op::Next, 0, 0), node(Op::LeadsTo, 0, 2)]), atom);
+    let mut dangling = node(Op::State, 9, 9);
+    dangling.name = "q".to_string();
+    assert_eq!(ltl(vec![dangling]), "Invalid operand");
+    let star = vec![node(Op::Eventually, 0, 0), node(Op::Forall, 2, 0)];
+    assert_eq!(verdict(&request(table(star), Kind::CtlStar, 0), &c), "Unsupported: use Stateright-TL for CTL*");
+    let classes = |n: usize| verdict(&request(table(vec![node(Op::Eventually, 0, 0)]), Kind::Ltl, n), &c);
+    assert_eq!(classes(17), "Unsupported: at most 16 fairness classes");
+    assert_eq!(classes(16), "Violated");
+}
+
+fn failures() {
+    let mut c = client();
+    c.changes = true;
+    let reach = request(table(vec![]), Kind::Reach, 0);
+    assert_eq!(answer(&reach, &c), Err("Client model changed during replay".to_string()));
+    let mut c = client();
+    c.edges[0].push((7, false));
+    assert_eq!(answer(&reach, &c), Err("non-dense successor ID".to_string()));
+}

@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+//! `stateright-upstream`: the classic checkers behind the `stateright/1` protocol, for a second
+//! verdict that shares no search code with `stateright-engine`.
+
+fn main() {
+    if let Err(e) = serve() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn serve() -> Result<(), String> {
+    sr_protocol::deadline()?;
+    let request = sr_protocol::decode_request(&sr_protocol::receive()?)?;
+    let report = sr_upstream::run(&request, sr_protocol::Stdio)?;
+    sr_protocol::send(&report)
+}

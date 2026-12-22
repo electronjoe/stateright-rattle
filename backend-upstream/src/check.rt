@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+//! One query as a model of the classic checkers.
+//!
+//! `F G p` has no property of its own there. A counterexample is a fair path that visits `!p`
+//! again and again. So every state gets an exit to a new goal state, and one more weak fairness
+//! class holds every exit and every step from a state with `!p`. That class is always enabled, so a
+//! fair path that never reaches the goal takes steps from `!p` again and again. The converse holds
+//! too, and the client's classes have no exits. So `F goal` fails here just when `F G p` fails there.
+
+use crate::graph::Graph;
+use crate::plan::{CLASSES, Plan, Test};
+use sr_checker::{CheckerBuilder, Path};
+use sr_json::Value;
+use sr_protocol::{Peer, hop, inconclusive};
+use std::collections::HashSet;
+use std::sync::Arc;
+use stateright::{Fairness, Model, Property};
+
+const NAME: &str = "query";
+
+pub struct Check {
+    graph: Arc<Graph>,
+    plan: Plan,
+}
+
+/// A state and the position of one of its steps, which tells parallel edges apart and gives a
+/// fairness callback the state it starts from. `None` is the exit for `F G p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    from: usize,
+    slot: Option<usize>,
+}
+
+pub fn run<P: Peer>(graph: &Arc<Graph>, plan: Plan, peer: &mut P) -> Result<Value, String> {
+    let check = Check { graph: Arc::clone(graph), plan };
+    let reach = matches!(check.plan.test, Test::Reach(_));
+    let expected = graph.rows.len() + if check.is_stable() { 1 } else { 0 };
+    let done = CheckerBuilder::new(check).threads(1).spawn_bfs().join();
+    // The coverage invariant keeps the search going after a discovery, so every state gets counted.
+    // If two of them share a fingerprint, then there is no verdict.
+    if done.unique_state_count() != expected {
+        return Ok(inconclusive("Upstream state count differs from exact client IDs"));
+    }
+    let mut fields = Vec::new();
+    match done.discovery(NAME) {
+        Some(path) => {
+            fields.push(("verdict", Value::text(if reach { "Witness" } else { "Violated" })));
+            fields.push(("trace", trace(graph, path, peer)?));
+        }
+        None => fields.push(("verdict", Value::text(if reach { "Unreachable" } else { "Verified" }))),
+    }
+    Ok(Value::object(fields))
+}
+
+/// Renders a path, after the client has given each of its rows again.
+fn trace<P: Peer>(graph: &Graph, path: Path<usize, Edge>, peer: &mut P) -> Result<Value, String> {
+    let cycle = path.loop_start();
+    let steps = path.into_vec();
+    let mut seen = HashSet::new();
+    let mut hops = Vec::new();
+    for (id, action) in &steps {
+        let Some(row) = graph.rows.get(*id) else {
+            return Err("private state in trace".to_string());
+        };
+        if seen.insert(*id) && graph.row(*id, peer)? != *row {
+            return Err("Client model changed during replay".to_string());
+        }
+        if let Some(e) = action {
+            let Some(k) = e.slot else {
+                return Err("private exit in trace".to_string());
+            };
+            let a = &row.actions[k];
+            let slot = if a.name.is_empty() { -1 } else { k as i64 };
+            hops.push(hop(slot, &a.name, a.to));
+        }
+    }
+    let mut around = Vec::new();
+    if let Some(start) = cycle {
+        if start >= hops.len() || steps[start].0 != steps[steps.len() - 1].0 {
+            return Err("invalid upstream cycle".to_string());
+        }
+        around = hops.split_off(start);
+    }
+    Ok(Value::object(vec![
+        ("start", Value::number(steps[0].0)),
+        ("prefix", Value::List(hops)),
+        ("cycle", Value::List(around)),
+    ]))
+}
+
+impl Check {
+    fn is_stable(&self) -> bool {
+        matches!(self.plan.test, Test::Stable(_))
+    }
+
+    /// The state that only the exits lead to.
+    fn exit(&self) -> usize {
+        self.graph.rows.len()
+    }
+
+    fn goal(&self, s: &usize) -> bool {
+        match self.plan.test {
+            Test::Invariant(i)
+            | Test::Reach(i)
+            | Test::Recover(i)
+            | Test::Eventually(i)
+            | Test::LeadsTo(_, i)
+            | Test::Recur(i) => self.graph.labels[*s][i],
+            Test::Always(_) => false,
+            Test::Stable(_) => *s == self.exit(),
+        }
+    }
+
+    fn trigger(&self, s: &usize) -> bool {
+        match self.plan.test {
+            Test::LeadsTo(i, _) => self.graph.labels[*s][i],
+            Test::Always(i) => !self.graph.labels[*s][i],
+            _ => true,
+        }
+    }
+
+    fn class(&self, k: usize, e: &Edge) -> bool {
+        match e.slot {
+            Some(slot) => self.graph.rows[e.from].actions[slot].truth.contains(&self.plan.fair[k].id),
+            None => false,
+        }
+    }
+
+    fn bad_or_exit(&self, e: &Edge) -> bool {
+        match self.plan.test {
+            Test::Stable(i) => e.slot.is_none() || !self.graph.labels[e.from][i],
+            _ => false,
+        }
+    }
+}
+
+/// A `Fairness` takes a function pointer, which can't capture which of the query's classes it is for.
+/// So there is one for each position.
+const CALLBACKS: [fn(&Check, &Edge) -> bool; CLASSES] = [
+    |c, e| c.class(0, e),
+    |c, e| c.class(1, e),
+    |c, e| c.class(2, e),
+    |c, e| c.class(3, e),
+    |c, e| c.class(4, e),
+    |c, e| c.class(5, e),
+    |c, e| c.class(6, e),
+    |c, e| c.class(7, e),
+    |c, e| c.class(8, e),
+    |c, e| c.class(9, e),
+    |c, e| c.class(10, e),
+    |c, e| c.class(11, e),
+    |c, e| c.class(12, e),
+    |c, e| c.class(13, e),
+    |c, e| c.class(14, e),
+    |c, e| c.class(15, e),
+];
+
+impl Model for Check {
+    type State = usize;
+    type Action = Edge;
+
+    fn init_states(&self) -> Vec<usize> {
+        self.graph.initial.clone()
+    }
+
+    fn actions(&self, state: &usize, out: &mut Vec<Edge>) {
+        let from = *state;
+        if from == self.exit() {
+            return;
+        }
+        for k in 0..self.graph.rows[from].actions.len() {
+            out.push(Edge { from, slot: Some(k) });
+        }
+        if self.is_stable() {
+            out.push(Edge { from, slot: None });
+        }
+    }
+
+    fn next_state(&self, state: &usize, e: Edge) -> Option<usize> {
+        Some(match e.slot {
+            Some(k) => self.graph.rows[*state].actions[k].to,
+            None => self.exit(),
+        })
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let goal = |c: &Check, s: &usize| c.goal(s);
+        let query = match self.plan.test {
+            Test::Invariant(_) => Property::always(NAME, goal),
+            Test::Reach(_) => Property::sometimes(NAME, goal),
+            Test::Recover(_) => Property::always_reachable(NAME, goal),
+            Test::Eventually(_) | Test::Stable(_) => Property::eventually(NAME, goal),
+            Test::Always(_) | Test::Recur(_) | Test::LeadsTo(_, _) => {
+                Property::leads_to(NAME, |c, s| c.trigger(s), goal)
+            }
+        };
+        vec![query, Property::always("coverage", |_, _| true)]
+    }
+
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        let mut out = Vec::new();
+        for k in 0..self.plan.fair.len() {
+            let taken = CALLBACKS[k];
+            out.push(if self.plan.fair[k].strong { Fairness::strong(taken) } else { Fairness::weak(taken) });
+        }
+        if self.is_stable() {
+            out.push(Fairness::weak(|c, e| c.bad_or_exit(e)));
+        }
+        out
+    }
+}

@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+//! The upstream backend: loads a client's graph and answers each query with the fingerprinting
+//! breadth-first checker. From the `engine-upstream` of Stateright Frontends 0.4.0.
+//!
+//! It gives a second verdict, so it doesn't use `stateright::temporal`.
+
+mod check;
+mod graph;
+mod plan;
+
+use graph::Graph;
+use plan::Plan;
+use sr_json::Value;
+use sr_protocol::{Peer, Request, VERSION, inconclusive};
+use std::sync::Arc;
+
+pub const BACKEND: &str = "stateright";
+
+/// Answers a validated request.
+pub fn run<P: Peer>(request: &Request, mut peer: P) -> Result<Value, String> {
+    let mut fields = vec![("version", Value::text(VERSION)), ("backend", Value::text(BACKEND))];
+    let mut results = Vec::new();
+    match Graph::load(request, &mut peer)? {
+        Err(limit) => {
+            for _ in &request.queries {
+                results.push(inconclusive(limit));
+            }
+        }
+        Ok(loaded) => {
+            let graph = Arc::new(loaded);
+            fields.push(("complete", graph.stats()));
+            for q in &request.queries {
+                results.push(match Plan::new(&request.nodes, q) {
+                    Ok(plan) => check::run(&graph, plan, &mut peer)?,
+                    Err(why) => inconclusive(why),
+                });
+            }
+        }
+    }
+    fields.push(("results", Value::List(results)));
+    Ok(Value::object(fields))
+}
