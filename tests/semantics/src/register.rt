@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+use sr_semantics::SequentialSpec;
+use sr_semantics::register::*;
+
+pub fn models_expected_semantics() {
+    let mut r = Register('A');
+    assert_eq!(r.invoke(&RegisterOp::Read),       RegisterRet::ReadOk('A'));
+    assert_eq!(r.invoke(&RegisterOp::Write('B')), RegisterRet::WriteOk);
+    assert_eq!(r.invoke(&RegisterOp::Read),       RegisterRet::ReadOk('B'));
+}
+
+pub fn accepts_valid_histories() {
+    assert!(Register('A').is_valid_history(vec![]));
+    assert!(Register('A').is_valid_history(vec![
+        (RegisterOp::Read,       RegisterRet::ReadOk('A')),
+        (RegisterOp::Write('B'), RegisterRet::WriteOk),
+        (RegisterOp::Read,       RegisterRet::ReadOk('B')),
+        (RegisterOp::Write('C'), RegisterRet::WriteOk),
+        (RegisterOp::Read,       RegisterRet::ReadOk('C')),
+    ]));
+}
+
+pub fn rejects_invalid_histories() {
+    assert!(!Register('A').is_valid_history(vec![
+        (RegisterOp::Read,       RegisterRet::ReadOk('B')),
+        (RegisterOp::Write('B'), RegisterRet::WriteOk),
+    ]));
+    assert!(!Register('A').is_valid_history(vec![
+        (RegisterOp::Write('B'), RegisterRet::WriteOk),
+        (RegisterOp::Read,       RegisterRet::ReadOk('A')),
+    ]));
+}

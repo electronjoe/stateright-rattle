@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+//! A register that keeps the first value written. Writing an equal value again succeeds.
+
+use crate::SequentialSpec;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WORegister<T>(pub Option<T>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WORegisterOp<T> {
+    Write(T),
+    Read,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WORegisterRet<T> {
+    WriteOk,
+    WriteFail,
+    ReadOk(Option<T>),
+}
+
+impl<T> Default for WORegister<T> {
+    fn default() -> Self {
+        WORegister(None)
+    }
+}
+
+impl<T: Clone + PartialEq> WORegister<T> {
+    fn write(&mut self, v: &T) -> bool {
+        if let Some(old) = &self.0 {
+            return old == v;
+        }
+        self.0 = Some(v.clone());
+        true
+    }
+}
+
+impl<T: Clone + PartialEq> SequentialSpec for WORegister<T> {
+    type Op = WORegisterOp<T>;
+    type Ret = WORegisterRet<T>;
+
+    fn invoke(&mut self, op: &WORegisterOp<T>) -> WORegisterRet<T> {
+        match op {
+            WORegisterOp::Write(v) if self.write(v) => WORegisterRet::WriteOk,
+            WORegisterOp::Write(_) => WORegisterRet::WriteFail,
+            WORegisterOp::Read => WORegisterRet::ReadOk(self.0.clone()),
+        }
+    }
+
+    fn is_valid_step(&mut self, op: &WORegisterOp<T>, ret: &WORegisterRet<T>) -> bool {
+        match (op, ret) {
+            (WORegisterOp::Write(v), WORegisterRet::WriteOk) => self.write(v),
+            (WORegisterOp::Write(v), WORegisterRet::WriteFail) => match &self.0 {
+                Some(old) => old != v,
+                None => false,
+            },
+            (WORegisterOp::Read, WORegisterRet::ReadOk(v)) => self.0 == *v,
+            _ => false,
+        }
+    }
+}

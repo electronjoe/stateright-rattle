@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+//! A register that can be read and written.
+
+use crate::SequentialSpec;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Register<T>(pub T);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RegisterOp<T> {
+    Write(T),
+    Read,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RegisterRet<T> {
+    WriteOk,
+    ReadOk(T),
+}
+
+impl<T: Clone + PartialEq> SequentialSpec for Register<T> {
+    type Op = RegisterOp<T>;
+    type Ret = RegisterRet<T>;
+
+    fn invoke(&mut self, op: &RegisterOp<T>) -> RegisterRet<T> {
+        match op {
+            RegisterOp::Write(v) => {
+                self.0 = v.clone();
+                RegisterRet::WriteOk
+            }
+            RegisterOp::Read => RegisterRet::ReadOk(self.0.clone()),
+        }
+    }
+
+    fn is_valid_step(&mut self, op: &RegisterOp<T>, ret: &RegisterRet<T>) -> bool {
+        match (op, ret) {
+            (RegisterOp::Write(v), RegisterRet::WriteOk) => {
+                self.0 = v.clone();
+                true
+            }
+            (RegisterOp::Read, RegisterRet::ReadOk(v)) => self.0 == *v,
+            _ => false,
+        }
+    }
+}
