@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+//! From Stateright's `visitor.rs`.
+
+use crate::Path;
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use stateright::Model;
+
+/// Runs on every state that a checker evaluates, with a path to it. Rebuilding the paths is slow.
+pub trait CheckerVisitor<M: Model> {
+    fn visit(&self, model: &M, path: Path<M::State, M::Action>);
+}
+
+impl<M, F> CheckerVisitor<M> for F
+where
+    M: Model,
+    F: Fn(Path<M::State, M::Action>),
+{
+    fn visit(&self, _: &M, path: Path<M::State, M::Action>) {
+        self(path)
+    }
+}
+
+/// Keeps every path. Its clones share what they have recorded, so keep one to read it.
+pub struct PathRecorder<M: Model> {
+    paths: Arc<Mutex<HashSet<Path<M::State, M::Action>>>>,
+}
+
+impl<M: Model> PathRecorder<M>
+where
+    M::State: Eq + Hash,
+    M::Action: Eq + Hash,
+{
+    pub fn new() -> Self {
+        PathRecorder { paths: Arc::new(Mutex::new(HashSet::new())) }
+    }
+}
+
+impl<M: Model> PathRecorder<M>
+where
+    M::State: Eq + Hash + Clone,
+    M::Action: Eq + Hash + Clone,
+{
+    pub fn paths(&self) -> HashSet<Path<M::State, M::Action>> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+impl<M: Model> Clone for PathRecorder<M> {
+    fn clone(&self) -> Self {
+        PathRecorder { paths: Arc::clone(&self.paths) }
+    }
+}
+
+impl<M: Model> CheckerVisitor<M> for PathRecorder<M>
+where
+    M::State: Eq + Hash,
+    M::Action: Eq + Hash,
+{
+    fn visit(&self, _: &M, path: Path<M::State, M::Action>) {
+        self.paths.lock().unwrap().insert(path);
+    }
+}
+
+/// Keeps every state in the order of evaluation. Its clones share what they have recorded.
+pub struct StateRecorder<M: Model> {
+    states: Arc<Mutex<Vec<M::State>>>,
+}
+
+impl<M: Model> StateRecorder<M> {
+    pub fn new() -> Self {
+        StateRecorder { states: Arc::new(Mutex::new(Vec::new())) }
+    }
+}
+
+impl<M: Model> StateRecorder<M>
+where
+    M::State: Clone,
+{
+    pub fn states(&self) -> Vec<M::State> {
+        self.states.lock().unwrap().clone()
+    }
+}
+
+impl<M: Model> Clone for StateRecorder<M> {
+    fn clone(&self) -> Self {
+        StateRecorder { states: Arc::clone(&self.states) }
+    }
+}
+
+impl<M: Model> CheckerVisitor<M> for StateRecorder<M>
+where
+    M::State: Clone,
+{
+    fn visit(&self, _: &M, path: Path<M::State, M::Action>) {
+        self.states.lock().unwrap().push(path.last_state().clone());
+    }
+}

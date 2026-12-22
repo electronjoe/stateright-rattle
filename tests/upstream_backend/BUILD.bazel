@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "upstream_backend",
+    deps = [
+        "//backend-upstream:sr_upstream",
+        "//json:sr_json",
+        "//protocol:sr_protocol",
+        "@rattle//library/std",
+    ],
+)

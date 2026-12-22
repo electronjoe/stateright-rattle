@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+use sr_checker::{Check, Checker};
+use std::collections::{BTreeMap, BTreeSet};
+use stateright::{Fairness, Model, Property};
+
+pub type Class = fn(&DGraph, &u8) -> bool;
+
+/// A directed graph, given by paths from initial states. An action is the state that it leads to.
+#[derive(Clone)]
+pub struct DGraph {
+    inits: BTreeSet<u8>,
+    edges: BTreeMap<u8, BTreeSet<u8>>,
+    properties: Vec<Property<DGraph>>,
+    fairness: Vec<Fairness<DGraph>>,
+}
+
+impl DGraph {
+    pub fn with_properties(properties: Vec<Property<DGraph>>) -> DGraph {
+        DGraph { inits: BTreeSet::new(), edges: BTreeMap::new(), properties, fairness: Vec::new() }
+    }
+
+    pub fn with_property(property: Property<DGraph>) -> DGraph {
+        DGraph::with_properties(vec![property])
+    }
+
+    pub fn with_path(mut self, path: Vec<u8>) -> DGraph {
+        self.inits.insert(path[0]);
+        for i in 1..path.len() {
+            self.edges.entry(path[i - 1]).or_insert(BTreeSet::new()).insert(path[i]);
+        }
+        self
+    }
+
+    pub fn with_fairness(mut self, taken: Class) -> DGraph {
+        self.fairness.push(Fairness::weak(taken));
+        self
+    }
+
+    pub fn with_strong_fairness(mut self, taken: Class) -> DGraph {
+        self.fairness.push(Fairness::strong(taken));
+        self
+    }
+
+    pub fn check(self) -> Checker<DGraph> {
+        self.checker().spawn_bfs().join()
+    }
+}
+
+impl Model for DGraph {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        self.inits.iter().copied().collect()
+    }
+
+    fn actions(&self, state: &u8, actions: &mut Vec<u8>) {
+        if let Some(all) = self.edges.get(state) {
+            for to in all {
+                actions.push(*to);
+            }
+        }
+    }
+
+    fn next_state(&self, _: &u8, action: u8) -> Option<u8> {
+        Some(action)
+    }
+
+    fn properties(&self) -> Vec<Property<DGraph>> {
+        self.properties.clone()
+    }
+
+    fn fairness(&self) -> Vec<Fairness<DGraph>> {
+        self.fairness.clone()
+    }
+}

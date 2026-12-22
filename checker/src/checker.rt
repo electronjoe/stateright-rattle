@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+//! A running or finished check. From Stateright's `checker.rs`.
+
+use crate::falsify::{falsifies, reaches};
+use crate::report::{DiscoveryClassification, ReportData, ReportDiscovery, Reporter};
+use crate::shared::Shared;
+use crate::{Fingerprint, Path};
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
+use std::time::Instant;
+use stateright::{Expectation, Model, Property};
+
+/// What the `spawn` methods of `CheckerBuilder` return. Dropping it stops the check.
+#[must_use = "checkers run on background threads, so call join or report"]
+pub struct Checker<M: Model> {
+    shared: Arc<Shared<M>>,
+    handles: Vec<JoinHandle<()>>,
+    reachability: bool,
+}
+
+impl<M: Model> Drop for Checker<M> {
+    fn drop(&mut self) {
+        self.shared.abandon();
+    }
+}
+
+impl<M: Model> Checker<M> {
+    pub(crate) fn new(shared: Arc<Shared<M>>, handles: Vec<JoinHandle<()>>, reachability: bool) -> Self {
+        Checker { shared, handles, reachability }
+    }
+
+    pub fn model(&self) -> &M {
+        &self.shared.model
+    }
+
+    /// How many states have been generated, repeats included.
+    pub fn state_count(&self) -> usize {
+        self.shared.count_states()
+    }
+
+    /// How many fingerprints have been generated. A simulation doesn't keep track, and gives
+    /// `state_count`.
+    pub fn unique_state_count(&self) -> usize {
+        match self.shared.table.len() {
+            0 => self.state_count(),
+            n => n,
+        }
+    }
+
+    /// The greatest depth so far. An initial state has depth 1, but 0 in a simulation.
+    pub fn max_depth(&self) -> usize {
+        self.shared.depth.load(Ordering::Relaxed)
+    }
+
+    /// Whether each property has a discovery, or the check has ended.
+    pub fn is_done(&self) -> bool {
+        self.shared.has_ended() || self.shared.complete()
+    }
+
+    /// Whether this is a kind of check that decides `always_reachable` properties.
+    pub fn checks_reachability(&self) -> bool {
+        self.reachability
+    }
+
+    /// Lets an on-demand check expand this state, if it is pending.
+    pub fn check_fingerprint(&self, state: Fingerprint) {
+        self.shared.control.check(state);
+    }
+
+    /// Lets an on-demand check go on without being asked.
+    pub fn run_to_completion(&self) {
+        self.shared.control.run();
+    }
+
+    /// Waits for the check to end. An on-demand one only does so after `run_to_completion`.
+    pub fn join(mut self) -> Self {
+        for h in std::mem::take(&mut self.handles) {
+            let _ = h.join();
+        }
+        self
+    }
+
+    fn property(&self, name: &str) -> Option<&Property<M>> {
+        for p in &self.shared.properties {
+            if p.name == name {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+impl<M: Model> Checker<M>
+where
+    M::State: Clone,
+    M::Action: Clone,
+{
+    pub fn discoveries(&self) -> BTreeMap<&'static str, Path<M::State, M::Action>> {
+        let mut out = BTreeMap::new();
+        for (name, (indices, loop_start)) in self.shared.discoveries() {
+            out.insert(name, self.shared.path(&indices).with_loop_start(loop_start));
+        }
+        out
+    }
+
+    pub fn discovery(&self, name: &str) -> Option<Path<M::State, M::Action>> {
+        let (indices, loop_start) = self.shared.discoveries().remove(name)?;
+        Some(self.shared.path(&indices).with_loop_start(loop_start))
+    }
+
+    /// Whether the discovery of a property is an example or a counterexample.
+    pub fn discovery_classification(&self, name: &str) -> Option<DiscoveryClassification> {
+        Some(if self.property(name)?.expectation.discovery_is_failure() {
+            DiscoveryClassification::Counterexample
+        } else {
+            DiscoveryClassification::Example
+        })
+    }
+
+    /// Reports the progress until the check ends, and then what it has found.
+    pub fn report<R: Reporter<M>>(self, reporter: &mut R) -> Self {
+        let start = Instant::now();
+        while !self.shared.has_ended() {
+            reporter.report_checking(self.progress(start, false));
+            self.shared.wait(reporter.delay());
+        }
+        let ended = self.join();
+        reporter.report_checking(ended.progress(start, true));
+        let mut found = BTreeMap::new();
+        for (name, path) in ended.discoveries() {
+            if let Some(classification) = ended.discovery_classification(name) {
+                found.insert(name, ReportDiscovery { path, classification });
+            }
+        }
+        reporter.report_discoveries(ended.model(), found);
+        ended
+    }
+
+    fn progress(&self, start: Instant, done: bool) -> ReportData {
+        ReportData {
+            total_states: self.state_count(),
+            unique_states: self.unique_state_count(),
+            max_depth: self.max_depth(),
+            duration: start.elapsed(),
+            done,
+        }
+    }
+}
+
+/// Each `assert_` method panics with the error of the `verify_` method that it is named after.
+impl<M: Model> Checker<M>
+where
+    M::State: Clone + PartialEq + Debug + Hash,
+    M::Action: Clone + PartialEq + Debug,
+{
+    /// Whether each `sometimes` property has an example and no other property has a counterexample.
+    pub fn verify_properties(&self) -> Result<(), String> {
+        for p in &self.shared.properties {
+            if p.expectation.discovery_is_failure() {
+                self.verify_no_discovery(p.name)?;
+            } else {
+                self.verify_any_discovery(p.name)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_any_discovery(&self, name: &str) -> Result<Path<M::State, M::Action>, String> {
+        match self.discovery(name) {
+            Some(path) => Ok(path),
+            None => Err(self.missing(name)),
+        }
+    }
+
+    fn missing(&self, name: &str) -> String {
+        let why = if self.is_done() { "." } else { ", but model checking is incomplete." };
+        format!("Discovery for \"{}\" not found{}", name, why)
+    }
+
+    /// It is also an error if the check doesn't decide this property or hasn't ended.
+    pub fn verify_no_discovery(&self, name: &str) -> Result<(), String> {
+        let Some(p) = self.property(name) else {
+            return Err(format!("Unknown property \"{}\"", name));
+        };
+        if p.expectation == Expectation::Reachable && !self.reachability {
+            return Err(format!("Cannot verify \"{}\": always_reachable requires BFS or DFS", name));
+        }
+        if let Some(path) = self.discovery(name) {
+            let kind = if p.expectation.discovery_is_failure() { "counterexample" } else { "example" };
+            return Err(format!(
+                "Unexpected \"{}\" {} {}Last state: {:?}",
+                name,
+                kind,
+                path,
+                path.last_state()
+            ));
+        }
+        if self.is_done() { Ok(()) } else { Err(self.missing(name)) }
+    }
+
+    /// Whether there is a discovery and these actions would be one too.
+    pub fn verify_discovery(&self, name: &str, actions: &[M::Action]) -> Result<(), String> {
+        let Some(p) = self.property(name) else {
+            return Err(format!("Unknown property \"{}\"", name));
+        };
+        let found = self.verify_any_discovery(name)?;
+        let model = self.model();
+        let mut info = "";
+        for init in model.init_states() {
+            if let Some(path) = Path::from_actions(model, init, actions) {
+                let valid = match p.expectation {
+                    Expectation::Always => !(p.condition)(model, path.last_state()),
+                    Expectation::Sometimes => (p.condition)(model, path.last_state()),
+                    Expectation::Eventually => {
+                        info = " (incorrect counterexample satisfies eventually property, or \
+                                neither ends nor ends in a fair cycle)";
+                        falsifies(model, p, path.steps())
+                    }
+                    Expectation::Reachable => {
+                        info = " (a path from its last state satisfies the property)";
+                        !reaches(model, path.last_state(), p.condition)
+                    }
+                };
+                if valid {
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!(
+            "Invalid discovery for \"{}\"{}, but a valid one was found. found={:?}",
+            name,
+            info,
+            found.into_actions()
+        ))
+    }
+
+    pub fn assert_properties(&self) {
+        expect(self.verify_properties());
+    }
+
+    pub fn assert_any_discovery(&self, name: &str) -> Path<M::State, M::Action> {
+        expect(self.verify_any_discovery(name))
+    }
+
+    pub fn assert_no_discovery(&self, name: &str) {
+        expect(self.verify_no_discovery(name));
+    }
+
+    pub fn assert_discovery(&self, name: &str, actions: &[M::Action]) {
+        expect(self.verify_discovery(name, actions));
+    }
+}
+
+fn expect<T>(result: Result<T, String>) -> T {
+    match result {
+        Ok(v) => v,
+        Err(why) => panic!("{}", why),
+    }
+}

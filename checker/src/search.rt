@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+//! Breadth-first and depth-first search. From Stateright's `bfs.rs` and `dfs.rs`, which differ only in
+//! the end at which they add new states, and in symmetry, which only the latter has.
+
+use crate::builder::Options;
+use crate::fingerprint::fingerprint;
+use crate::liveness;
+use crate::market::Market;
+use crate::shared::{Shared, start};
+use crate::table::Place;
+use crate::turns::{Side, Turns};
+use crate::{Checker, Fingerprint};
+use std::collections::VecDeque;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use stateright::{Expectation, Model};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    Breadth,
+    Depth,
+}
+
+/// How many states a thread checks before it shares work and looks for reasons to stop.
+const BLOCK: usize = 1500;
+
+struct Job<State> {
+    state: State,
+    place: Place,
+    depth: usize,
+}
+
+pub(crate) fn spawn<M>(model: M, mut options: Options<M>, order: Order) -> Checker<M>
+where
+    M: Model + Send + Sync + 'static,
+    M::State: Hash + Clone + Send + 'static,
+    M::Action: Clone,
+{
+    if order == Order::Breadth {
+        options.symmetry = None;
+    }
+    let threads = options.threads;
+    let shared = Arc::new(Shared::new(model, options, threads + 1));
+    let mut first = VecDeque::new();
+    for (i, state) in shared.inits() {
+        shared.table.add(key(&shared, &state), Place::initial(i), 0);
+        shared.states.fetch_add(1, Ordering::Relaxed);
+        first.push_back(Job { state, place: Place::initial(i), depth: 1 });
+    }
+    let market = Arc::new(Market::new(threads, first));
+    let turns = Arc::new(Turns::new(threads == 1));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let market = Arc::clone(&market);
+        let turns = Arc::clone(&turns);
+        handles.push(start(&shared, move |c| {
+            work(c, &market, &turns, order);
+            market.close();
+            turns.end();
+        }));
+    }
+    handles.push(start(&shared, move |c| {
+        turns.wait(Side::Liveness);
+        liveness::check(c, &turns);
+        turns.end();
+    }));
+    Checker::new(shared, handles, true)
+}
+
+fn key<M: Model>(c: &Shared<M>, state: &M::State) -> Fingerprint
+where
+    M::State: Hash,
+{
+    match c.options.symmetry {
+        Some(representative) => fingerprint(&representative(state)),
+        None => fingerprint(state),
+    }
+}
+
+fn work<M>(c: &Shared<M>, market: &Market<Job<M::State>>, turns: &Turns, order: Order)
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    let mut pending = VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            pending = market.pop();
+            if pending.is_empty() {
+                return;
+            }
+        }
+        check_block(c, &mut pending, order);
+        if c.enough(c.count_states()) {
+            return;
+        }
+        if c.options.threads > 1 && pending.len() > 1 {
+            market.share(&mut pending);
+        }
+        turns.pass(Side::Search);
+    }
+}
+
+fn check_block<M>(c: &Shared<M>, pending: &mut VecDeque<Job<M::State>>, order: Order)
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    let model = &c.model;
+    let mut actions = Vec::new();
+    let mut deepest = 0;
+    for _ in 0..BLOCK {
+        let Some(Job { state, place, depth }) = pending.pop_back() else {
+            return;
+        };
+        if depth > deepest {
+            deepest = depth;
+            c.reach_depth(depth);
+        }
+        if c.too_deep(depth) {
+            continue;
+        }
+        c.visit(place);
+        let mut awaiting = false;
+        for p in &c.properties {
+            awaiting |= match p.expectation {
+                Expectation::Always | Expectation::Sometimes => {
+                    c.check_state(p, &state, || c.table.trail(place))
+                }
+                // The liveness thread checks these. Until it finds one, this counts states.
+                Expectation::Eventually | Expectation::Reachable => !c.has(p.name),
+            };
+        }
+        if !awaiting {
+            return;
+        }
+        model.actions(&state, &mut actions);
+        let mut index = 0;
+        let mut generated = 0;
+        for action in actions.drain(..) {
+            if let Some(next) = model.next_state(&state, action) {
+                if model.within_boundary(&next) {
+                    generated += 1;
+                    let key = key(c, &next);
+                    if c.table.add(key, place, index) {
+                        // Under symmetry this is the state itself and not its representative, to
+                        // which no action may lead from here.
+                        let job = Job { state: next, place: Place::at(key), depth: depth + 1 };
+                        match order {
+                            Order::Breadth => pending.push_front(job),
+                            Order::Depth => pending.push_back(job),
+                        }
+                    }
+                }
+            }
+            index += 1;
+        }
+        c.states.fetch_add(generated, Ordering::Relaxed);
+    }
+}

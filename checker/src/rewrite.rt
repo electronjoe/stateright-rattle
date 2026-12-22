@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+//! Renaming process IDs for symmetry reduction. From Stateright's `rewrite.rs` and `rewrite_plan.rs`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+/// How to rewrite values of type `R`, usually IDs that a sort has moved.
+pub struct RewritePlan<R, S> {
+    s: S,
+    f: fn(&R, &S) -> R,
+}
+
+impl<R, S> RewritePlan<R, S> {
+    pub fn new(s: S, f: fn(&R, &S) -> R) -> Self {
+        RewritePlan { s, f }
+    }
+
+    pub fn rewrite(&self, x: &R) -> R {
+        (self.f)(x, &self.s)
+    }
+
+    pub fn get_state(&self) -> &S {
+        &self.s
+    }
+}
+
+impl<R: Copy + From<usize>> RewritePlan<R, Vec<R>>
+where
+    usize: From<R>,
+{
+    /// The plan that puts `values` in order, where `R` is an index into them. The sort is stable.
+    /// An ID with no value stays as it is.
+    pub fn from_values_to_sort<V: Ord>(values: &[V]) -> Self {
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|a, b| values[*a].cmp(&values[*b]));
+        let mut renamed = vec![R::from(0); values.len()];
+        for new in 0..order.len() {
+            renamed[order[new]] = R::from(new);
+        }
+        RewritePlan { s: renamed, f: renamed_id::<R> }
+    }
+
+    /// Moves the elements of a list that has one for each sorted value, and rewrites each.
+    pub fn reindex<T: Rewrite<R>>(&self, indexed: &[T]) -> Vec<T> {
+        let mut old = vec![0; self.s.len()];
+        for i in 0..self.s.len() {
+            old[usize::from(self.s[i])] = i;
+        }
+        let mut out = Vec::with_capacity(old.len());
+        for i in old {
+            out.push(indexed[i].rewrite(self));
+        }
+        out
+    }
+}
+
+fn renamed_id<R: Copy>(x: &R, renamed: &Vec<R>) -> R
+where
+    usize: From<R>,
+{
+    match renamed.get(usize::from(*x)) {
+        Some(new) => *new,
+        None => *x,
+    }
+}
+
+/// A value that may hold IDs of type `R`.
+pub trait Rewrite<R> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self;
+}
+
+macro_rules! holds_none {
+    ($($t:ty),*) => {
+        $(impl<R> Rewrite<R> for $t {
+            fn rewrite<S>(&self, _: &RewritePlan<R, S>) -> Self {
+                self.clone()
+            }
+        })*
+    };
+}
+
+holds_none!((), bool, char, f32, f64, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, String);
+
+impl<R> Rewrite<R> for &'static str {
+    fn rewrite<S>(&self, _: &RewritePlan<R, S>) -> Self {
+        *self
+    }
+}
+
+impl<R, A: Rewrite<R>, B: Rewrite<R>> Rewrite<R> for (A, B) {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        (self.0.rewrite(plan), self.1.rewrite(plan))
+    }
+}
+
+impl<R, T: Rewrite<R>> Rewrite<R> for Arc<T> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        Arc::new((**self).rewrite(plan))
+    }
+}
+
+impl<R, T: Rewrite<R>> Rewrite<R> for Option<T> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        match self {
+            Some(v) => Some(v.rewrite(plan)),
+            None => None,
+        }
+    }
+}
+
+impl<R, T: Rewrite<R>> Rewrite<R> for Vec<T> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        let mut out = Vec::with_capacity(self.len());
+        for v in self {
+            out.push(v.rewrite(plan));
+        }
+        out
+    }
+}
+
+impl<R, T: Rewrite<R>> Rewrite<R> for VecDeque<T> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        let mut out = VecDeque::new();
+        for v in self.iter() {
+            out.push_back(v.rewrite(plan));
+        }
+        out
+    }
+}
+
+impl<R, T: Ord + Rewrite<R>> Rewrite<R> for BTreeSet<T> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        let mut out = BTreeSet::new();
+        for v in self.iter() {
+            out.insert(v.rewrite(plan));
+        }
+        out
+    }
+}
+
+impl<R, K: Ord + Rewrite<R>, V: Rewrite<R>> Rewrite<R> for BTreeMap<K, V> {
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        let mut out = BTreeMap::new();
+        for (k, v) in self.iter() {
+            out.insert(k.rewrite(plan), v.rewrite(plan));
+        }
+        out
+    }
+}

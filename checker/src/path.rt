@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+//! From Stateright's `path.rs`.
+
+use std::fmt::{self, Debug, Display, Formatter};
+use stateright::Model;
+
+/// `state --action--> state ... --action--> state`. The last state has no action. A path may end in
+/// a cycle, and then its last state is equal to the one at `loop_start`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Path<State, Action> {
+    steps: Vec<(State, Option<Action>)>,
+    loop_start: Option<usize>,
+}
+
+impl<State: Clone, Action: Clone> Path<State, Action> {
+    /// Follows the position of an initial state and then positions in lists of actions. An ignored
+    /// action repeats its state. It is an error if the model has no such position, which for a path
+    /// that a checker found means that the model isn't deterministic.
+    pub fn from_action_indices<M>(model: &M, indices: &[usize]) -> Result<Self, String>
+    where
+        M: Model<State = State, Action = Action>,
+    {
+        if indices.is_empty() {
+            return Err("empty path is invalid".to_string());
+        }
+        let inits = model.init_states();
+        let Some(init) = inits.get(indices[0]) else {
+            return Err(format!("no initial state has index {} (there are {})", indices[0], inits.len()));
+        };
+        let mut last = init.clone();
+        let mut steps = Vec::with_capacity(indices.len());
+        let mut actions = Vec::new();
+        for &index in &indices[1..] {
+            actions.clear();
+            model.actions(&last, &mut actions);
+            let Some(action) = actions.get(index) else {
+                return Err(format!(
+                    "no action has index {} after {} states (there are {})",
+                    index,
+                    steps.len() + 1,
+                    actions.len()
+                ));
+            };
+            let next = model.next_state(&last, action.clone());
+            steps.push((last.clone(), Some(action.clone())));
+            if let Some(s) = next {
+                last = s;
+            }
+        }
+        steps.push((last, None));
+        Ok(Path { steps, loop_start: None })
+    }
+
+    /// Follows actions by value. `None` if the model can't take one of them, or can't start there.
+    pub fn from_actions<M>(model: &M, init: State, actions: &[Action]) -> Option<Self>
+    where
+        M: Model<State = State, Action = Action>,
+        State: PartialEq,
+        Action: PartialEq,
+    {
+        if !model.init_states().contains(&init) {
+            return None;
+        }
+        let mut last = init;
+        let mut steps = Vec::with_capacity(actions.len() + 1);
+        for wanted in actions {
+            let mut found = None;
+            for (a, s) in next_steps(model, &last) {
+                if found.is_none() && a == *wanted {
+                    found = Some((a, s));
+                }
+            }
+            let (a, s) = found?;
+            steps.push((last, Some(a)));
+            last = s;
+        }
+        steps.push((last, None));
+        Some(Path { steps, loop_start: None })
+    }
+}
+
+/// The actions that a state doesn't ignore, and where they lead.
+pub(crate) fn next_steps<M: Model>(model: &M, state: &M::State) -> Vec<(M::Action, M::State)>
+where
+    M::Action: Clone,
+{
+    let mut actions = Vec::new();
+    model.actions(state, &mut actions);
+    let mut out = Vec::new();
+    for a in actions {
+        if let Some(s) = model.next_state(state, a.clone()) {
+            out.push((a, s));
+        }
+    }
+    out
+}
+
+impl<State, Action> Path<State, Action> {
+    pub(crate) fn with_loop_start(mut self, loop_start: Option<usize>) -> Self {
+        self.loop_start = loop_start;
+        self
+    }
+
+    /// The position of the state that the last action returns to, if the path ends in a cycle.
+    pub fn loop_start(&self) -> Option<usize> {
+        self.loop_start
+    }
+
+    pub fn last_state(&self) -> &State {
+        &self.steps[self.steps.len() - 1].0
+    }
+
+    pub fn steps(&self) -> &[(State, Option<Action>)] {
+        self.steps.as_slice()
+    }
+
+    pub fn into_vec(self) -> Vec<(State, Option<Action>)> {
+        self.steps
+    }
+
+    pub fn into_states(self) -> Vec<State> {
+        let mut out = Vec::with_capacity(self.steps.len());
+        for (s, _) in self.steps {
+            out.push(s);
+        }
+        out
+    }
+
+    pub fn into_actions(self) -> Vec<Action> {
+        let mut out = Vec::with_capacity(self.steps.len());
+        for (_, action) in self.steps {
+            if let Some(a) = action {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    /// The positions of the initial state and of each action, separated by `/`. It is an error if
+    /// the path isn't one of this model.
+    pub fn encode<M>(&self, model: &M) -> Result<String, String>
+    where
+        M: Model<State = State, Action = Action>,
+        State: PartialEq,
+        Action: PartialEq,
+    {
+        let Some(init) = model.init_states().iter().position(|s| *s == self.steps[0].0) else {
+            return Err("the path doesn't start in an initial state".to_string());
+        };
+        let mut out = init.to_string();
+        for (state, action) in &self.steps {
+            if let Some(a) = action {
+                let mut actions = Vec::new();
+                model.actions(state, &mut actions);
+                let Some(index) = actions.iter().position(|b| b == a) else {
+                    return Err("the path has an action that its state doesn't".to_string());
+                };
+                out.push('/');
+                out.push_str(&index.to_string());
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<State, Action: Debug> Display for Path<State, Action> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Path[{}]:", self.steps.len() - 1)?;
+        for i in 0..self.steps.len() {
+            if self.loop_start == Some(i) {
+                writeln!(f, "Loop:")?;
+            }
+            if let Some(a) = &self.steps[i].1 {
+                writeln!(f, "- {:?}", a)?;
+            }
+        }
+        Ok(())
+    }
+}
