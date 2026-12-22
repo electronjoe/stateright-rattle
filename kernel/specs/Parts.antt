@@ -13,11 +13,6 @@ level rank s = get_or rank s 0
 abbrev pub below : (limit s : ℕ) → Bool
 below limit s = ltb s limit
 
-abbrev pub Closed : Graph → (roots : List ℕ) → (inside : List Bool) → Type 0
-Closed out roots inside =
-    ((s : ℕ) → Among roots s → In inside s)
-    × ((s t : ℕ) → In inside s → Step out s t → In inside t)
-
 -- A path below `bound` has either arrived at `s` or goes on from it.
 abbrev pub Lower : (goal : List Bool) → (rank : List ℕ) → (bound s : ℕ) → Type 0
 Lower goal rank bound s = In goal s ⊎ ((0 < level rank s) × (level rank s < bound))

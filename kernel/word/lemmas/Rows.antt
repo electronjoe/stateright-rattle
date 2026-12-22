@@ -1,0 +1,332 @@
+-- Which formulas a row of a table spells, and why its column has their truth. All cases of a row that is
+-- one thing and a formula that is another are absurd.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel_word.specs.Claims use
+    Formula, Release, Spells, Truth, Until, atom, both, constant, either, endless, negation, next, release,
+    until
+from Rattle.sr_kernel_word.specs.Lemmas.Words use
+    Later, told_and, told_atom, told_constant, told_next, told_not, told_or, told_release, told_until
+from Rattle.sr_kernel_word.specs.Parts use All_told, Column, Holds, Holds_at, Told, after, bit, entry
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use Bool, List, Some, [], length, not, true, ℕ, ◌&&◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub const_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (v : Bool)
+    → get_elem? table i ≡ Some (Op.Const v)
+    → Column size knot column (λ _. v ≡ true)
+    → Told table atoms size knot i column
+const_row table atoms size knot i column v row told = ((constant v, row), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is =
+        subst (λ v. Column size knot column (Truth (constant v) (endless atoms size knot))) (inside (sym row ∙ is))
+          told
+      where
+        inside : Some (Op.Const v) ≡ Some (Op.Const x) → v ≡ x
+        inside same = cc
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub atom_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (a : ℕ)
+    → get_elem? table i ≡ Some (Op.Atom a)
+    → Column size knot column (λ i. endless atoms size knot a i ≡ true)
+    → Told table atoms size knot i column
+atom_row table atoms size knot i column a row told = ((atom a, row), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is =
+        subst (λ v. Column size knot column (Truth (atom v) (endless atoms size knot))) (inside (sym row ∙ is))
+          told
+      where
+        inside : Some (Op.Atom a) ≡ Some (Op.Atom x) → a ≡ x
+        inside same = cc
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub not_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j : ℕ) (f : List Bool)
+    → get_elem? table i ≡ Some (Op.Not j)
+    → Told table atoms size knot j f
+    → ((P : ℕ → Type 0) → Column size knot f P
+        → Column size knot column (λ i. ¬ P i))
+    → Told table atoms size knot i column
+not_row table atoms size knot i column j f row told_f step =
+    ((negation told_f.0.0, (j, row, told_f.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, spells_x) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same) spells_x))
+      where
+        inside : Some (Op.Not j) ≡ Some (Op.Not p) → j ≡ p
+        inside same = cc
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub next_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j : ℕ) (f : List Bool)
+    → get_elem? table i ≡ Some (Op.Next j)
+    → Told table atoms size knot j f
+    → ((P : ℕ → Type 0) → Column size knot f P
+        → Column size knot column (λ i. P (suc i)))
+    → Told table atoms size knot i column
+next_row table atoms size knot i column j f row told_f step =
+    ((next told_f.0.0, (j, row, told_f.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, spells_x) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same) spells_x))
+      where
+        inside : Some (Op.Next j) ≡ Some (Op.Next p) → j ≡ p
+        inside same = cc
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub and_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j k : ℕ) (f g : List Bool)
+    → get_elem? table i ≡ Some (Op.And j k)
+    → Told table atoms size knot j f
+    → Told table atoms size knot k g
+    → ((P Q : ℕ → Type 0) → Column size knot f P → Column size knot g Q
+        → Column size knot column (λ i. P i × Q i))
+    → Told table atoms size knot i column
+and_row table atoms size knot i column j k f g row told_f told_g step =
+    ((both told_f.0.0 told_g.0.0, (j, k, row, told_f.0.1, told_g.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, spells_x, spells_y) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot)) (Truth y (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same.0) spells_x))
+          (told_g.1 y (subst (λ n. Spells table n y) (sym same.1) spells_y))
+      where
+        inside : Some (Op.And j k) ≡ Some (Op.And p q) → (j ≡ p) × (k ≡ q)
+        inside same = (cc, cc)
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub or_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j k : ℕ) (f g : List Bool)
+    → get_elem? table i ≡ Some (Op.Or j k)
+    → Told table atoms size knot j f
+    → Told table atoms size knot k g
+    → ((P Q : ℕ → Type 0) → Column size knot f P → Column size knot g Q
+        → Column size knot column (λ i. P i ⊎ Q i))
+    → Told table atoms size knot i column
+or_row table atoms size knot i column j k f g row told_f told_g step =
+    ((either told_f.0.0 told_g.0.0, (j, k, row, told_f.0.1, told_g.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, spells_x, spells_y) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot)) (Truth y (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same.0) spells_x))
+          (told_g.1 y (subst (λ n. Spells table n y) (sym same.1) spells_y))
+      where
+        inside : Some (Op.Or j k) ≡ Some (Op.Or p q) → (j ≡ p) × (k ≡ q)
+        inside same = (cc, cc)
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub until_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j k : ℕ) (f g : List Bool)
+    → get_elem? table i ≡ Some (Op.Until j k)
+    → Told table atoms size knot j f
+    → Told table atoms size knot k g
+    → ((P Q : ℕ → Type 0) → Column size knot f P → Column size knot g Q
+        → Column size knot column (Until P Q))
+    → Told table atoms size knot i column
+until_row table atoms size knot i column j k f g row told_f told_g step =
+    ((until told_f.0.0 told_g.0.0, (j, k, row, told_f.0.1, told_g.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, spells_x, spells_y) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot)) (Truth y (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same.0) spells_x))
+          (told_g.1 y (subst (λ n. Spells table n y) (sym same.1) spells_y))
+      where
+        inside : Some (Op.Until j k) ≡ Some (Op.Until p q) → (j ≡ p) × (k ≡ q)
+        inside same = (cc, cc)
+    each (release x y) (p, q, is, _, _) = absurd (cc only (row, is))
+
+pub release_row : (table : List Op) (atoms : List (List Bool)) (size knot i : ℕ) (column : List Bool)
+    (j k : ℕ) (f g : List Bool)
+    → get_elem? table i ≡ Some (Op.Release j k)
+    → Told table atoms size knot j f
+    → Told table atoms size knot k g
+    → ((P Q : ℕ → Type 0) → Column size knot f P → Column size knot g Q
+        → Column size knot column (Release P Q))
+    → Told table atoms size knot i column
+release_row table atoms size knot i column j k f g row told_f told_g step =
+    ((release told_f.0.0 told_g.0.0, (j, k, row, told_f.0.1, told_g.0.1)), each)
+  where
+    each : (formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot))
+    each (constant x) is = absurd (cc only (row, is))
+    each (atom x) is = absurd (cc only (row, is))
+    each (negation x) (p, is, _) = absurd (cc only (row, is))
+    each (next x) (p, is, _) = absurd (cc only (row, is))
+    each (both x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (either x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (until x y) (p, q, is, _, _) = absurd (cc only (row, is))
+    each (release x y) (p, q, is, spells_x, spells_y) =
+        let same = inside (sym row ∙ is) in
+        step (Truth x (endless atoms size knot)) (Truth y (endless atoms size knot))
+          (told_f.1 x (subst (λ n. Spells table n x) (sym same.0) spells_x))
+          (told_g.1 y (subst (λ n. Spells table n y) (sym same.1) spells_y))
+      where
+        inside : Some (Op.Release j k) ≡ Some (Op.Release p q) → (j ≡ p) × (k ≡ q)
+        inside same = (cc, cc)
+
+-- The same with the operands among the columns before this one
+
+pub is_row : (table : List Op) (n i : ℕ) (value op : Op)
+    → get_elem? table n ≡ Some value → value ≡ op → n ≡ i → get_elem? table i ≡ Some op
+is_row table n i value op at is same =
+    subst (λ k. get_elem? table k ≡ Some op) same (at ∙ ap Some is)
+
+pub operand_long : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool)) (j : ℕ)
+    (f : List Bool) → All_told table atoms size knot columns → j < length columns → f ≡ get_or columns j []
+    → length f ≡ size
+operand_long table atoms size knot columns j f all small is =
+    let ((formula, spelled), each) = all j small in
+    ap length is ∙ (each formula spelled).0
+
+pub const_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (value : Bool) (column : List Bool) → knot < size
+    → get_elem? table (length columns) ≡ Some (Op.Const value)
+    → length column ≡ size → ((i : ℕ) → i < size → bit column i ≡ value)
+    → Told table atoms size knot (length columns) column
+const_told table atoms size knot columns value column some row long each =
+    const_row table atoms size knot (length columns) column value row
+      (told_constant size knot column value some long each)
+
+pub atom_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (a : ℕ) (column : List Bool) → knot < size
+    → get_elem? table (length columns) ≡ Some (Op.Atom a)
+    → length column ≡ size → ((i : ℕ) → i < size → bit column i ≡ entry atoms a i)
+    → Told table atoms size knot (length columns) column
+atom_told table atoms size knot columns a column some row long each =
+    atom_row table atoms size knot (length columns) column a row
+      (told_atom size knot column atoms a some long each)
+
+pub not_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j : ℕ) (f column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.Not j)
+    → j < length columns → f ≡ get_or columns j []
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ not (bit f i))
+    → Told table atoms size knot (length columns) column
+not_told table atoms size knot columns j f column some all row small is long each =
+    not_row table atoms size knot (length columns) column j f row
+      (subst (Told table atoms size knot j) (sym is) (all j small))
+      (λ P one. told_not size knot f column P some one long each)
+
+pub next_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j : ℕ) (f column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.Next j)
+    → j < length columns → f ≡ get_or columns j []
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ bit f (after (length f) knot i))
+    → Told table atoms size knot (length columns) column
+next_told table atoms size knot columns j f column some all row small is long each =
+    next_row table atoms size knot (length columns) column j f row
+      (subst (Told table atoms size knot j) (sym is) (all j small))
+      (λ P one. told_next size knot f column P some one long each)
+
+pub and_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j k : ℕ) (f g column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.And j k)
+    → j < length columns → f ≡ get_or columns j [] → k < length columns → g ≡ get_or columns k []
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ (bit f i && bit g i))
+    → Told table atoms size knot (length columns) column
+and_told table atoms size knot columns j k f g column some all row small_j is_j small_k is_k long each =
+    and_row table atoms size knot (length columns) column j k f g row
+      (subst (Told table atoms size knot j) (sym is_j) (all j small_j))
+      (subst (Told table atoms size knot k) (sym is_k) (all k small_k))
+      (λ P Q one two. told_and size knot f g column P Q some one two long each)
+
+pub or_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j k : ℕ) (f g column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.Or j k)
+    → j < length columns → f ≡ get_or columns j [] → k < length columns → g ≡ get_or columns k []
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ (bit f i || bit g i))
+    → Told table atoms size knot (length columns) column
+or_told table atoms size knot columns j k f g column some all row small_j is_j small_k is_k long each =
+    or_row table atoms size knot (length columns) column j k f g row
+      (subst (Told table atoms size knot j) (sym is_j) (all j small_j))
+      (subst (Told table atoms size knot k) (sym is_k) (all k small_k))
+      (λ P Q one two. told_or size knot f g column P Q some one two long each)
+
+pub until_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j k : ℕ) (f g column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.Until j k)
+    → j < length columns → f ≡ get_or columns j [] → k < length columns → g ≡ get_or columns k []
+    → length column ≡ length f → ((i : ℕ) → i < length f → Holds column i ↔ Later f g knot i)
+    → Told table atoms size knot (length columns) column
+until_told table atoms size knot columns j k f g column some all row small_j is_j small_k is_k long each =
+    until_row table atoms size knot (length columns) column j k f g row
+      (subst (Told table atoms size knot j) (sym is_j) (all j small_j))
+      (subst (Told table atoms size knot k) (sym is_k) (all k small_k))
+      (λ P Q one two. told_until size knot f g column P Q some one two long each)
+
+pub release_told : (table : List Op) (atoms : List (List Bool)) (size knot : ℕ) (columns : List (List Bool))
+    (j k : ℕ) (f g column : List Bool) → knot < size → All_told table atoms size knot columns
+    → get_elem? table (length columns) ≡ Some (Op.Release j k)
+    → j < length columns → f ≡ get_or columns j [] → k < length columns → g ≡ get_or columns k []
+    → length column ≡ length f → ((i : ℕ) → i < length f → Holds column i ↔ Release (Holds_at f knot) (Holds_at g knot) i)
+    → Told table atoms size knot (length columns) column
+release_told table atoms size knot columns j k f g column some all row small_j is_j small_k is_k long each =
+    release_row table atoms size knot (length columns) column j k f g row
+      (subst (Told table atoms size knot j) (sym is_j) (all j small_j))
+      (subst (Told table atoms size knot k) (sym is_k) (all k small_k))
+      (λ P Q one two. told_release size knot f g column P Q some one two long each)

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Plants one bug at a time in the kernel and checks that its proofs then fail, so no claim is vacuous.
+
+    tools/mutants.py [WORD]    only the bugs of that crate, or whose name has WORD
+
+Each bug takes one `bazel build` of its crate. The sources are restored at the end.
+"""
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# crate's folder and target -> (name, text that occurs once, its replacement)
+GRAPH = [
+    ("invariant skips the predicate", "closed(out, roots, inside) && subset(inside, holds)", "closed(out, roots, inside)"),
+    ("invariant skips the certificate", "closed(out, roots, inside) && subset(inside, holds)", "subset(inside, holds)"),
+    ("closed skips the roots", "if !all_in(inside, roots) {", "if false {"),
+    ("closed skips the edges", "if inside[s] && !all_in(inside, row(out, s)) {", "if false {"),
+    ("reaches skips the root", "among(roots, start) && arrives(out, start, hops, end)", "arrives(out, start, hops, end)"),
+    ("a trace may jump", "if s != at || s >= out.len()", "if s >= out.len()"),
+    ("a trace may end elsewhere", "Some(last) => last == end,", "Some(_) => true,"),
+    ("complete allows a dead end", "targets.len() > 0 && all_below(targets, out.len())", "all_below(targets, out.len())"),
+    ("complete allows a missing state", "targets.len() > 0 && all_below(targets, out.len())", "targets.len() > 0"),
+    ("a rank may stay the same", "if !has(goal, s) && (its == 0 || its >= bound) {", "if !has(goal, s) && (its == 0 || its > bound) {"),
+    ("a path may leave the ranked states", "if !has(goal, s) && (its == 0 || its >= bound) {", "if !has(goal, s) && its >= bound {"),
+    ("eventually skips the roots", "if !all_lower(goal, rank, usize::MAX, roots) {", "if false {"),
+    ("a lasso needs no root", "cycle.len() > 0 && among(roots, start) && ties", "cycle.len() > 0 && ties"),
+    ("a lasso may have an empty cycle", "cycle.len() > 0 && among(roots, start) && ties", "among(roots, start) && ties"),
+    ("a cycle may stay open", "Some(knot) => arrives(out, knot, cycle, knot),", "Some(knot) => arrives(out, knot, cycle, start),"),
+    ("escapes skips the prefix", "&& none_visits(goal, prefix) && none_visits(goal, cycle)", "&& none_visits(goal, cycle)"),
+    ("escapes skips the cycle", "&& none_visits(goal, prefix) && none_visits(goal, cycle)", "&& none_visits(goal, prefix)"),
+    ("recovers accepts any successor", "bound == 0 || all_ranked(rank, targets) && (has(goal, s) || any_lower(rank, bound, targets))",
+     "bound == 0 || all_ranked(rank, targets) && (has(goal, s) || targets.len() > 0)"),
+    ("recovers may leave the ranked states", "bound == 0 || all_ranked(rank, targets) && (has(goal, s) || any_lower(rank, bound, targets))",
+     "bound == 0 || (has(goal, s) || any_lower(rank, bound, targets))"),
+    ("recovers skips the roots", "if !all_ranked(rank, roots) {", "if false {"),
+    ("trapped skips the goal", "closed(out, &[end], inside) && disjoint(inside, goal)", "closed(out, &[end], inside)"),
+    ("trapped skips the closed set", "&& closed(out, &[end], inside) && disjoint(inside, goal)", "&& disjoint(inside, goal)"),
+]
+
+WORD = [
+    ("the answer is another position's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, root), knot))"),
+    ("the answer is another row's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, 0), 0))"),
+    ("the knot may be past the end", "if knot >= size || !all_long(atoms, size) {", "if !all_long(atoms, size) {"),
+    ("a row may refer to itself", "Op::Not(f) if f < known =>", "Op::Not(f) if f <= known =>"),
+    ("and is or", "Some(and_column(row(columns, f), row(columns, g)))", "Some(or_column(row(columns, f), row(columns, g)))"),
+    ("until swaps its operands", "Some(until_column(row(columns, f), row(columns, g), knot))",
+     "Some(until_column(row(columns, g), row(columns, f), knot))"),
+    ("next stops at the last position", "{ i + 1 } else { knot }", "{ i + 1 } else { i }"),
+    ("until lacks the first sweep", "    'lap: while i > knot {\n        i -= 1;\n        later = unroll(f, g, i, later);",
+     "    'lap: while i > knot {\n        i -= 1;"),
+    ("until starts from true", "let mut later = false;", "let mut later = true;"),
+    ("until ignores its first operand", "bit(g, i) || (bit(f, i) && later)", "bit(g, i) || later"),
+    ("release forgets a negation", "let g = not_column(g);", "let g = and_column(g, g);"),
+    ("weak fairness needs a step", "if !enabled[i] || taken[i] {", "if taken[i] {"),
+    ("weak fairness looks at the prefix", "let mut i = knot;", "let mut i = 0;"),
+    ("strong fairness looks at the prefix", "let met = any_from(taken, knot);", "let met = any_from(taken, 0);"),
+    ("strong fairness always needs a step", "Some(!asked || met)", "Some(met)"),
+]
+
+FAIR = [
+    ("a run may start outside", "    closed(out, roots, inside) && unfair(out, inside, classes, levels)", "    unfair(out, inside, classes, levels)"),
+    ("levels may leave states over", "    is_empty(&live)\n", "    true\n"),
+    ("levels aren't checked", "if !peels(out, &live, classes, level) {", "if false {"),
+    ("all states go on to no level", "live = rest(&live, classes, level);", "live = Vec::new();"),
+    ("a weak class may be disabled", "(class.strong || has(&class.enabled, s))", "true"),
+    ("weak classes pass states on", "blamed < classes.len() && classes[blamed].strong && !has(&classes[blamed].enabled, s)", "false"),
+    ("a component may rise", "if its > own || its == own", "if its == own"),
+    ("a component without a class may have edges", "bits(&class.taken, s), true)", "bits(&class.taken, s), true) || true"),
+    ("an edge within a component may take the class", "(!may_stay || has(taken, slot))", "!may_stay"),
+    ("a missing class permits every edge", "own, &[], false);", "own, &[], true);"),
+    ("pending may lack a trigger", "if has(trigger, s) && !has(pending, s) {", "if false {"),
+    ("a path may leave pending", "!has(pending, s) || all_in_either(goal, pending, row(out, s))", "true"),
+    ("leads_to skips the certificate", "\n        && unfair(out, pending, classes, levels)", ""),
+    ("leads_to skips the closed set", "    closed(out, roots, inside)\n        && awaits", "    awaits"),
+]
+
+CRATES = {
+    "kernel": ("//kernel:sr_kernel", GRAPH),
+    "kernel/word": ("//kernel/word:sr_kernel_word", WORD),
+    "kernel/fair": ("//kernel/fair:sr_kernel_fair", FAIR),
+}
+
+
+def builds(target):
+    done = subprocess.run([ROOT / "tools/prove.sh", target], capture_output=True, text=True)
+    text = done.stdout + done.stderr
+    if done.returncode and "goals that its tactic doesn't prove" not in text and ".antt:" not in text:
+        sys.exit(f"{target} failed for another reason:\n{text[-3000:]}")
+    return done.returncode == 0
+
+
+def main():
+    word = sys.argv[1] if len(sys.argv) > 1 else ""
+    survived = 0
+    count = 0
+    for folder, (target, bugs) in CRATES.items():
+        file = ROOT / folder / "src/lib.rt"
+        sound = file.read_text()
+        try:
+            for name, old, new in bugs:
+                if word != folder and word not in name:
+                    continue
+                if sound.count(old) != 1:
+                    sys.exit(f"{name}: its text occurs {sound.count(old)} times in {file}")
+                file.write_text(sound.replace(old, new))
+                accepted = builds(target)
+                count += 1
+                survived += accepted
+                print("ACCEPTED" if accepted else "refused ", f"{folder}: {name}", flush=True)
+        finally:
+            file.write_text(sound)
+    print(f"{count - survived} of {count} bugs refused")
+    sys.exit(1 if survived else 0)
+
+
+if __name__ == "__main__":
+    main()

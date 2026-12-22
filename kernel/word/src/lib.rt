@@ -6,33 +6,55 @@
 //!
 //! The two-sweep evaluation is that of Stateright-TL (`src/temporal/ltl.rs`).
 
-#[derive(Drop)]
+ghost { from native.List use get_or };
+
+/// One row of a table of formulas. Operands are the numbers of earlier rows.
+#[derive(Clone, Copy)]
 #[total]
-pub enum Formula {
+pub enum Op {
     Const(bool),
     /// An atomic proposition, by its number.
     Atom(usize),
-    Not(Box<Formula>),
-    And(Box<Formula>, Box<Formula>),
-    Or(Box<Formula>, Box<Formula>),
-    Next(Box<Formula>),
-    Until(Box<Formula>, Box<Formula>),
-    Release(Box<Formula>, Box<Formula>),
+    Not(usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Next(usize),
+    Until(usize, usize),
+    Release(usize, usize),
 }
 
-/// Whether the endless word satisfies the formula at its start. `atoms[a][i]` is the truth of atom `a`
-/// at position `i`. `None` means that the word is malformed.
-pub fn satisfies(formula: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize) -> Option<bool>
+/// Whether the endless word satisfies the formula of row `root` at its start. `atoms[a][i]` is the truth
+/// of atom `a` at position `i`. `None` means that the table or the word is malformed: the word is empty, a
+/// column has another length, or a row refers to a missing atom or to a row that isn't before it.
+pub fn satisfies(table: &[Op], root: usize, atoms: &[Vec<bool>], size: usize, knot: usize) -> Option<bool>
+    ensures shape {
+        (answer : Bool) → result ≡ Some answer
+        → knot < size × ((a : ℕ) → a < length atoms.now → specs.long atoms.now a ≡ size)
+    }
+    ensures spells {
+        (answer : Bool) → result ≡ Some answer
+        → (formula : specs.Formula) × specs.Spells table.now root formula
+    }
     ensures sound {
         (answer : Bool) → result ≡ Some answer
-        → (answer ≡ true ↔ specs.Truth formula.now (specs.endless atoms.now size knot) 0)
+        → (formula : specs.Formula) → specs.Spells table.now root formula
+        → (answer ≡ true ↔ specs.Truth formula (specs.endless atoms.now size knot) 0)
     }
 {
     if knot >= size || !all_long(atoms, size) {
         return None;
     }
-    let column = evaluate(formula, atoms, size, knot);
-    Some(column[0])
+    let mut columns: Vec<Vec<bool>> = Vec::new();
+    while columns.len() < table.len() {
+        match column_of(table, &columns, atoms, size, knot) {
+            Some(column) => columns.push(column),
+            None => return None,
+        }
+    }
+    if root >= columns.len() {
+        return None;
+    }
+    Some(bit(row(&columns, root), 0))
 }
 
 /// Whether a class of actions is weakly fair on the endless word: if it is enabled at every position from
@@ -67,10 +89,26 @@ pub fn strongly_fair(enabled: &[bool], taken: &[bool], knot: usize) -> Option<bo
     if knot >= enabled.len() || taken.len() != enabled.len() {
         return None;
     }
-    Some(!any_from(enabled, knot) || any_from(taken, knot))
+    let asked = any_from(enabled, knot);
+    let met = any_from(taken, knot);
+    Some(!asked || met)
 }
 
 // The parts.
+
+#[inline]
+fn bit(column: &[bool], i: usize) -> bool
+    ensures { result ≡ specs.bit column.now i }
+{
+    i < column.len() && column[i]
+}
+
+#[inline]
+fn row<'a>(columns: &'a [Vec<bool>], a: usize) -> &'a [bool]
+    ensures { result.now ≡ get_or columns.now a [] }
+{
+    if a < columns.len() { &columns[a] } else { &[] }
+}
 
 fn any_from(column: &[bool], from: usize) -> bool
     ensures { result ≡ true ↔ (i : ℕ) × (from ≤ i) × specs.Holds column.now i }
@@ -98,33 +136,37 @@ fn all_long(columns: &[Vec<bool>], size: usize) -> bool
     true
 }
 
-/// The formula's truth at each position that is written down.
-fn evaluate(formula: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize) -> Vec<bool>
-    requires { knot < size }
-    ensures sound {
-        specs.Column size knot result (specs.Truth formula.now (specs.endless atoms.now size knot))
+/// The truth at each position that is written down for the first row without a column.
+fn column_of(
+    table: &[Op],
+    columns: &[Vec<bool>],
+    atoms: &[Vec<bool>],
+    size: usize,
+    knot: usize,
+) -> Option<Vec<bool>>
+    requires some { knot < size }
+    requires more { length columns.now < length table.now }
+    requires told { specs.All_told table.now atoms.now size knot columns.now }
+    ensures {
+        (column : List Bool) → result ≡ Some column
+        → specs.Told table.now atoms.now size knot (length columns.now) column
     }
 {
-    match formula {
-        Formula::Const(value) => return constant_column(*value, size),
-        Formula::Atom(a) => return atom_column(atoms, *a, size),
-        Formula::Not(f) => return not_column(&evaluate(f, atoms, size, knot)),
-        Formula::And(f, g) => {
-            return and_column(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot));
+    let known = columns.len();
+    match table[known] {
+        Op::Const(value) => Some(constant_column(value, size)),
+        Op::Atom(a) if a < atoms.len() => Some(atom_column(atoms, a, size)),
+        Op::Not(f) if f < known => Some(not_column(row(columns, f))),
+        Op::Next(f) if f < known => Some(next_column(row(columns, f), knot)),
+        Op::And(f, g) if f < known && g < known => Some(and_column(row(columns, f), row(columns, g))),
+        Op::Or(f, g) if f < known && g < known => Some(or_column(row(columns, f), row(columns, g))),
+        Op::Until(f, g) if f < known && g < known => {
+            Some(until_column(row(columns, f), row(columns, g), knot))
         }
-        Formula::Or(f, g) => {
-            return or_column(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot));
+        Op::Release(f, g) if f < known && g < known => {
+            Some(release_column(row(columns, f), row(columns, g), knot))
         }
-        Formula::Next(f) => return next_column(&evaluate(f, atoms, size, knot), knot),
-        Formula::Until(f, g) => {
-            return until_column(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot), knot);
-        }
-        // Release is the dual of until.
-        Formula::Release(f, g) => {
-            let f = not_column(&evaluate(f, atoms, size, knot));
-            let g = not_column(&evaluate(g, atoms, size, knot));
-            return not_column(&until_column(&f, &g, knot));
-        }
+        _ => None,
     }
 }
 
@@ -146,7 +188,7 @@ fn atom_column(atoms: &[Vec<bool>], a: usize, size: usize) -> Vec<bool>
     let mut column = Vec::new();
     while column.len() < size {
         let i = column.len();
-        column.push(a < atoms.len() && i < atoms[a].len() && atoms[a][i]);
+        column.push(bit(row(atoms, a), i));
     }
     column
 }
@@ -158,7 +200,7 @@ fn not_column(f: &[bool]) -> Vec<bool>
     let mut column = Vec::new();
     while column.len() < f.len() {
         let i = column.len();
-        column.push(!f[i]);
+        column.push(!bit(f, i));
     }
     column
 }
@@ -171,7 +213,7 @@ fn and_column(f: &[bool], g: &[bool]) -> Vec<bool>
     let mut column = Vec::new();
     while column.len() < f.len() {
         let i = column.len();
-        column.push(f[i] && g[i]);
+        column.push(bit(f, i) && bit(g, i));
     }
     column
 }
@@ -184,7 +226,7 @@ fn or_column(f: &[bool], g: &[bool]) -> Vec<bool>
     let mut column = Vec::new();
     while column.len() < f.len() {
         let i = column.len();
-        column.push(f[i] || g[i]);
+        column.push(bit(f, i) || bit(g, i));
     }
     column
 }
@@ -199,7 +241,7 @@ fn next_column(f: &[bool], knot: usize) -> Vec<bool>
     let mut column = Vec::new();
     while column.len() < f.len() {
         let i = column.len();
-        column.push(f[if i + 1 < f.len() { i + 1 } else { knot }]);
+        column.push(bit(f, if i + 1 < f.len() { i + 1 } else { knot }));
     }
     column
 }
@@ -207,10 +249,25 @@ fn next_column(f: &[bool], knot: usize) -> Vec<bool>
 /// One step back: `f` until `g` at a position, from its truth `later` at the next one.
 #[inline]
 fn unroll(f: &[bool], g: &[bool], i: usize, later: bool) -> bool
-    requires { i < length f.now × length f.now ≡ length g.now }
     ensures { result ≡ (specs.bit g.now i || (specs.bit f.now i && later)) }
 {
-    g[i] || (f[i] && later)
+    bit(g, i) || (bit(f, i) && later)
+}
+
+/// Release is the dual of until.
+fn release_column(f: &[bool], g: &[bool], knot: usize) -> Vec<bool>
+    requires { knot < length f.now × length f.now ≡ length g.now }
+    ensures long { length result ≡ length f.now }
+    ensures each {
+        (i : ℕ) → i < length f.now
+        → (specs.Holds result i
+            ↔ specs.Release (specs.Holds_at f.now knot) (specs.Holds_at g.now knot) i)
+    }
+{
+    let f = not_column(f);
+    let g = not_column(g);
+    let until = until_column(&f, &g, knot);
+    not_column(&until)
 }
 
 /// Least solution of the equation of `f` until `g`. The first sweep, over the loop alone, finds the truth

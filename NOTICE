@@ -1,0 +1,15 @@
+stateright-rattle
+
+This is a port. Its algorithms, interfaces, tests and examples follow these projects, whose licenses
+are in licenses/:
+
+  Stateright, copyright (c) 2018 Jonathan Nadal and other Stateright contributors (MIT)
+    https://github.com/stateright/stateright
+  Stateright-TL (MIT)
+    https://github.com/ANRGUSC/stateright-tl
+  Stateright Frontends, copyright (c) 2026 Stateright Frontends contributors (BSD-3-Clause)
+    https://github.com/ANRGUSC/stateright-frontends
+
+It is written in Rattle, copyright 2026 Anthropic PBC, which is fetched when you build and isn't included here
+(Apache-2.0).
+    https://github.com/anthropics/rattle

@@ -5,11 +5,13 @@
 //! to be right for a certified verdict to be. Certificates are computed here, and a wrong one can only
 //! make the kernel refuse. `docs/proofs.md` lists what is still trusted.
 
+mod fair;
+mod linear;
 mod search;
 mod table;
 
 use sr_json::Value;
-use sr_protocol::{Kind, Op, Peer, Request, Row};
+use sr_protocol::{Kind, Peer, Request, Row};
 use table::Table;
 
 /// Passes rows on and keeps the first of each state.
@@ -87,7 +89,6 @@ fn confirm(request: &Request, table: &Table, i: usize, result: &Value) -> Result
     if verdict == "Inconclusive" {
         return Ok(None);
     }
-    let node = &request.nodes[q.root];
     Ok(match (q.kind, verdict) {
         (Kind::Invariant, "Verified") => Some(table.invariant(&table.set(q.root, true))),
         (Kind::Reach, "Unreachable") => Some(table.invariant(&table.set(q.root, false))),
@@ -101,14 +102,8 @@ fn confirm(request: &Request, table: &Table, i: usize, result: &Value) -> Result
         }
         (Kind::Recover, "Verified") => Some(table.recovers(&table.set(q.root, true))),
         (Kind::Recover, "Violated") => Some(table.trapped(&table.set(q.root, true), &table.path(result)?)),
-        // Fairness only removes runs, so what holds without it holds with it.
-        (Kind::Ltl, "Verified") if q.fair.is_empty() && request.nodes[node.left].op == Op::State => {
-            match node.op {
-                Op::Always => Some(table.invariant(&table.set(node.left, true))),
-                Op::Eventually => Some(table.eventually(&table.set(node.left, true))),
-                _ => None,
-            }
-        }
+        (Kind::Ltl, "Violated") => Some(linear::violated(request, table, q, &table.path(result)?)),
+        (Kind::Ltl, "Verified") => linear::verified(request, table, q),
         _ => None,
     })
 }

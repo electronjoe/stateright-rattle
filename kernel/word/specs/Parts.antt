@@ -2,8 +2,9 @@
 
 from Prim.Native.Nat use suc
 from Rattle.sr_kernel.specs.Claims use place
-from Rattle.sr_kernel_word.specs.Claims use repeated
-from RattleGenerated.Prelude use Bool, List, [], cond, false, length, ltb, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌↔◌
+from Rattle.sr_kernel_word.specs.Claims use Formula, Spells, Truth, endless, repeated
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, false, length, ltb, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌↔◌
 from native.List use get_or
 
 abbrev pub bit : List Bool → ℕ → Bool
@@ -24,7 +25,22 @@ long columns a = length (get_or columns a [])
 abbrev pub after : (size knot i : ℕ) → ℕ
 after size knot i = cond (ltb (suc i) size) (suc i) knot
 
+-- What a column under construction has so far.
+abbrev pub So_far : (column : List Bool) → (size : ℕ) → (value : ℕ → Bool) → Type 0
+So_far column size value = (length column ≤ size) × ((i : ℕ) → i < length column → bit column i ≡ value i)
+
 -- The column says of each position of the endless word whether `P` holds there.
 abbrev pub Column : (size knot : ℕ) → List Bool → (P : ℕ → Type 0) → Type 0
 Column size knot column P =
     (length column ≡ size) × ((i : ℕ) → (bit column (place knot size i) ≡ true) ↔ P i)
+
+-- The column has the truth of each formula that row `i` spells, and it does spell one.
+abbrev pub Told : List Op → (atoms : List (List Bool)) → (size knot i : ℕ) → List Bool → Type 0
+Told table atoms size knot i column =
+    ((formula : Formula) × Spells table i formula)
+    × ((formula : Formula) → Spells table i formula
+        → Column size knot column (Truth formula (endless atoms size knot)))
+
+abbrev pub All_told : List Op → (atoms : List (List Bool)) → (size knot : ℕ) → List (List Bool) → Type 0
+All_told table atoms size knot columns =
+    (k : ℕ) → k < length columns → Told table atoms size knot k (get_or columns k [])

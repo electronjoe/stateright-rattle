@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+//! Checks good and bad certificates that rest on fairness. The proofs say what `true` means.
+
+mod random;
+
+use sr_kernel_fair::{Class, Level, leads_to, no_fair_run, unfair};
+
+fn level(component: &[usize], blames: &[usize]) -> Level {
+    Level { component: component.to_vec(), blames: blames.to_vec() }
+}
+
+fn main() {
+    random::search_agrees();
+    let (yes, no) = (true, false);
+
+    // 0 has a loop and an edge to 1, which has a loop. The class is the edge from 0 to 1.
+    let out = [vec![0, 1], vec![1]];
+    let weak = || Class { strong: no, enabled: vec![yes, no], taken: vec![vec![no, yes], vec![no]] };
+    let all = [yes, yes];
+    let waiting = [yes, no];
+    assert!(unfair(&out, &waiting, &[weak()], &[level(&[0, 0], &[0])]));
+    assert!(!unfair(&out, &all, &[weak()], &[level(&[1, 0], &[0, 0])]));
+    assert!(!unfair(&out, &waiting, &[weak()], &[]));
+    assert!(!unfair(&out, &waiting, &[], &[level(&[0, 0], &[0])]));
+    assert!(leads_to(&out, &[0], &all, &waiting, &[no, yes], &waiting, &[weak()], &[level(&[0, 0], &[0])]));
+    assert!(!leads_to(&out, &[0], &all, &waiting, &[no, yes], &[no, no], &[weak()], &[level(&[0, 0], &[0])]));
+    assert!(!leads_to(&out, &[0], &waiting, &waiting, &[no, yes], &waiting, &[weak()], &[level(&[0, 0], &[0])]));
+    assert!(!leads_to(&out, &[0], &all, &waiting, &[no, no], &waiting, &[weak()], &[level(&[0, 0], &[0])]));
+
+    // 0 and 1 alternate, and a class that is enabled only at 0 leads from there to 2.
+    let out = [vec![1, 2], vec![0], vec![2]];
+    let class = |strong| Class {
+        strong,
+        enabled: vec![yes, no, no],
+        taken: vec![vec![no, yes], vec![no], vec![no]],
+    };
+    let live = [yes, yes, no];
+    // Strong fairness forbids it: state 0 has to be left, and then state 1 has no edge.
+    let two = || [level(&[0, 0, 0], &[0]), level(&[0, 0, 0], &[9])];
+    assert!(unfair(&out, &live, &[class(yes)], &two()));
+    assert!(!unfair(&out, &live, &[class(no)], &two()));
+    assert!(!unfair(&out, &live, &[class(yes)], &two()[..1]));
+
+    // Without a class, only a graph without cycles has no infinite path.
+    let line = [vec![1], vec![2], vec![]];
+    let down = || [level(&[2, 1, 0], &[7, 7, 7])];
+    assert!(no_fair_run(&line, &[0], &[yes; 3], &[], &down()));
+    assert!(!no_fair_run(&line, &[0], &[yes, yes, no], &[], &down()));
+    assert!(!no_fair_run(&[vec![1], vec![2], vec![0]], &[0], &[yes; 3], &[], &down()));
+    assert!(!no_fair_run(&line, &[0], &[yes; 3], &[], &[level(&[1, 1, 0], &[7, 7, 7])]));
+}

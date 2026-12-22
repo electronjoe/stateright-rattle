@@ -1,0 +1,254 @@
+#![targets("x86_64-linux")]
+#![total]
+//! Proved checkers of verdicts that rest on fairness: no fair infinite path stays in a set of states.
+//! This covers the emptiness of a product automaton, whose acceptance sets are classes too, and
+//! `leads_to` under fairness. What the answers mean is in `specs/Claims.antt`.
+//!
+//! The certificate is a decomposition into components, as the search of Stateright-TL finds it
+//! (`src/temporal/fair.rs`). A state is an index, and `out[s]` lists the targets of its slots.
+
+use sr_kernel::closed;
+
+ghost { from native.List use get_elem?, get_or };
+
+/// A class of actions with its fairness assumption: `enabled[s]` for each state, and `taken[s][slot]` for
+/// each edge.
+#[derive(Drop)]
+#[total]
+pub struct Class {
+    pub strong: bool,
+    pub enabled: Vec<bool>,
+    pub taken: Vec<Vec<bool>>,
+}
+
+/// One step of the decomposition. `component[s]` never increases along an edge between states of the set.
+/// Edges within component `c` never take the class `blames[c]`, or there are none if it has no such class.
+/// A weak class is enabled throughout its component. For a strong one, the states where it is disabled
+/// go on to the next level.
+#[derive(Drop)]
+#[total]
+pub struct Level {
+    pub component: Vec<usize>,
+    pub blames: Vec<usize>,
+}
+
+/// No infinite path that is fair to every class ends up staying in `live`.
+pub fn unfair(out: &[Vec<usize>], live: &[bool], classes: &[Class], levels: &[Level]) -> bool
+    ensures sound { result ≡ true → specs.Doomed out.now classes.now live.now }
+    ensures peeled { result ≡ true → specs.Peeled out.now classes.now levels.now live.now }
+{
+    let mut live = copy(live);
+    for level in levels {
+        if !peels(out, &live, classes, level) {
+            return false;
+        }
+        live = rest(&live, classes, level);
+    }
+    is_empty(&live)
+}
+
+/// No infinite path from a root is fair to every class. `inside` has the roots, and no edge leaves it.
+pub fn no_fair_run(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    inside: &[bool],
+    classes: &[Class],
+    levels: &[Level],
+) -> bool
+    ensures sound {
+        result ≡ true → (walk slot : ℕ → ℕ) → specs.Route out.now roots.now walk slot
+        → ¬ specs.Fair classes.now walk slot
+    }
+{
+    closed(out, roots, inside) && unfair(out, inside, classes, levels)
+}
+
+/// On each infinite path from a root that is fair to every class, each state in `trigger` is followed by
+/// one in `goal`, which may be the same. `inside` has the roots, and no edge leaves it. `pending` has the
+/// states where a path may be after `trigger` and before `goal`.
+pub fn leads_to(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    inside: &[bool],
+    trigger: &[bool],
+    goal: &[bool],
+    pending: &[bool],
+    classes: &[Class],
+    levels: &[Level],
+) -> bool
+    ensures sound {
+        result ≡ true → specs.LeadsTo out.now roots.now classes.now trigger.now goal.now
+    }
+{
+    closed(out, roots, inside)
+        && awaits(out, inside, trigger, goal, pending)
+        && unfair(out, pending, classes, levels)
+}
+
+// The parts.
+
+fn awaits(out: &[Vec<usize>], inside: &[bool], trigger: &[bool], goal: &[bool], pending: &[bool]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) → specs.In inside.now s
+        → specs.Awaits_at out.now trigger.now goal.now pending.now s
+    }
+{
+    let mut s = 0;
+    while s < inside.len() {
+        if inside[s] && !awaits_at(out, trigger, goal, pending, s) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn awaits_at(out: &[Vec<usize>], trigger: &[bool], goal: &[bool], pending: &[bool], s: usize) -> bool
+    ensures sound { result ≡ true → specs.Awaits_at out.now trigger.now goal.now pending.now s }
+{
+    if has(goal, s) {
+        return true;
+    }
+    if has(trigger, s) && !has(pending, s) {
+        return false;
+    }
+    !has(pending, s) || all_in_either(goal, pending, row(out, s))
+}
+
+fn all_in_either(one: &[bool], other: &[bool], states: &[usize]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) → specs.Among states.now s → specs.In one.now s ⊎ specs.In other.now s
+    }
+{
+    for &s in states {
+        if !has(one, s) && !has(other, s) {
+            return false;
+        }
+    }
+    true
+}
+
+fn peels(out: &[Vec<usize>], live: &[bool], classes: &[Class], level: &Level) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.In live.now s → specs.Peels out.now live.now classes.now level.now s }
+{
+    let mut s = 0;
+    while s < live.len() {
+        if live[s] && !peels_at(out, live, classes, level, s) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn peels_at(out: &[Vec<usize>], live: &[bool], classes: &[Class], level: &Level, s: usize) -> bool
+    ensures sound { result ≡ true → specs.Peels out.now live.now classes.now level.now s }
+{
+    let own = number(&level.component, s);
+    let blamed = number(&level.blames, own);
+    if blamed >= classes.len() {
+        return edges_fall(row(out, s), live, &level.component, own, &[], false);
+    }
+    let class = &classes[blamed];
+    (class.strong || has(&class.enabled, s))
+        && edges_fall(row(out, s), live, &level.component, own, bits(&class.taken, s), true)
+}
+
+/// Each edge to a live state goes to a lower component, or if `may_stay` it stays in `own` without taking
+/// the class.
+fn edges_fall(
+    targets: &[usize],
+    live: &[bool],
+    component: &[usize],
+    own: usize,
+    taken: &[bool],
+    may_stay: bool,
+) -> bool
+    ensures sound {
+        result ≡ true → (slot t : ℕ) → get_elem? targets.now slot ≡ Some t → specs.In live.now t
+        → specs.Falls component.now own taken.now may_stay slot t
+    }
+{
+    let mut slot = 0;
+    while slot < targets.len() {
+        let t = targets[slot];
+        if has(live, t) {
+            let its = number(component, t);
+            if its > own || its == own && (!may_stay || has(taken, slot)) {
+                return false;
+            }
+        }
+        slot += 1;
+    }
+    true
+}
+
+/// The states that go on to the next level.
+fn rest(live: &[bool], classes: &[Class], level: &Level) -> Vec<bool>
+    ensures { (s : ℕ) → specs.In live.now s → specs.Goes_on classes.now level.now s → specs.In result s }
+{
+    let mut next = Vec::new();
+    while next.len() < live.len() {
+        let s = next.len();
+        let further = goes_on(classes, level, s);
+        next.push(has(live, s) && further);
+    }
+    next
+}
+
+fn goes_on(classes: &[Class], level: &Level, s: usize) -> bool
+    ensures { specs.Goes_on classes.now level.now s → result ≡ true }
+{
+    let blamed = number(&level.blames, number(&level.component, s));
+    blamed < classes.len() && classes[blamed].strong && !has(&classes[blamed].enabled, s)
+}
+
+fn is_empty(set: &[bool]) -> bool
+    ensures { result ≡ true → (s : ℕ) → ¬ specs.In set.now s }
+{
+    for &here in set {
+        if here {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy(set: &[bool]) -> Vec<bool>
+    ensures { result ≡ set.now }
+{
+    let mut copied = Vec::new();
+    for &here in set {
+        copied.push(here);
+    }
+    copied
+}
+
+#[inline]
+fn row<'a>(out: &'a [Vec<usize>], s: usize) -> &'a [usize]
+    ensures { result.now ≡ get_or out.now s [] }
+{
+    if s < out.len() { &out[s] } else { &[] }
+}
+
+#[inline]
+fn bits<'a>(taken: &'a [Vec<bool>], s: usize) -> &'a [bool]
+    ensures { result.now ≡ get_or taken.now s [] }
+{
+    if s < taken.len() { &taken[s] } else { &[] }
+}
+
+#[inline]
+fn has(set: &[bool], s: usize) -> bool
+    ensures { result ≡ get_or set.now s false }
+{
+    s < set.len() && set[s]
+}
+
+/// A state without a component is in component 0, and a component without a class has none.
+#[inline]
+fn number(numbers: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or numbers.now i 0 }
+{
+    if i < numbers.len() { numbers[i] } else { 0 }
+}

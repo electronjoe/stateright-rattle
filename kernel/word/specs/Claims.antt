@@ -3,9 +3,9 @@
 
 from Prim.Native.Nat use suc
 from Rattle.sr_kernel.specs.Claims use place
-from Rattle.sr_kernel_word.types use Formula
-from RattleGenerated.Prelude use Bool, List, [], false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
-from native.List use get_or
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use Bool, List, Some, [], false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
 
 -- An endless word: whether each atom is true at each position.
 abbrev pub Word : Type 0
@@ -19,16 +19,41 @@ Until P Q i = (j : ℕ) × (i ≤ j) × Q j × ((k : ℕ) → i ≤ k → k < j 
 abbrev pub Release : (P Q : ℕ → Type 0) → ℕ → Type 0
 Release P Q i = (j : ℕ) → i ≤ j → Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k)
 
+pub data Formula : Type 0 where
+  constant : Bool → Formula
+  atom : ℕ → Formula
+  negation : Formula → Formula
+  both : Formula → Formula → Formula
+  either : Formula → Formula → Formula
+  next : Formula → Formula
+  until : Formula → Formula → Formula
+  release : Formula → Formula → Formula
+
+-- Row `i` of the table, with the rows that it refers to, is this formula.
+abbrev pub Spells : List Op → ℕ → Formula → Type 0
+Spells table i (constant value) = get_elem? table i ≡ Some (Op.Const value)
+Spells table i (atom a) = get_elem? table i ≡ Some (Op.Atom a)
+Spells table i (negation f) = (j : ℕ) × (get_elem? table i ≡ Some (Op.Not j)) × Spells table j f
+Spells table i (both f g) =
+    (j k : ℕ) × (get_elem? table i ≡ Some (Op.And j k)) × Spells table j f × Spells table k g
+Spells table i (either f g) =
+    (j k : ℕ) × (get_elem? table i ≡ Some (Op.Or j k)) × Spells table j f × Spells table k g
+Spells table i (next f) = (j : ℕ) × (get_elem? table i ≡ Some (Op.Next j)) × Spells table j f
+Spells table i (until f g) =
+    (j k : ℕ) × (get_elem? table i ≡ Some (Op.Until j k)) × Spells table j f × Spells table k g
+Spells table i (release f g) =
+    (j k : ℕ) × (get_elem? table i ≡ Some (Op.Release j k)) × Spells table j f × Spells table k g
+
 -- The usual meaning of linear temporal logic at a position of an endless word.
 abbrev pub Truth : Formula → Word → ℕ → Type 0
-Truth (Formula.Const value) word i = value ≡ true
-Truth (Formula.Atom a) word i = word a i ≡ true
-Truth (Formula.Not f) word i = ¬ Truth f word i
-Truth (Formula.And f g) word i = Truth f word i × Truth g word i
-Truth (Formula.Or f g) word i = Truth f word i ⊎ Truth g word i
-Truth (Formula.Next f) word i = Truth f word (suc i)
-Truth (Formula.Until f g) word i = Until (Truth f word) (Truth g word) i
-Truth (Formula.Release f g) word i = Release (Truth f word) (Truth g word) i
+Truth (constant value) word i = value ≡ true
+Truth (atom a) word i = word a i ≡ true
+Truth (negation f) word i = ¬ Truth f word i
+Truth (both f g) word i = Truth f word i × Truth g word i
+Truth (either f g) word i = Truth f word i ⊎ Truth g word i
+Truth (next f) word i = Truth f word (suc i)
+Truth (until f g) word i = Until (Truth f word) (Truth g word) i
+Truth (release f g) word i = Release (Truth f word) (Truth g word) i
 
 -- The endless word that `atoms` describes: `size` positions, the last of them followed by `knot`.
 abbrev pub endless : (atoms : List (List Bool)) → (size knot : ℕ) → Word
@@ -41,8 +66,10 @@ repeated column knot i = get_or column (place knot (length column) i) false
 abbrev pub Always_from : (ℕ → Bool) → ℕ → Type 0
 Always_from bits i = (j : ℕ) → i ≤ j → bits j ≡ true
 
+-- Infinitely often. The proofs use no classical axiom, so this says that there is no position after which
+-- it never happens, and doesn't promise to compute the next one.
 abbrev pub Often : (ℕ → Bool) → Type 0
-Often bits = (i : ℕ) → (j : ℕ) × (i ≤ j) × (bits j ≡ true)
+Often bits = (i : ℕ) → ¬ ((j : ℕ) → i ≤ j → ¬ (bits j ≡ true))
 
 -- FG enabled → GF taken
 abbrev pub WeaklyFair : (enabled taken : ℕ → Bool) → Type 0

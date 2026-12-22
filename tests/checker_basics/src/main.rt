@@ -13,6 +13,7 @@ use stateright::Property;
 
 fn main() {
     path_from_indices();
+    exhaustive();
     bfs_order();
     dfs_order();
     first_violations();
@@ -41,6 +42,18 @@ fn path_from_indices() {
     assert_eq!(path.encode(&solvable()), Ok("0/0/1".to_string()));
     assert!(path.encode(&solvable()).is_ok());
     assert_eq!(path.into_states(), vec![(0, 0), (1, 0), (1, 1)]);
+}
+
+/// A check that stopped early passes, as in the original, but says that it wasn't exhaustive.
+fn exhaustive() {
+    let grid = || LinearEquation { a: 2, b: 4, c: 7 };
+    assert!(grid().checker().spawn_bfs().join().is_exhaustive());
+    assert!(grid().checker().threads(3).spawn_dfs().join().is_exhaustive());
+    assert!(!grid().checker().target_max_depth(3).spawn_bfs().join().is_exhaustive());
+    assert!(!grid().checker().target_state_count(10).spawn_dfs().join().is_exhaustive());
+    assert!(!grid().checker().timeout(Duration::from_millis(0)).spawn_bfs().join().is_exhaustive());
+    // Stops at the solution.
+    assert!(!solvable().checker().spawn_bfs().join().is_exhaustive());
 }
 
 fn bfs_order() {

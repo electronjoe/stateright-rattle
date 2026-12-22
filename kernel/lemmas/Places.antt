@@ -1,9 +1,9 @@
 -- Endless words with a finite description, and the paths that they are.
 
 from Rattle.sr_kernel.specs.Claims use
-    Among, Avoidable, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    Among, Avoidable, Closed, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
     hop_at, move, place, slot_at, state_at, stay
-from Rattle.sr_kernel.specs.Parts use Closed, Lower, NoneVisits, Ties, level, member
+from Rattle.sr_kernel.specs.Parts use Lower, NoneVisits, Ties, level, member
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌++◌,

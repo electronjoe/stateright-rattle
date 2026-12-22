@@ -2,61 +2,62 @@
 //! Compares the proved evaluator with one that follows the definitions, on every lasso of up to four
 //! positions with two atoms.
 
-use sr_kernel_word::{Formula, satisfies, strongly_fair, weakly_fair};
+use sr_kernel_word::{Op, satisfies, strongly_fair, weakly_fair};
 
-fn both(f: Formula, g: Formula) -> Formula {
-    Formula::And(Box::new(f), Box::new(g))
-}
-
-/// Truth at position `i`, by looking `2 * size` positions ahead.
-fn truth(f: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize, i: usize) -> bool {
+/// Truth of row `f` at position `i`, by looking `2 * size` positions ahead.
+fn truth(table: &[Op], f: usize, atoms: &[Vec<bool>], size: usize, knot: usize, i: usize) -> bool {
     let at = |i: usize| if i < size { i } else { knot + (i - knot) % (size - knot) };
-    let sub = |f: &Formula, i: usize| truth(f, atoms, size, knot, at(i));
+    let sub = |f: usize, i: usize| truth(table, f, atoms, size, knot, at(i));
     let far = i + 2 * size;
-    match f {
-        Formula::Const(value) => *value,
-        Formula::Atom(a) => atoms[*a][i],
-        Formula::Not(f) => !sub(f, i),
-        Formula::And(f, g) => sub(f, i) && sub(g, i),
-        Formula::Or(f, g) => sub(f, i) || sub(g, i),
-        Formula::Next(f) => sub(f, i + 1),
-        Formula::Until(f, g) => (i..far).any(|j| sub(g, j) && (i..j).all(|k| sub(f, k))),
-        Formula::Release(f, g) => (i..far).all(|j| sub(g, j) || (i..j).any(|k| sub(f, k))),
+    match table[f] {
+        Op::Const(value) => value,
+        Op::Atom(a) => atoms[a][i],
+        Op::Not(f) => !sub(f, i),
+        Op::And(f, g) => sub(f, i) && sub(g, i),
+        Op::Or(f, g) => sub(f, i) || sub(g, i),
+        Op::Next(f) => sub(f, i + 1),
+        Op::Until(f, g) => (i..far).any(|j| sub(g, j) && (i..j).all(|k| sub(f, k))),
+        Op::Release(f, g) => (i..far).all(|j| sub(g, j) || (i..j).any(|k| sub(f, k))),
     }
 }
 
-fn formulas() -> Vec<Formula> {
-    use Formula::*;
-    let a = || Box::new(Atom(0));
-    let b = || Box::new(Atom(1));
+/// The last rows nest the operators and share operands.
+fn table() -> Vec<Op> {
+    use Op::*;
     vec![
+        Atom(0),
+        Atom(1),
         Const(true),
         Const(false),
-        Atom(1),
-        Not(a()),
-        And(a(), b()),
-        Or(a(), b()),
-        Next(a()),
-        Next(Box::new(Next(b()))),
-        Until(a(), b()),
-        Release(a(), b()),
-        Release(Box::new(Const(false)), Box::new(Until(Box::new(Const(true)), a()))),
-        Until(Box::new(Const(true)), Box::new(Release(Box::new(Const(false)), a()))),
-        Until(Box::new(Next(a())), Box::new(Release(b(), a()))),
-        Release(Box::new(Until(a(), b())), Box::new(Or(b(), Box::new(Next(Box::new(Not(b()))))))),
+        Not(0),
+        And(0, 1),
+        Or(0, 1),
+        Next(0),
+        Next(7),
+        Until(0, 1),
+        Release(0, 1),
+        Until(2, 0),
+        Release(3, 11),
+        Release(3, 0),
+        Until(2, 13),
+        Until(7, 10),
+        Not(9),
+        Release(9, 16),
+        Or(17, 8),
     ]
 }
 
 fn main() {
-    let formulas = formulas();
+    let table = table();
     let mut checked = 0;
     for size in 1..5 {
         for word in 0..1usize << (2 * size) {
             let bit = |i: usize| word >> i & 1 == 1;
             let atoms = vec![(0..size).map(bit).collect::<Vec<_>>(), (size..2 * size).map(bit).collect()];
             for knot in 0..size {
-                for f in &formulas {
-                    assert_eq!(satisfies(f, &atoms, size, knot), Some(truth(f, &atoms, size, knot, 0)));
+                for f in 0..table.len() {
+                    let expected = truth(&table, f, &atoms, size, knot, 0);
+                    assert_eq!(satisfies(&table, f, &atoms, size, knot), Some(expected));
                     checked += 1;
                 }
                 let (enabled, taken) = (&atoms[0], &atoms[1]);
@@ -67,14 +68,18 @@ fn main() {
             }
         }
     }
-    assert_eq!(checked, 14 * (4 + 2 * 16 + 3 * 64 + 4 * 256));
+    assert_eq!(checked, 19 * (4 + 2 * 16 + 3 * 64 + 4 * 256));
 
     let atoms = [vec![true, false]];
-    let f = both(Formula::Atom(0), Formula::Next(Box::new(Formula::Not(Box::new(Formula::Atom(0))))));
-    assert_eq!(satisfies(&f, &atoms, 2, 1), Some(true));
-    assert_eq!(satisfies(&f, &atoms, 2, 2), None);
-    assert_eq!(satisfies(&f, &atoms, 3, 1), None);
-    assert_eq!(satisfies(&f, &atoms, 0, 0), None);
+    let t = [Op::Atom(0), Op::Not(0), Op::Next(1), Op::And(0, 2)];
+    assert_eq!(satisfies(&t, 3, &atoms, 2, 1), Some(true));
+    assert_eq!(satisfies(&t, 4, &atoms, 2, 1), None);
+    assert_eq!(satisfies(&t, 3, &atoms, 2, 2), None);
+    assert_eq!(satisfies(&t, 3, &atoms, 3, 1), None);
+    assert_eq!(satisfies(&t, 3, &atoms, 0, 0), None);
+    assert_eq!(satisfies(&t, 3, &[], 2, 1), None);
+    assert_eq!(satisfies(&[Op::Not(0)], 0, &atoms, 2, 1), None);
+    assert_eq!(satisfies(&[Op::Const(true), Op::Until(0, 1)], 0, &atoms, 2, 1), None);
     assert_eq!(weakly_fair(&[true], &[], 0), None);
     assert_eq!(strongly_fair(&[], &[], 0), None);
 }
