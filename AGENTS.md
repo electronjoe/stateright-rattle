@@ -8,6 +8,10 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
 
 - `tools/setup.sh` puts Rattle's sources and a pinned compiler in `.toolchain/`.
 - `tools/build.py [-O] [FOLDER..]` builds programs into `bin/` in under a second, without proofs.
+- `tools/test.py [FOLDER..]` builds and runs the tests in `tests/*/`.
+- `tests/reference.sh` builds the original Rust engines and clients in `.reference/`. Then `tests/clients.py` runs
+  the original clients on `bin/`, and `tests/differential.py`, `tests/differential_upstream.py` and
+  `tests/differential_history.py` compare with the original engines on random input. `ci.yml` has the arguments.
 - `tools/prove.sh [TARGET..]` checks proofs. One run at a time, several GiB each. `--dev TARGET` is faster.
 
 ## Rules
@@ -28,6 +32,8 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
 |---|---|---|
 | `json/` | `sr_json` | JSON reader and writer |
 | `kernel/` | `sr_kernel` | Proved checkers of certificates and traces |
+| `kernel/word/` | `sr_kernel_word` | Proved evaluation of a formula and of fairness on a lasso |
+| `kernel/fair/`, `kernel/ltl/` | `sr_kernel_fair`, `sr_kernel_ltl` | Proved checkers of claims about every fair path |
 | `stateright/` | `stateright` | `Model`, exact graphs, temporal logic |
 | `checker/` | `sr_checker` | The classic fingerprinting checkers |
 | `semantics/` | `sr_semantics` | Consistency testers and history checkers |
