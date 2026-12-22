@@ -33,6 +33,12 @@ pub data Leads (out : Graph) (s : ℕ) : ℕ → Type 0 where
 abbrev pub Reachable : Graph → (roots : List ℕ) → ℕ → Type 0
 Reachable out roots s = (root : ℕ) × Among roots root × Leads out root s
 
+-- The set has every root, and no edge leaves it.
+abbrev pub Closed : Graph → (roots : List ℕ) → (inside : List Bool) → Type 0
+Closed out roots inside =
+    ((s : ℕ) → Among roots s → In inside s)
+    × ((s t : ℕ) → In inside s → Step out s t → In inside t)
+
 -- `walk 0`, `walk 1` and so on is an infinite path from a root.
 abbrev pub Run : Graph → (roots : List ℕ) → (walk : ℕ → ℕ) → Type 0
 Run out roots walk = Among roots (walk 0) × ((i : ℕ) → Step out (walk i) (walk (suc i)))

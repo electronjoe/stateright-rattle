@@ -3,33 +3,17 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sr_kernel_word.crate.given use
     all_long-given, and_column-given, any_from-given, atom_column-given, constant_column-given,
-    next_column-given, not_column-given, or_column-given, until_column-given, weakly_fair-given
-from Rattle.sr_kernel_word.specs use Holds, after, bit, entry, long
+    next_column-given, not_column-given, or_column-given, satisfies-given, until_column-given, weakly_fair-given
+from Rattle.sr_kernel_word.specs use All_told, Holds, So_far, after, bit, entry, long
 from Rattle.sr_kernel_word.specs.Lemmas.Words use Later, Within
-from Rattle.sr_kernel_word.types use Formula
-from RattleGenerated.Prelude use Bool, List, false, length, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≤◌
-from RattleOwnership.References use RefValue
+from RattleGenerated.Prelude use false, length, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≤◌
 
--- Recursion ends because a formula has finitely many parts.
-abbrev pub parts : Formula → ℕ
-parts (Formula.Const _) = 1
-parts (Formula.Atom _) = 1
-parts (Formula.Not f) = parts f + 1
-parts (Formula.And f g) = parts f + parts g + 1
-parts (Formula.Or f g) = parts f + parts g + 1
-parts (Formula.Next f) = parts f + 1
-parts (Formula.Until f g) = parts f + parts g + 1
-parts (Formula.Release f g) = parts f + parts g + 1
-
-abbrev pub Formula-impl-Drop-drop-size : Formula → ℕ
-Formula-impl-Drop-drop-size = parts
-
-abbrev pub evaluate-size : RefValue Formula → List (List Bool) → ℕ → ℕ → ℕ
-evaluate-size formula _ _ _ = parts formula.now
-
--- What a column under construction has so far.
-abbrev pub So_far : (column : List Bool) → (size : ℕ) → (value : ℕ → Bool) → Type 0
-So_far column size value = (length column ≤ size) × ((i : ℕ) → i < length column → bit column i ≡ value i)
+abbrev pub satisfies {𝓁} : satisfies-given {𝓁, _}
+satisfies = record {
+  loop-columns = λ now. (length now.columns ≤ length now.table.now)
+      × All_told now.table.now now.atoms.now now.size now.knot now.columns;
+  loop-columns-measure = λ now. length now.table - length now.columns;
+}
 
 abbrev pub constant_column {𝓁} : constant_column-given {𝓁, _}
 constant_column = record {

@@ -1,9 +1,9 @@
 -- Why the certificates suffice. Nothing here speaks of code.
 
 from Rattle.sr_kernel.specs.Claims use
-    Among, Avoidable, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    Among, Avoidable, Closed, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
     hop_at, move, place, slot_at, state_at, stay
-from Rattle.sr_kernel.specs.Parts use Closed, Falls_at, Goes_on, Lower, NoneVisits, Sinks_at, below, level, member
+from Rattle.sr_kernel.specs.Parts use Falls_at, Goes_on, Lower, NoneVisits, Sinks_at, below, level, member
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
