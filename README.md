@@ -81,6 +81,21 @@ tests/differential.py --reference .reference/frontends/engine/target/release/sta
 tools/prove.sh        # every proof: slow the first time, see docs/toolchain.md
 ```
 
+## Speed and memory
+
+Compared with the Rust originals on the same models, with 4 CPUs and 15 GB of memory:
+
+| Model | Distinct states | Rust | This port | Rust memory | Port's memory |
+|---|---|---|---|---|---|
+| Two-phase commit, depth-first | 61.5 million | 104 s | 75 s | 1.19 GB | 1.24 GB |
+| Raft, breadth-first | 4.1 million | 34 s | 5.0 s | 4.5 GB | 3.5 GB |
+| Paxos, breadth-first | 2.4 million | 15.5 s | 4.2 s | 1.7 GB | 1.5 GB |
+| LTL with strong fairness, 1 thread | 10 million | 53 s | 9.0 s | 12.0 GB | 4.1 GB |
+
+These are one or two runs each, and times vary by up to about 25%. On one CPU the searches are 1.2 to 2.1 times as fast as
+in Rust. The gains come mostly from different data structures and not from the language.
+[Benchmarks](docs/benchmarks.md) has all results, the reasons and the commands.
+
 ## Not ported
 
 The Explorer web UI and the UDP actor runtime are planned next. Disk-backed search, the Lean certificates, the
