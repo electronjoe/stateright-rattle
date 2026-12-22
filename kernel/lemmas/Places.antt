@@ -1,13 +1,15 @@
 -- Endless words with a finite description, and the paths that they are.
 
-from Rattle.sr_kernel.specs.Claims use *
-from Rattle.sr_kernel.specs.Parts use *
+from Rattle.sr_kernel.specs.Claims use
+    Among, Avoidable, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    hop_at, move, place, slot_at, state_at, stay
+from Rattle.sr_kernel.specs.Parts use Closed, Lower, NoneVisits, Ties, level, member
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, tt, ℕ, ◌%◌, ◌++◌,
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌++◌,
     ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or, get_or-append_right, length-append
-from native.Nat use mod-eq_of_lt, mod-lt, mod_self, suc-mod
+from native.Nat use mod-eq_of_lt, mod-lt, mod_self, suc-mod, zero-mod
 from std.Path use ap, subst, subst₂, sym, ◌∙◌
 
 -- One more step round a cycle of `size` places.
@@ -69,7 +71,7 @@ place_next loop size i some = go cases
     arrive is =
         let none : suc i - loop ≡ 0 = omega in
         place_after loop size (suc i) omega ∙ ap (λ d. loop + d % (size - loop)) none
-        ∙ ap (λ d. loop + d) (mod-eq_of_lt omega)
+        ∙ ap (λ d. loop + d) (zero-mod (size - loop)) ∙ (let same : loop + 0 ≡ loop = omega in same)
     go : (suc i < loop) ⊎ ((suc i ≡ loop) ⊎ (loop ≤ i))
         → ((suc (place loop size i) < size) × (place loop size (suc i) ≡ suc (place loop size i)))
           ⊎ ((suc (place loop size i) ≡ size) × (place loop size (suc i) ≡ loop))
@@ -84,7 +86,7 @@ place_next loop size i some = go cases
     go (inr (inr after)) = turn after (round (i - loop) (size - loop) omega)
 
 pub place-zero : (loop size : ℕ) → loop < size → place loop size 0 ≡ 0
-place-zero zero size some = place_after 0 size 0 omega ∙ mod-eq_of_lt omega
+place-zero zero size some = place_after 0 size 0 omega ∙ ap (λ d. 0 + d) (zero-mod (size - 0))
 place-zero (suc loop) size some = place_before (suc loop) size 0 omega
 
 -- Where a walk is before hop `i`.
@@ -166,13 +168,19 @@ begins out start knot prefix cycle some lead ring =
     ∙ sym (stop_is (prefix ++ cycle) knot 0 (omega (length-append prefix cycle)))
     ∙ walk_start out start (prefix ++ cycle) knot (walk_append out start prefix cycle knot knot lead ring)
 
-pub lasso_runs : (out : Graph) (roots : List ℕ) (start knot : ℕ) (prefix cycle : List (ℕ × ℕ))
-    → Among roots start
-    → 0 < length cycle → Walk out start prefix knot → Walk out knot cycle knot
+pub lasso_runs : (out : Graph) (roots : List ℕ) (start : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → Among roots start → 0 < length cycle → Ties out start prefix cycle
     → Run out roots (state_at prefix cycle)
-lasso_runs out roots start knot prefix cycle root some lead ring =
+lasso_runs out roots start prefix cycle root some (knot, lead, ring) =
     (subst (Among roots) (sym (begins out start knot prefix cycle some lead ring)) root,
       λ i. (slot_at prefix cycle i, turns out start knot prefix cycle some lead ring i))
+
+pub lasso_slots : (out : Graph) (start : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Ties out start prefix cycle
+    → (i : ℕ) → Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle (i + 1))
+lasso_slots out start prefix cycle some (knot, lead, ring) i =
+    subst (λ n. Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle n))
+      (let next : suc i ≡ i + 1 = omega in next) (turns out start knot prefix cycle some lead ring i)
 
 -- A property of every hop written down is one of every hop of the endless path.
 pub never_visits : (set : List Bool) (prefix cycle : List (ℕ × ℕ))
@@ -195,3 +203,9 @@ pub not_inevitable : (out : Graph) (roots : List ℕ) (goal : List Bool)
     → Avoidable out roots goal → ¬ Inevitable out roots goal
 not_inevitable out roots goal (walk, run, never) always =
     let (i, there) = always walk run in never i there
+
+pub avoidable : (out : Graph) (roots : List ℕ) (goal : List Bool) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Run out roots (state_at prefix cycle)
+    → NoneVisits goal prefix → NoneVisits goal cycle → Avoidable out roots goal
+avoidable out roots goal prefix cycle some run first then =
+    (state_at prefix cycle, run, never_visits goal prefix cycle some first then)

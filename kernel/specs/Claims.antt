@@ -53,7 +53,8 @@ Recoverable out roots goal =
 -- The hops, which are pairs of a state and a slot, are edges that lead from `s` to `end`.
 abbrev pub Walk : Graph → (s : ℕ) → (hops : List (ℕ × ℕ)) → (end : ℕ) → Type 0
 Walk out s [] end = s ≡ end
-Walk out s (hop ∷ hops) end = (s ≡ hop.0) × ((next : ℕ) × Edge out s hop.1 next × Walk out next hops end)
+Walk out s (hop ∷ hops) end =
+    (s ≡ hop.0) × (next : ℕ) × Edge out s hop.1 next × Walk out next hops end
 
 -- An endless word that is written down as `size` positions, the last of which is followed by position
 -- `loop`. This is where its position `i` is written.

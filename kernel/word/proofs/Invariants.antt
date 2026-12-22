@@ -1,0 +1,102 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sr_kernel_word.crate.given use
+    all_long-given, and_column-given, any_from-given, atom_column-given, constant_column-given,
+    next_column-given, not_column-given, or_column-given, until_column-given, weakly_fair-given
+from Rattle.sr_kernel_word.specs use Holds, after, bit, entry, long
+from Rattle.sr_kernel_word.specs.Lemmas.Words use Later, Within
+from Rattle.sr_kernel_word.types use Formula
+from RattleGenerated.Prelude use Bool, List, false, length, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≤◌
+from RattleOwnership.References use RefValue
+
+-- Recursion ends because a formula has finitely many parts.
+abbrev pub parts : Formula → ℕ
+parts (Formula.Const _) = 1
+parts (Formula.Atom _) = 1
+parts (Formula.Not f) = parts f + 1
+parts (Formula.And f g) = parts f + parts g + 1
+parts (Formula.Or f g) = parts f + parts g + 1
+parts (Formula.Next f) = parts f + 1
+parts (Formula.Until f g) = parts f + parts g + 1
+parts (Formula.Release f g) = parts f + parts g + 1
+
+abbrev pub Formula-impl-Drop-drop-size : Formula → ℕ
+Formula-impl-Drop-drop-size = parts
+
+abbrev pub evaluate-size : RefValue Formula → List (List Bool) → ℕ → ℕ → ℕ
+evaluate-size formula _ _ _ = parts formula.now
+
+-- What a column under construction has so far.
+abbrev pub So_far : (column : List Bool) → (size : ℕ) → (value : ℕ → Bool) → Type 0
+So_far column size value = (length column ≤ size) × ((i : ℕ) → i < length column → bit column i ≡ value i)
+
+abbrev pub constant_column {𝓁} : constant_column-given {𝓁, _}
+constant_column = record {
+  loop-column = λ now. So_far now.column now.size (λ _. now.value);
+  loop-column-measure = λ now. now.size - length now.column;
+}
+
+abbrev pub atom_column {𝓁} : atom_column-given {𝓁, _}
+atom_column = record {
+  loop-column = λ now. So_far now.column now.size (entry now.atoms.now now.a);
+  loop-column-measure = λ now. now.size - length now.column;
+}
+
+abbrev pub not_column {𝓁} : not_column-given {𝓁, _}
+not_column = record {
+  loop-column = λ now. So_far now.column (length now.f.now) (λ i. not (bit now.f.now i));
+  loop-column-measure = λ now. length now.f - length now.column;
+}
+
+abbrev pub and_column {𝓁} : and_column-given {𝓁, _}
+and_column = record {
+  loop-column = λ now. So_far now.column (length now.f.now) (λ i. bit now.f.now i && bit now.g.now i);
+  loop-column-measure = λ now. length now.f - length now.column;
+}
+
+abbrev pub or_column {𝓁} : or_column-given {𝓁, _}
+or_column = record {
+  loop-column = λ now. So_far now.column (length now.f.now) (λ i. bit now.f.now i || bit now.g.now i);
+  loop-column-measure = λ now. length now.f - length now.column;
+}
+
+abbrev pub next_column {𝓁} : next_column-given {𝓁, _}
+next_column = record {
+  loop-column = λ now.
+      So_far now.column (length now.f.now) (λ i. bit now.f.now (after (length now.f.now) now.knot i));
+  loop-column-measure = λ now. length now.f - length now.column;
+}
+
+abbrev pub until_column {𝓁} : until_column-given {𝓁, _}
+until_column = record {
+  lap = λ now. (now.knot ≤ now.i) × (now.i ≤ length now.f.now)
+      × ((now.later ≡ true) ↔ Within now.f.now now.g.now (length now.f.now) now.i);
+  lap-measure = λ now. now.i;
+  fill = λ now. (now.i ≤ length now.f.now) × (length now.column ≡ length now.f.now)
+      × ((now.later ≡ true) ↔ Later now.f.now now.g.now now.knot now.i)
+      × ((k : ℕ) → now.i ≤ k → k < length now.column
+          → Holds now.column k ↔ Later now.f.now now.g.now now.knot k);
+  fill-measure = λ now. now.i;
+}
+
+abbrev pub any_from {𝓁} : any_from-given {𝓁, _}
+any_from = record {
+  loop-i = λ now. (now.from ≤ now.i)
+      × ((k : ℕ) → now.from ≤ k → k < now.i → bit now.column.now k ≡ false);
+  loop-i-measure = λ now. length now.column - now.i;
+}
+
+abbrev pub all_long {𝓁} : all_long-given {𝓁, _}
+all_long = record {
+  loop-a = λ now. (k : ℕ) → k < now.a → long now.columns.now k ≡ now.size;
+  loop-a-measure = λ now. length now.columns - now.a;
+}
+
+abbrev pub weakly_fair {𝓁} : weakly_fair-given {𝓁, _}
+weakly_fair = record {
+  loop-i = λ now. (now.knot ≤ now.i)
+      × ((k : ℕ) → now.knot ≤ k → k < now.i
+          → Holds now.enabled.now k × (bit now.taken.now k ≡ false));
+  loop-i-measure = λ now. length now.enabled - now.i;
+}

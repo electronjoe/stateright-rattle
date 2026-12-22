@@ -7,6 +7,8 @@
 //! A state is an index, and `out[s]` lists the targets of its slots. A set of states is a `&[bool]`,
 //! which lacks the states beyond its end. A hop is a state and the slot that a path leaves it by.
 
+ghost { from native.List use get_or };
+
 /// Every reachable state is in `holds`. The certificate is a set that has the roots and that no edge
 /// leaves.
 pub fn invariant(out: &[Vec<usize>], roots: &[usize], inside: &[bool], holds: &[bool]) -> bool
@@ -28,13 +30,7 @@ pub fn reaches(
     ensures walk { result ≡ true → specs.Walk out.now start hops.now end }
     ensures sound { result ≡ true → specs.Reachable out.now roots.now end }
 {
-    if !among(roots, start) {
-        return false;
-    }
-    match follow(out, start, hops) {
-        Some(last) => last == end,
-        None => false,
-    }
+    among(roots, start) && arrives(out, start, hops, end)
 }
 
 /// Each reachable state has a successor, so a path that stops can always be extended.
@@ -48,7 +44,7 @@ pub fn complete(out: &[Vec<usize>], roots: &[usize]) -> bool
     }
     let mut s = 0;
     while s < out.len() {
-        if out[s].len() == 0 || !all_below(&out[s], out.len()) {
+        if !goes_on(out, s) {
             return false;
         }
         s += 1;
@@ -65,9 +61,8 @@ pub fn eventually(out: &[Vec<usize>], roots: &[usize], goal: &[bool], rank: &[us
         return false;
     }
     let mut s = 0;
-    while s < out.len() {
-        let bound = level(rank, s);
-        if bound > 0 && !has(goal, s) && !all_lower(goal, rank, bound, &out[s]) {
+    while s < rank.len() {
+        if !falls_at(out, goal, rank, s) {
             return false;
         }
         s += 1;
@@ -84,21 +79,13 @@ pub fn lasso(
     cycle: &[(usize, usize)],
 ) -> bool
     ensures path { result ≡ true → specs.Run out.now roots.now (specs.state_at prefix.now cycle.now) }
+    ensures some { result ≡ true → 0 < length cycle.now }
     ensures slots {
         result ≡ true → (i : ℕ) → specs.Edge out.now (specs.state_at prefix.now cycle.now i)
             (specs.slot_at prefix.now cycle.now i) (specs.state_at prefix.now cycle.now (i + 1))
     }
 {
-    if cycle.len() == 0 || !among(roots, start) {
-        return false;
-    }
-    match follow(out, start, prefix) {
-        Some(knot) => match follow(out, knot, cycle) {
-            Some(last) => last == knot,
-            None => false,
-        },
-        None => false,
-    }
+    cycle.len() > 0 && among(roots, start) && ties(out, start, prefix, cycle)
 }
 
 /// A `lasso` that never visits `goal`, so `eventually` is false whatever the rank.
@@ -121,13 +108,12 @@ pub fn escapes(
 pub fn recovers(out: &[Vec<usize>], roots: &[usize], goal: &[bool], rank: &[usize]) -> bool
     ensures sound { result ≡ true → specs.Recoverable out.now roots.now goal.now }
 {
-    if rank.len() > out.len() || !all_ranked(rank, roots) {
+    if !all_ranked(rank, roots) {
         return false;
     }
     let mut s = 0;
-    while s < out.len() {
-        let bound = level(rank, s);
-        if bound > 0 && !(all_ranked(rank, &out[s]) && (has(goal, s) || any_lower(rank, bound, &out[s]))) {
+    while s < rank.len() {
+        if !sinks_at(out, goal, rank, s) {
             return false;
         }
         s += 1;
@@ -162,13 +148,35 @@ fn closed(out: &[Vec<usize>], roots: &[usize], inside: &[bool]) -> bool
         return false;
     }
     let mut s = 0;
-    while s < out.len() {
-        if has(inside, s) && !all_in(inside, &out[s]) {
+    while s < inside.len() {
+        if inside[s] && !all_in(inside, row(out, s)) {
             return false;
         }
         s += 1;
     }
     true
+}
+
+fn goes_on(out: &[Vec<usize>], s: usize) -> bool
+    ensures sound { result ≡ true → specs.Goes_on out.now s }
+{
+    let targets = row(out, s);
+    targets.len() > 0 && all_below(targets, out.len())
+}
+
+fn falls_at(out: &[Vec<usize>], goal: &[bool], rank: &[usize], s: usize) -> bool
+    ensures sound { result ≡ true → specs.Falls_at out.now goal.now rank.now s }
+{
+    let bound = level(rank, s);
+    bound == 0 || has(goal, s) || all_lower(goal, rank, bound, row(out, s))
+}
+
+fn sinks_at(out: &[Vec<usize>], goal: &[bool], rank: &[usize], s: usize) -> bool
+    ensures sound { result ≡ true → specs.Sinks_at out.now goal.now rank.now s }
+{
+    let bound = level(rank, s);
+    let targets = row(out, s);
+    bound == 0 || all_ranked(rank, targets) && (has(goal, s) || any_lower(rank, bound, targets))
 }
 
 /// Where `hops` lead from `start`, if they are edges and each begins where the last one ends.
@@ -186,6 +194,25 @@ fn follow(out: &[Vec<usize>], start: usize, hops: &[(usize, usize)]) -> Option<u
     Some(at)
 }
 
+fn arrives(out: &[Vec<usize>], start: usize, hops: &[(usize, usize)], end: usize) -> bool
+    ensures sound { result ≡ true → specs.Walk out.now start hops.now end }
+{
+    match follow(out, start, hops) {
+        Some(last) => last == end,
+        None => false,
+    }
+}
+
+/// `cycle` leads from where `prefix` arrives back to there.
+fn ties(out: &[Vec<usize>], start: usize, prefix: &[(usize, usize)], cycle: &[(usize, usize)]) -> bool
+    ensures sound { result ≡ true → specs.Ties out.now start prefix.now cycle.now }
+{
+    match follow(out, start, prefix) {
+        Some(knot) => arrives(out, knot, cycle, knot),
+        None => false,
+    }
+}
+
 fn among(states: &[usize], s: usize) -> bool
     ensures sound { result ≡ true → specs.Among states.now s }
 {
@@ -200,7 +227,7 @@ fn among(states: &[usize], s: usize) -> bool
 }
 
 fn all_below(states: &[usize], limit: usize) -> bool
-    ensures sound { result ≡ true → (s : ℕ) → specs.Among states.now s → s < limit }
+    ensures sound { result ≡ true → (s : ℕ) → specs.Among states.now s → specs.below limit s ≡ true }
 {
     for &s in states {
         if s >= limit {
@@ -296,6 +323,13 @@ fn disjoint(one: &[bool], other: &[bool]) -> bool
         s += 1;
     }
     true
+}
+
+#[inline]
+fn row<'a>(out: &'a [Vec<usize>], s: usize) -> &'a [usize]
+    ensures { result.now ≡ get_or out.now s [] }
+{
+    if s < out.len() { &out[s] } else { &[] }
 }
 
 #[inline]

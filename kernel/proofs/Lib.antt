@@ -2,5 +2,132 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.sr_kernel.crate.needs use
+    complete-loop-s-preserved-goal, complete-returns-clause-sound-goal, escapes-returns-clause-refutes-goal,
+    escapes-returns-clause-sound-goal, eventually-loop-s-preserved-goal, eventually-returns-clause-sound-goal,
+    goes_on-returns-clause-sound-goal, invariant-returns-clause-sound-goal, lasso-returns-clause-path-goal,
+    lasso-returns-clause-slots-goal, reaches-returns-clause-sound-goal, recovers-loop-s-preserved-goal,
+    recovers-returns-clause-sound-goal, trapped-returns-clause-refutes-goal, trapped-returns-clause-stuck-goal
+from Rattle.sr_kernel.specs use Among, Falls_at, Goes_on, Sinks_at
+from Rattle.sr_kernel.specs.Lemmas.Paths use
+    closed_holds, falls_everywhere, goes_if, goes_on, inevitable, not_recoverable, one_more, recoverable,
+    sinks_everywhere, trapped_inside, walk_leads
+from Rattle.sr_kernel.specs.Lemmas.Places use avoidable, lasso_runs, lasso_slots, not_inevitable
+from RattleGenerated.Prelude use [], false, inl, inr, ltb, true, ℕ, ◌≡◌, ◌<◌
+from native.List use get_elem?-eq-get_or
+from std.Path use ap, subst, sym, ◌∙◌
 
 pub ruleset default_tactic = (with_elements)
+
+pub invariant-returns-clause-sound {𝓁} : invariant-returns-clause-sound-goal {𝓁}
+invariant-returns-clause-sound known is s reached = elim known.after-if-closed.branch [
+  | inl way ↦ way.subset.ensures.sound way.if-subset.is s
+      (closed_holds known.args.out.now known.args.roots.now known.args.inside.now s
+        (known.closed.ensures.sound way.if-closed.is) reached)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub reaches-returns-clause-sound {𝓁} : reaches-returns-clause-sound-goal {𝓁}
+reaches-returns-clause-sound known is = elim known.after-if-among.branch [
+  | inl way ↦ (known.args.start, known.among.ensures.sound way.if-among.is,
+      walk_leads known.args.out.now known.args.start known.args.hops.now known.args.end
+        (way.arrives.ensures.sound way.if-arrives.is))
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub complete-loop-s-preserved {𝓁} : complete-loop-s-preserved-goal {𝓁}
+complete-loop-s-preserved known =
+    one_more (Goes_on known.args.out.now) known.loop-s.s known.s.result known.s.is known.loop-s.invariant
+      (known.goes_on.ensures.sound known.if-not-goes_on.is)
+
+pub complete-returns-clause-sound {𝓁} : complete-returns-clause-sound-goal {𝓁}
+complete-returns-clause-sound known _ =
+    goes_on known.args.out.now known.args.roots.now
+      (λ s among. subst (λ n. ltb s n ≡ true) known.len.ensures.value
+        (known.all_below.ensures.sound known.if-not-all_below.is s among))
+      (λ s small. known.loop-s.invariant s (omega (known.loop-s-test.is, known.len-2.ensures.value)))
+
+pub goes_on-returns-clause-sound {𝓁} : goes_on-returns-clause-sound-goal {𝓁}
+goes_on-returns-clause-sound known is = elim known.after-if-len-gt0.branch [
+  | inl way ↦ goes_if known.args.out.now known.args.s known.row-targets.result.now known.row-targets.ensures.value
+      (omega (way.if-len-gt0.is, known.len.ensures.value))
+      (λ t among. subst (λ n. ltb t n ≡ true) way.len-then-len-gt0.ensures.value
+        (way.all_below.ensures.sound way.if-all_below.is t among))
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub eventually-loop-s-preserved {𝓁} : eventually-loop-s-preserved-goal {𝓁}
+eventually-loop-s-preserved known =
+    one_more (Falls_at known.args.out.now known.args.goal.now known.args.rank.now) known.loop-s.s
+      known.s.result known.s.is known.loop-s.invariant
+      (known.falls_at.ensures.sound known.if-not-falls_at.is)
+
+pub eventually-returns-clause-sound {𝓁} : eventually-returns-clause-sound-goal {𝓁}
+eventually-returns-clause-sound known _ =
+    inevitable known.args.out.now known.args.roots.now known.args.goal.now known.args.rank.now _
+      (known.all_lower.ensures.sound known.if-not-all_lower.is)
+      (falls_everywhere known.args.out.now known.args.goal.now known.args.rank.now
+        (λ k small. known.loop-s.invariant k (omega (known.loop-s-test.is, known.len.ensures.value))))
+
+pub recovers-loop-s-preserved {𝓁} : recovers-loop-s-preserved-goal {𝓁}
+recovers-loop-s-preserved known =
+    one_more (Sinks_at known.args.out.now known.args.goal.now known.args.rank.now) known.loop-s.s
+      known.s.result known.s.is known.loop-s.invariant
+      (known.sinks_at.ensures.sound known.if-not-sinks_at.is)
+
+pub recovers-returns-clause-sound {𝓁} : recovers-returns-clause-sound-goal {𝓁}
+recovers-returns-clause-sound known _ =
+    recoverable known.args.out.now known.args.roots.now known.args.goal.now known.args.rank.now
+      (known.all_ranked.ensures.sound known.if-not-all_ranked.is)
+      (sinks_everywhere known.args.out.now known.args.goal.now known.args.rank.now
+        (λ k small. known.loop-s.invariant k (omega (known.loop-s-test.is, known.len.ensures.value))))
+
+pub lasso-returns-clause-path {𝓁} : lasso-returns-clause-path-goal {𝓁}
+lasso-returns-clause-path known is = elim known.after-if-len-gt0.branch [
+  | inl way ↦ lasso_runs known.args.out.now known.args.roots.now known.args.start known.args.prefix.now
+      known.args.cycle.now (way.among.ensures.sound way.if-among.is) (omega (way.if-len-gt0.is, known.len.ensures.value))
+      (way.ties.ensures.sound way.if-ties.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub lasso-returns-clause-slots {𝓁} : lasso-returns-clause-slots-goal {𝓁}
+lasso-returns-clause-slots known is = elim known.after-if-len-gt0.branch [
+  | inl way ↦ lasso_slots known.args.out.now known.args.start known.args.prefix.now known.args.cycle.now
+      (omega (way.if-len-gt0.is, known.len.ensures.value)) (way.ties.ensures.sound way.if-ties.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub escapes-returns-clause-sound {𝓁} : escapes-returns-clause-sound-goal {𝓁}
+escapes-returns-clause-sound known is = elim known.after-if-lasso.branch [
+  | inl way ↦ avoidable known.args.out.now known.args.roots.now known.args.goal.now known.args.prefix.now
+      known.args.cycle.now (known.lasso.ensures.some way.if-lasso.is) (known.lasso.ensures.path way.if-lasso.is)
+      (way.none_visits.ensures.sound way.if-none_visits.is)
+      (way.none_visits-then-none_visits.ensures.sound way.if-none_visits-then-none_visits.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub escapes-returns-clause-refutes {𝓁} : escapes-returns-clause-refutes-goal {𝓁}
+escapes-returns-clause-refutes known is = elim known.after-if-lasso.branch [
+  | inl way ↦ not_inevitable known.args.out.now known.args.roots.now known.args.goal.now
+      (avoidable known.args.out.now known.args.roots.now known.args.goal.now known.args.prefix.now
+        known.args.cycle.now (known.lasso.ensures.some way.if-lasso.is) (known.lasso.ensures.path way.if-lasso.is)
+        (way.none_visits.ensures.sound way.if-none_visits.is)
+        (way.none_visits-then-none_visits.ensures.sound way.if-none_visits-then-none_visits.is))
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub trapped-returns-clause-stuck {𝓁} : trapped-returns-clause-stuck-goal {𝓁}
+trapped-returns-clause-stuck known is = elim known.after-if-reaches.branch [
+  | inl way ↦ trapped_inside known.args.out.now known.args.goal.now known.args.inside.now known.args.end
+      (way.closed.ensures.sound way.if-closed.is) (way.disjoint.ensures.sound way.if-disjoint.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub trapped-returns-clause-refutes {𝓁} : trapped-returns-clause-refutes-goal {𝓁}
+trapped-returns-clause-refutes known is = elim known.after-if-reaches.branch [
+  | inl way ↦ not_recoverable known.args.out.now known.args.roots.now known.args.goal.now known.args.end
+      (known.reaches.ensures.sound way.if-reaches.is)
+      (trapped_inside known.args.out.now known.args.goal.now known.args.inside.now known.args.end
+        (way.closed.ensures.sound way.if-closed.is) (way.disjoint.ensures.sound way.if-disjoint.is))
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]

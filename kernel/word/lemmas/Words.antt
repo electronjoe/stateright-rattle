@@ -3,8 +3,8 @@
 from Prim.Native.Nat use suc, zero
 from Rattle.sr_kernel.specs.Claims use place
 from Rattle.sr_kernel.specs.Lemmas.Places use place_after, place_before, place_bound, place_next
-from Rattle.sr_kernel_word.specs.Claims use *
-from Rattle.sr_kernel_word.specs.Parts use *
+from Rattle.sr_kernel_word.specs.Claims use Always_from, Often, Release, StronglyFair, Until, WeaklyFair, endless, repeated
+from Rattle.sr_kernel_word.specs.Parts use Column, Holds, Holds_at, after, bit, entry
 from Rattle.sr_kernel_word.types use Formula
 from RattleGenerated.Prelude use
     Bool, List, [], cond, false, inl, inr, length, ltb, not, refl, set, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌,

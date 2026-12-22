@@ -1,7 +1,7 @@
 -- What the parts of the checkers promise each other. No public clause uses these.
 
-from Rattle.sr_kernel.specs.Claims use Among, Graph, In, Step
-from RattleGenerated.Prelude use Bool, List, [], false, ⊤, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.sr_kernel.specs.Claims use Among, Graph, In, Step, Walk
+from RattleGenerated.Prelude use Bool, List, [], false, ⊤, length, ltb, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from native.List use get_or
 
 abbrev pub member : List Bool → ℕ → Bool
@@ -9,6 +9,9 @@ member set s = get_or set s false
 
 abbrev pub level : (rank : List ℕ) → ℕ → ℕ
 level rank s = get_or rank s 0
+
+abbrev pub below : (limit s : ℕ) → Bool
+below limit s = ltb s limit
 
 abbrev pub Closed : Graph → (roots : List ℕ) → (inside : List Bool) → Type 0
 Closed out roots inside =
@@ -22,3 +25,20 @@ Lower goal rank bound s = In goal s ⊎ ((0 < level rank s) × (level rank s < b
 abbrev pub NoneVisits : (set : List Bool) → (hops : List (ℕ × ℕ)) → Type 0
 NoneVisits set [] = ⊤
 NoneVisits set (hop ∷ hops) = (¬ In set hop.0) × NoneVisits set hops
+
+abbrev pub Goes_on : Graph → ℕ → Type 0
+Goes_on out s = ((t : ℕ) × Step out s t) × ((t : ℕ) → Step out s t → below (length out) t ≡ true)
+
+-- Before the goal, each edge of a ranked state lowers the rank.
+abbrev pub Falls_at : Graph → (goal : List Bool) → (rank : List ℕ) → ℕ → Type 0
+Falls_at out goal rank s =
+    0 < level rank s → member goal s ≡ false → (t : ℕ) → Step out s t → Lower goal rank (level rank s) t
+
+-- A ranked state has only ranked successors, and is in the goal or has one of a lower rank.
+abbrev pub Sinks_at : Graph → (goal : List Bool) → (rank : List ℕ) → ℕ → Type 0
+Sinks_at out goal rank s = 0 < level rank s
+    → ((t : ℕ) → Step out s t → 0 < level rank t)
+    × (In goal s ⊎ ((t : ℕ) × Step out s t × (level rank t < level rank s)))
+
+abbrev pub Ties : Graph → (start : ℕ) → (prefix cycle : List (ℕ × ℕ)) → Type 0
+Ties out start prefix cycle = (knot : ℕ) × Walk out start prefix knot × Walk out knot cycle knot
