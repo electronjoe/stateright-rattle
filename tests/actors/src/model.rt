@@ -2,7 +2,8 @@
 use sr_actors::{
     Actor, ActorModel, ActorModelAction, Envelope, Id, Network, Out, Script, model_timeout,
 };
-use stateright::{Expectation, Model};
+use sr_checker::Check;
+use stateright::{Expectation, Fairness, Model};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use test_support::{Within, follow, graph, property};
@@ -18,6 +19,7 @@ pub fn test() {
     crashes();
     recovery();
     impossible_actions();
+    fairness();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -345,4 +347,45 @@ fn impossible_actions() {
     ] {
         assert!(model.next_state(&s, a).is_none());
     }
+}
+
+/// Flips a bit on every timeout, and waits for a message to itself.
+struct Busy;
+
+impl Actor for Busy {
+    type Msg = ();
+    type State = (bool, bool);
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, id: Id, _: &Option<()>, o: &mut Out<Self>) -> (bool, bool) {
+        o.set_timer((), model_timeout());
+        o.send(id, ());
+        (false, false)
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<(bool, bool)>, _: Id, _: (), _: &mut Out<Self>) {
+        state.to_mut().1 = true;
+    }
+
+    fn on_timeout(&self, _: Id, state: &mut Cow<(bool, bool)>, _: &(), o: &mut Out<Self>) {
+        o.set_timer((), model_timeout());
+        state.to_mut().0 = !state.0;
+    }
+}
+
+/// The message can be late forever, unless deliveries are fair.
+fn fairness() {
+    let model = || {
+        ActorModel::<Busy>::new((), ())
+            .actor(Busy)
+            .init_network(Network::unordered_nonduplicating())
+            .property(Expectation::Eventually, "arrives", |_, s| s.actor_states[0].1)
+    };
+    let deliveries = Fairness::weak(|_, a| matches!(a, ActorModelAction::Deliver { .. }));
+    let unfair = model().checker().spawn_bfs().join();
+    unfair.assert_any_discovery("arrives");
+    let fair = model().fairness(deliveries).checker().spawn_bfs().join();
+    fair.assert_no_discovery("arrives");
 }
