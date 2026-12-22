@@ -9,7 +9,7 @@
 
 use sr_kernel::closed;
 
-ghost { from native.List use get_or };
+ghost { from native.List use get_elem?, get_or };
 
 /// A class of actions with its fairness assumption: `enabled[s]` for each state, and `taken[s][slot]` for
 /// each edge.
@@ -190,7 +190,8 @@ fn rest(live: &[bool], classes: &[Class], level: &Level) -> Vec<bool>
     let mut next = Vec::new();
     while next.len() < live.len() {
         let s = next.len();
-        next.push(live[s] && goes_on(classes, level, s));
+        let further = goes_on(classes, level, s);
+        next.push(has(live, s) && further);
     }
     next
 }

@@ -60,9 +60,27 @@ WORD = [
     ("strong fairness always needs a step", "Some(!asked || met)", "Some(met)"),
 ]
 
+FAIR = [
+    ("a run may start outside", "    closed(out, roots, inside) && unfair(out, inside, classes, levels)", "    unfair(out, inside, classes, levels)"),
+    ("levels may leave states over", "    is_empty(&live)\n", "    true\n"),
+    ("levels aren't checked", "if !peels(out, &live, classes, level) {", "if false {"),
+    ("all states go on to no level", "live = rest(&live, classes, level);", "live = Vec::new();"),
+    ("a weak class may be disabled", "(class.strong || has(&class.enabled, s))", "true"),
+    ("weak classes pass states on", "blamed < classes.len() && classes[blamed].strong && !has(&classes[blamed].enabled, s)", "false"),
+    ("a component may rise", "if its > own || its == own", "if its == own"),
+    ("a component without a class may have edges", "bits(&class.taken, s), true)", "bits(&class.taken, s), true) || true"),
+    ("an edge within a component may take the class", "(!may_stay || has(taken, slot))", "!may_stay"),
+    ("a missing class permits every edge", "own, &[], false);", "own, &[], true);"),
+    ("pending may lack a trigger", "if has(trigger, s) && !has(pending, s) {", "if false {"),
+    ("a path may leave pending", "!has(pending, s) || all_in_either(goal, pending, row(out, s))", "true"),
+    ("leads_to skips the certificate", "\n        && unfair(out, pending, classes, levels)", ""),
+    ("leads_to skips the closed set", "    closed(out, roots, inside)\n        && awaits", "    awaits"),
+]
+
 CRATES = {
     "kernel": ("//kernel:sr_kernel", GRAPH),
     "kernel/word": ("//kernel/word:sr_kernel_word", WORD),
+    "kernel/fair": ("//kernel/fair:sr_kernel_fair", FAIR),
 }
 
 

@@ -22,7 +22,12 @@ not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false
 not_true true nay = absurd (nay refl)
 not_true false nay = refl
 
-same_class : (a b : Class) → Some a ≡ Some b → a ≡ b
+pub inside : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+inside [] i x at = absurd (cc only (at))
+inside (y ∷ xs) zero x at = omega
+inside (y ∷ xs) (suc i) x at = let less = inside xs i x at in omega
+
+pub same_class : (a b : Class) → Some a ≡ Some b → a ≡ b
 same_class a b is = cc
 
 same_unless : (a b : ℕ) → ¬ (¬ (a ≡ b)) → a ≡ b
@@ -168,7 +173,7 @@ peel out classes level live next at peels goes (some, one, edges) fair doomed i�
             weaken : (comp u < comp t) ⊎ ((comp u ≡ comp t) × (true ≡ true) × (taken_by class t l ≡ false))
                 → (comp u < comp t) ⊎ (comp u ≡ comp t)
             weaken (inl lower) = inl lower
-            weaken (inr (is, _)) = inr is
+            weaken (inr (is, _, _)) = inr is
         constant : ((n t l : ℕ) → at n t l → comp t < fuel → Stays_in live at n → ⊥)
             → (m t l : ℕ) → at (i + m) t l → comp t ≡ comp s
         constant below zero t l there =
@@ -190,9 +195,9 @@ pub peeled_dooms : (out : Graph) (classes : List Class) (levels : List Level) (l
     → (i : ℕ) → ¬ Stays_in live at i
 peeled_dooms out classes [] live at empty sketches fair i stays =
     sketches.0 i (λ it. empty it.0 (stays i it.0 it.1 omega it.2))
-peeled_dooms out classes (level ∷ levels) live at (next, peels, goes, rest) sketches fair =
+peeled_dooms out classes (level ∷ levels) live at (next, peels, goes, rest) sketches fair i stays =
     peel out classes level live next at peels goes sketches fair
-      (peeled_dooms out classes levels next at rest sketches fair)
+      (peeled_dooms out classes levels next at rest sketches fair) i stays
 
 -- A path is a sketch.
 abbrev Drawn : (walk slot : ℕ → ℕ) → Sketch
@@ -200,7 +205,7 @@ Drawn walk slot j s k = (walk j ≡ s) × (slot j ≡ k)
 
 drawn : (out : Graph) (walk slot : ℕ → ℕ) → Follows out walk slot → Sketches out (Drawn walk slot)
 drawn out walk slot follows =
-    (λ j no. no (walk j, slot j, refl, refl), λ j s k s' k' one two. sym one.0 ∙ two.0,
+    (λ j no. no (walk j, slot j, (refl, refl)), λ j s k s' k' one two. sym one.0 ∙ two.0,
       λ j s k s' k' one two. subst₃ (Edge out) one.0 one.1 two.0 (follows j))
 
 drawn_fair : (class : Class) (walk slot : ℕ → ℕ) → FairTo class walk slot → FairSketch class (Drawn walk slot)
