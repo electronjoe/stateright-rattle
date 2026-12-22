@@ -1,0 +1,24 @@
+-- What the parts of the checkers promise each other. No public clause uses these.
+
+from Rattle.sr_kernel.specs.Claims use Among, Graph, In, Step
+from RattleGenerated.Prelude use Bool, List, [], false, ⊤, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_or
+
+abbrev pub member : List Bool → ℕ → Bool
+member set s = get_or set s false
+
+abbrev pub level : (rank : List ℕ) → ℕ → ℕ
+level rank s = get_or rank s 0
+
+abbrev pub Closed : Graph → (roots : List ℕ) → (inside : List Bool) → Type 0
+Closed out roots inside =
+    ((s : ℕ) → Among roots s → In inside s)
+    × ((s t : ℕ) → In inside s → Step out s t → In inside t)
+
+-- A path below `bound` has either arrived at `s` or goes on from it.
+abbrev pub Lower : (goal : List Bool) → (rank : List ℕ) → (bound s : ℕ) → Type 0
+Lower goal rank bound s = In goal s ⊎ ((0 < level rank s) × (level rank s < bound))
+
+abbrev pub NoneVisits : (set : List Bool) → (hops : List (ℕ × ℕ)) → Type 0
+NoneVisits set [] = ⊤
+NoneVisits set (hop ∷ hops) = (¬ In set hop.0) × NoneVisits set hops

@@ -1,0 +1,313 @@
+#![targets("x86_64-linux")]
+#![total]
+//! Proved checkers of verdicts about finite graphs. Nothing here searches: untrusted code finds a
+//! certificate or a trace, and `true` means what the `ensures` clause says, by the definitions in
+//! `specs/Claims.antt`. A malformed certificate gives `false`. Each check takes linear time.
+//!
+//! A state is an index, and `out[s]` lists the targets of its slots. A set of states is a `&[bool]`,
+//! which lacks the states beyond its end. A hop is a state and the slot that a path leaves it by.
+
+/// Every reachable state is in `holds`. The certificate is a set that has the roots and that no edge
+/// leaves.
+pub fn invariant(out: &[Vec<usize>], roots: &[usize], inside: &[bool], holds: &[bool]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) → specs.Reachable out.now roots.now s → specs.In holds.now s
+    }
+{
+    closed(out, roots, inside) && subset(inside, holds)
+}
+
+/// The hops are edges that lead from the root `start` to `end`.
+pub fn reaches(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    start: usize,
+    hops: &[(usize, usize)],
+    end: usize,
+) -> bool
+    ensures walk { result ≡ true → specs.Walk out.now start hops.now end }
+    ensures sound { result ≡ true → specs.Reachable out.now roots.now end }
+{
+    if !among(roots, start) {
+        return false;
+    }
+    match follow(out, start, hops) {
+        Some(last) => last == end,
+        None => false,
+    }
+}
+
+/// Each reachable state has a successor, so a path that stops can always be extended.
+pub fn complete(out: &[Vec<usize>], roots: &[usize]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) → specs.Reachable out.now roots.now s → (t : ℕ) × specs.Step out.now s t
+    }
+{
+    if !all_below(roots, out.len()) {
+        return false;
+    }
+    let mut s = 0;
+    while s < out.len() {
+        if out[s].len() == 0 || !all_below(&out[s], out.len()) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// Every infinite path from a root visits `goal`. The certificate gives each state that a path may
+/// visit before then a rank of at least 1 that its edges decrease, and other states 0.
+pub fn eventually(out: &[Vec<usize>], roots: &[usize], goal: &[bool], rank: &[usize]) -> bool
+    ensures sound { result ≡ true → specs.Inevitable out.now roots.now goal.now }
+{
+    if !all_lower(goal, rank, usize::MAX, roots) {
+        return false;
+    }
+    let mut s = 0;
+    while s < out.len() {
+        let bound = level(rank, s);
+        if bound > 0 && !has(goal, s) && !all_lower(goal, rank, bound, &out[s]) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// Following `prefix` from the root `start` and then `cycle` forever is an infinite path.
+pub fn lasso(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    start: usize,
+    prefix: &[(usize, usize)],
+    cycle: &[(usize, usize)],
+) -> bool
+    ensures path { result ≡ true → specs.Run out.now roots.now (specs.state_at prefix.now cycle.now) }
+    ensures slots {
+        result ≡ true → (i : ℕ) → specs.Edge out.now (specs.state_at prefix.now cycle.now i)
+            (specs.slot_at prefix.now cycle.now i) (specs.state_at prefix.now cycle.now (i + 1))
+    }
+{
+    if cycle.len() == 0 || !among(roots, start) {
+        return false;
+    }
+    match follow(out, start, prefix) {
+        Some(knot) => match follow(out, knot, cycle) {
+            Some(last) => last == knot,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// A `lasso` that never visits `goal`, so `eventually` is false whatever the rank.
+pub fn escapes(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    goal: &[bool],
+    start: usize,
+    prefix: &[(usize, usize)],
+    cycle: &[(usize, usize)],
+) -> bool
+    ensures sound { result ≡ true → specs.Avoidable out.now roots.now goal.now }
+    ensures refutes { result ≡ true → ¬ specs.Inevitable out.now roots.now goal.now }
+{
+    lasso(out, roots, start, prefix, cycle) && none_visits(goal, prefix) && none_visits(goal, cycle)
+}
+
+/// From every reachable state, some path leads to `goal`. The certificate gives each reachable state a
+/// rank of at least 1, which one of its edges decreases unless it is in `goal`.
+pub fn recovers(out: &[Vec<usize>], roots: &[usize], goal: &[bool], rank: &[usize]) -> bool
+    ensures sound { result ≡ true → specs.Recoverable out.now roots.now goal.now }
+{
+    if rank.len() > out.len() || !all_ranked(rank, roots) {
+        return false;
+    }
+    let mut s = 0;
+    while s < out.len() {
+        let bound = level(rank, s);
+        if bound > 0 && !(all_ranked(rank, &out[s]) && (has(goal, s) || any_lower(rank, bound, &out[s]))) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// The hops lead from a root to `end`, and no path from there leads to `goal`, so `recovers` is false
+/// whatever the rank. The certificate is a set that has `end`, that no edge leaves and that lacks `goal`.
+pub fn trapped(
+    out: &[Vec<usize>],
+    roots: &[usize],
+    goal: &[bool],
+    start: usize,
+    hops: &[(usize, usize)],
+    end: usize,
+    inside: &[bool],
+) -> bool
+    ensures reached { result ≡ true → specs.Reachable out.now roots.now end }
+    ensures stuck { result ≡ true → (t : ℕ) → specs.Leads out.now end t → ¬ specs.In goal.now t }
+    ensures refutes { result ≡ true → ¬ specs.Recoverable out.now roots.now goal.now }
+{
+    reaches(out, roots, start, hops, end) && closed(out, &[end], inside) && disjoint(inside, goal)
+}
+
+// The parts. Their clauses use `specs/Parts.antt`, which nobody has to read to trust the above.
+
+fn closed(out: &[Vec<usize>], roots: &[usize], inside: &[bool]) -> bool
+    ensures sound { result ≡ true → specs.Closed out.now roots.now inside.now }
+{
+    if !all_in(inside, roots) {
+        return false;
+    }
+    let mut s = 0;
+    while s < out.len() {
+        if has(inside, s) && !all_in(inside, &out[s]) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// Where `hops` lead from `start`, if they are edges and each begins where the last one ends.
+fn follow(out: &[Vec<usize>], start: usize, hops: &[(usize, usize)]) -> Option<usize>
+    ensures sound { (end : ℕ) → result ≡ Some end → specs.Walk out.now start hops.now end }
+{
+    let mut at = start;
+    for &hop in hops {
+        let (s, slot) = hop;
+        if s != at || s >= out.len() || slot >= out[s].len() {
+            return None;
+        }
+        at = out[s][slot];
+    }
+    Some(at)
+}
+
+fn among(states: &[usize], s: usize) -> bool
+    ensures sound { result ≡ true → specs.Among states.now s }
+{
+    let mut i = 0;
+    while i < states.len() {
+        if states[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn all_below(states: &[usize], limit: usize) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.Among states.now s → s < limit }
+{
+    for &s in states {
+        if s >= limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_in(set: &[bool], states: &[usize]) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.Among states.now s → specs.In set.now s }
+{
+    for &s in states {
+        if !has(set, s) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_ranked(rank: &[usize], states: &[usize]) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.Among states.now s → 0 < specs.level rank.now s }
+{
+    for &s in states {
+        if level(rank, s) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_lower(goal: &[bool], rank: &[usize], bound: usize, states: &[usize]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) → specs.Among states.now s → specs.Lower goal.now rank.now bound s
+    }
+{
+    for &s in states {
+        let its = level(rank, s);
+        if !has(goal, s) && (its == 0 || its >= bound) {
+            return false;
+        }
+    }
+    true
+}
+
+fn any_lower(rank: &[usize], bound: usize, states: &[usize]) -> bool
+    ensures sound {
+        result ≡ true → (s : ℕ) × specs.Among states.now s × specs.level rank.now s < bound
+    }
+{
+    let mut i = 0;
+    while i < states.len() {
+        if level(rank, states[i]) < bound {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn none_visits(set: &[bool], hops: &[(usize, usize)]) -> bool
+    ensures sound { result ≡ true → specs.NoneVisits set.now hops.now }
+{
+    for &hop in hops {
+        if has(set, hop.0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn subset(small: &[bool], large: &[bool]) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.In small.now s → specs.In large.now s }
+{
+    let mut s = 0;
+    while s < small.len() {
+        if small[s] && !has(large, s) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn disjoint(one: &[bool], other: &[bool]) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.In one.now s → ¬ specs.In other.now s }
+{
+    let mut s = 0;
+    while s < one.len() {
+        if one[s] && has(other, s) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+#[inline]
+fn has(set: &[bool], s: usize) -> bool
+    ensures { result ≡ specs.member set.now s }
+{
+    s < set.len() && set[s]
+}
+
+#[inline]
+fn level(rank: &[usize], s: usize) -> usize
+    ensures { result ≡ specs.level rank.now s }
+{
+    if s < rank.len() { rank[s] } else { 0 }
+}

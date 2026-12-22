@@ -1,0 +1,72 @@
+-- What the kernel's answers claim. To audit them, read this file and the `ensures` clauses of the public
+-- functions in src/lib.rt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, [], cond, false, length, ltb, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?, get_or
+
+-- For each state, the targets of its slots. A state is an index, and one past the end has no slots.
+abbrev pub Graph : Type 0
+Graph = List (List ℕ)
+
+-- Slot `slot` of state `s` leads to `t`.
+abbrev pub Edge : Graph → (s slot t : ℕ) → Type 0
+Edge out s slot t = get_elem? (get_or out s []) slot ≡ Some t
+
+abbrev pub Step : Graph → (s t : ℕ) → Type 0
+Step out s t = (slot : ℕ) × Edge out s slot t
+
+-- The list has the state `s`.
+abbrev pub Among : List ℕ → ℕ → Type 0
+Among states s = (i : ℕ) × (get_elem? states i ≡ Some s)
+
+-- The set has the state `s`. An index past the end isn't in it.
+abbrev pub In : List Bool → ℕ → Type 0
+In set s = get_or set s false ≡ true
+
+-- A path of zero or more steps goes from `s` to the last argument.
+pub data Leads (out : Graph) (s : ℕ) : ℕ → Type 0 where
+  stay : Leads out s s
+  move : (t u : ℕ) → Leads out s t → Step out t u → Leads out s u
+
+abbrev pub Reachable : Graph → (roots : List ℕ) → ℕ → Type 0
+Reachable out roots s = (root : ℕ) × Among roots root × Leads out root s
+
+-- `walk 0`, `walk 1` and so on is an infinite path from a root.
+abbrev pub Run : Graph → (roots : List ℕ) → (walk : ℕ → ℕ) → Type 0
+Run out roots walk = Among roots (walk 0) × ((i : ℕ) → Step out (walk i) (walk (suc i)))
+
+-- Each infinite path from a root visits the goal (AF goal, from the roots).
+abbrev pub Inevitable : Graph → (roots : List ℕ) → (goal : List Bool) → Type 0
+Inevitable out roots goal = (walk : ℕ → ℕ) → Run out roots walk → (i : ℕ) × In goal (walk i)
+
+-- Some infinite path from a root never visits it.
+abbrev pub Avoidable : Graph → (roots : List ℕ) → (goal : List Bool) → Type 0
+Avoidable out roots goal = (walk : ℕ → ℕ) × Run out roots walk × ((i : ℕ) → ¬ In goal (walk i))
+
+-- From each reachable state, some path leads to the goal (AG EF goal).
+abbrev pub Recoverable : Graph → (roots : List ℕ) → (goal : List Bool) → Type 0
+Recoverable out roots goal =
+    (s : ℕ) → Reachable out roots s → (t : ℕ) × Leads out s t × In goal t
+
+-- The hops, which are pairs of a state and a slot, are edges that lead from `s` to `end`.
+abbrev pub Walk : Graph → (s : ℕ) → (hops : List (ℕ × ℕ)) → (end : ℕ) → Type 0
+Walk out s [] end = s ≡ end
+Walk out s (hop ∷ hops) end = (s ≡ hop.0) × ((next : ℕ) × Edge out s hop.1 next × Walk out next hops end)
+
+-- An endless word that is written down as `size` positions, the last of which is followed by position
+-- `loop`. This is where its position `i` is written.
+abbrev pub place : (loop size i : ℕ) → ℕ
+place loop size i = cond (ltb i loop) i (loop + (i - loop) % (size - loop))
+
+-- Hop `i` of a path that follows `prefix` once and then `cycle` forever.
+abbrev pub hop_at : (prefix cycle : List (ℕ × ℕ)) → ℕ → ℕ × ℕ
+hop_at prefix cycle i =
+    get_or (prefix ++ cycle) (place (length prefix) (length prefix + length cycle) i) (0, 0)
+
+abbrev pub state_at : (prefix cycle : List (ℕ × ℕ)) → ℕ → ℕ
+state_at prefix cycle i = (hop_at prefix cycle i).0
+
+abbrev pub slot_at : (prefix cycle : List (ℕ × ℕ)) → ℕ → ℕ
+slot_at prefix cycle i = (hop_at prefix cycle i).1
