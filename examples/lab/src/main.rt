@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+//! Small protocols, each with a switch that injects a fault, and every graph with three states.
+//!
+//! lab LESSON [stateright-tl|stateright|both] [1 to inject the fault]
+//! lab graph BACKEND [number of graphs, 512 by default]
+//!
+//! The models and their output are those of `lab.py` in Stateright Frontends, whose suite compares the
+//! languages with each other. An action that starts with `+` counts as progress.
+
+use sr_frontend::*;
+
+type S = i64;
+
+fn majority(bits: i64) -> bool {
+    (bits & 7).count_ones() >= 2
+}
+
+/// CRC-32 as in zlib.
+fn checksum(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for b in bytes {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb88320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn safe(lesson: &str, s: S) -> bool {
+    match lesson {
+        "counter" => s <= 3,
+        "mutex" | "repair" => s != 3,
+        "delivery" | "graph" => s != 2,
+        "election" => !(majority(s) && majority(s >> 3)),
+        "commit" => (s & 48 == 0 || s & 192 == 0) && (s & 48 == 0 || s & 3 == 3),
+        "consensus" => s & 64 == 0 || s & 128 == 0,
+        _ => s & 32 == 0,
+    }
+}
+
+fn goal(lesson: &str, s: S) -> bool {
+    match lesson {
+        "counter" => s == 3,
+        "mutex" | "repair" | "graph" => s == 2,
+        "delivery" => s == 1,
+        "election" => majority(s) || majority(s >> 3),
+        "commit" => s & 48 == 48 || s & 192 == 192,
+        "consensus" => s & 192 != 0,
+        _ => s & 16 != 0,
+    }
+}
+
+struct Steps(Vec<(String, S)>);
+
+impl Steps {
+    fn emit(&mut self, action: &str, to: S) {
+        self.0.push((action.to_string(), to));
+    }
+}
+
+/// `arg` is the graph's number for `graph`, and else 1 for the faulty version.
+fn successors(lesson: &str, arg: i64, s: S) -> Vec<(String, S)> {
+    let bug = arg == 1;
+    let mut out = Steps(Vec::new());
+    match lesson {
+        // A fourth increment is an off-by-one fault.
+        "counter" => {
+            if s < 3 || (bug && s == 3) {
+                out.emit("+increment", s + 1);
+            }
+        }
+        // Bits 0 and 1 are the occupants of the critical section.
+        "mutex" => {
+            if s == 0 || (bug && s == 2) {
+                out.emit("enter A", s | 1);
+            }
+            if s == 0 || (bug && s == 1) {
+                out.emit("+enter B", s | 2);
+            }
+            if s & 1 != 0 {
+                out.emit("+leave A", s ^ 1);
+            }
+            if s & 2 != 0 {
+                out.emit("leave B", s ^ 2);
+            }
+        }
+        "delivery" => {
+            if s == 0 {
+                out.emit("drop", 0);
+                out.emit("+deliver", 1);
+                if bug {
+                    out.emit("accept stale ack", 2);
+                }
+            }
+        }
+        "election" => election(&mut out, bug, s),
+        "commit" => commit(&mut out, bug, s),
+        "consensus" => consensus(&mut out, bug, s),
+        "framing" => framing(&mut out, bug, s),
+        // The receiver has to acknowledge a retry without applying the write twice.
+        "repair" => {
+            if s == 0 {
+                out.emit("+apply", 1);
+            }
+            if s == 1 {
+                out.emit("+ack", 2);
+                if bug {
+                    out.emit("apply duplicate", 3);
+                } else {
+                    out.emit("resend ack", 1);
+                }
+            }
+        }
+        _ => {
+            for i in 0..3 {
+                if arg & (1 << (3 * s + i)) != 0 {
+                    out.emit(if i == 2 { "+goal" } else { "move" }, i);
+                }
+            }
+        }
+    }
+    out.0
+}
+
+/// A and B have a vote bit for each voter. A voter that votes twice can elect both.
+fn election(out: &mut Steps, bug: bool, s: S) {
+    for i in 0..3 {
+        if s & (9 << i) == 0 || bug {
+            if s & (1 << i) == 0 {
+                out.emit("+vote A", s | (1 << i));
+            }
+            if s & (8 << i) == 0 {
+                out.emit("+vote B", s | (8 << i));
+            }
+        }
+    }
+}
+
+/// Two-phase commit. Ready bits 1 and 2, durable decision 4 or 8, participants log a commit at 16 and
+/// 32 or an abort at 64 and 128. The coordinator may crash once (256) and recover (512).
+fn commit(out: &mut Steps, bug: bool, s: S) {
+    if s & 256 != 0 {
+        if bug && s & 4 != 0 {
+            out.emit("+forget decision", (s ^ 260) | 520);
+        } else {
+            out.emit("+recover log", (s ^ 256) | 512);
+        }
+        return;
+    }
+    if s & 512 == 0 {
+        out.emit("crash", s | 256);
+    }
+    if s & 12 == 0 {
+        for i in 0..2 {
+            if s & (1 << i) == 0 {
+                out.emit("+prepare", s | (1 << i));
+            }
+        }
+        if s & 3 == 3 {
+            out.emit("+log commit", s | 4);
+        }
+        out.emit("+log abort", s | 8);
+        return;
+    }
+    for i in 0..2 {
+        if s & (80 << i) == 0 {
+            out.emit("lose decision", s);
+            if s & 4 != 0 {
+                out.emit("+commit", s | (16 << i));
+            } else {
+                out.emit("+abort", s | (64 << i));
+            }
+        }
+    }
+}
+
+/// Consensus with two ballots and three acceptors. Ballot 1 proposes zero. Ballot 2 reads a quorum and
+/// proposes one only if none of it accepted zero. The low three bits hold ballot 1's votes, bits 3 to 5
+/// ballot 2's, bits 6 and 7 the learned values, and bits 8 and 9 ballot 2's proposal.
+fn consensus(out: &mut Steps, bug: bool, s: S) {
+    for i in 0..3 {
+        if s & 768 != 0 {
+            if s & (8 << i) == 0 {
+                out.emit("+accept second", s | (8 << i));
+            }
+            continue;
+        }
+        if s & (1 << i) == 0 {
+            out.emit("+accept zero", s | (1 << i));
+        }
+        if s & (7 ^ (1 << i)) == 0 || bug {
+            out.emit("+prepare one", s | 512);
+        } else {
+            out.emit("+inherit zero", s | 256);
+        }
+    }
+    if majority(s) && s & 64 == 0 {
+        out.emit("+learn first", s | 64);
+    }
+    if majority(s >> 3) && s & 192 != 192 {
+        if s & 256 != 0 && s & 64 == 0 {
+            out.emit("+learn zero", s | 64);
+        }
+        if s & 512 != 0 && s & 128 == 0 {
+            out.emit("+learn one", s | 128);
+        }
+    }
+}
+
+/// Stop-and-wait over a lossy link with a CRC. Frame in flight 1, damaged 2, received 4, ack in flight 8,
+/// done 16, wrong bytes delivered 32, partition 64, healed 128.
+fn framing(out: &mut Steps, bug: bool, s: S) {
+    if s & 16 != 0 {
+        return;
+    }
+    if s & 64 != 0 {
+        out.emit("+heal link", (s ^ 64) | 128);
+        return;
+    }
+    if s & 128 == 0 {
+        out.emit("partition", s | 64);
+    }
+    if s & 8 != 0 {
+        out.emit("drop ack", s ^ 8);
+        out.emit("+receive ack", (s ^ 8) | 16);
+        return;
+    }
+    if s & 1 == 0 {
+        out.emit("+send frame", s | 1);
+        return;
+    }
+    out.emit("lose frame", s & 252);
+    let damaged = s & 2 != 0;
+    if !damaged {
+        out.emit("flip bit", s | 2);
+    }
+    let received: &[u8] = if damaged { b"commiu" } else { b"commit" };
+    if !bug && checksum(received) != checksum(b"commit") {
+        out.emit("+reject CRC", s & 252);
+    } else if damaged {
+        out.emit("+deliver corrupt", (s & 252) | 44);
+    } else {
+        out.emit("+deliver and ack", (s & 252) | 12);
+    }
+}
+
+fn run(lesson: &'static str, backend: Backend, arg: i64, mode: Mode) -> Result<(), String> {
+    let model = Model::new(vec![0], move |s| successors(lesson, arg, *s));
+    let finish = atom("goal", move |s| goal(lesson, *s)).eventually();
+    let work = step("work", |_, a: &str, _| a.starts_with("+"));
+    let properties = vec![
+        invariant("safe", move |s| safe(lesson, *s)),
+        reachable("possible", move |s| goal(lesson, *s)),
+        ltl("live", finish.clone(), &[]),
+        ltl("weak", finish.clone(), &[weak(&work)]),
+        ltl("strong", finish, &[strong(&work)]),
+    ];
+    let mut options = Options::new();
+    options.backend = backend;
+    options.mode = mode;
+    let report = model.check(&properties, &options)?;
+    let Some(g) = report.complete else {
+        return Err("the graph is incomplete".to_string());
+    };
+    let mut line = format!("{} {:?} {} {} {}", arg, mode, g.states, g.edges, g.depth);
+    for (name, verdict) in &report.results {
+        line.push_str(&format!(" {}={}", name, verdict.name()));
+    }
+    println!("{}", line);
+    Ok(())
+}
+
+const LESSONS: [&str; 9] =
+    ["counter", "mutex", "delivery", "election", "commit", "consensus", "framing", "repair", "graph"];
+
+fn start(args: &[String]) -> Result<(), String> {
+    let name = if args.len() > 1 { args[1].as_str() } else { "counter" };
+    let backend = if args.len() > 2 { args[2].as_str() } else { "both" };
+    let backend = Backend::parse(backend).ok_or("unknown backend")?;
+    let arg = if args.len() > 3 { args[3].parse::<i64>().map_err(|_| "invalid number")? } else { 0 };
+    for lesson in LESSONS {
+        if lesson != name {
+            continue;
+        }
+        if lesson != "graph" {
+            return run(lesson, backend, arg, Mode::Terminal);
+        }
+        let count = if arg == 0 { 512 } else { arg };
+        for mask in 0..count {
+            run(lesson, backend, mask, Mode::Terminal)?;
+            run(lesson, backend, mask, Mode::Tlc)?;
+        }
+        return Ok(());
+    }
+    Err(format!("unknown lesson {}", name))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Err(e) = start(&args) {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+}

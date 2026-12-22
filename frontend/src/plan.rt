@@ -1,0 +1,65 @@
+#![dialect(Rust)]
+//! Lays the properties out as the protocol's formula table.
+
+use crate::formula::{Expr, Formula, Property};
+use sr_protocol::{Assumption, Node, Op, Query};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+/// Deeper formulas are refused, since the walk below recurses.
+const DEPTH: usize = 1000;
+
+pub(crate) struct Plan<S> {
+    pub nodes: Vec<Node>,
+    pub queries: Vec<Query>,
+    /// The atoms with their rows in the table.
+    pub atoms: Vec<(usize, Formula<S>)>,
+    ids: HashMap<usize, usize>,
+}
+
+impl<S> Plan<S> {
+    pub fn new(properties: &[Property<S>]) -> Result<Plan<S>, String> {
+        let mut plan =
+            Plan { nodes: Vec::new(), queries: Vec::new(), atoms: Vec::new(), ids: HashMap::new() };
+        let mut names = HashSet::new();
+        for p in properties {
+            if p.name.is_empty() || !names.insert(p.name.clone()) {
+                return Err("properties need distinct nonempty names".to_string());
+            }
+            let root = plan.visit(&p.formula, 0)?;
+            let mut fair = Vec::new();
+            for f in &p.fair {
+                fair.push(Assumption { id: plan.visit(&f.taken, 0)?, strong: f.strong });
+            }
+            plan.queries.push(Query { kind: p.kind, root, fair });
+        }
+        Ok(plan)
+    }
+
+    /// The row of a formula. Shared subformulas get one row, by identity.
+    fn visit(&mut self, f: &Formula<S>, depth: usize) -> Result<usize, String> {
+        let key = Rc::as_ptr(&f.0) as usize;
+        if let Some(id) = self.ids.get(&key) {
+            return Ok(*id);
+        }
+        if depth > DEPTH {
+            return Err(format!("a formula is nested deeper than {}", DEPTH));
+        }
+        let (op, name, left, right) = match &*f.0 {
+            Expr::State(name, _) => (Op::State, name.clone(), 0, 0),
+            Expr::Step(name, _) => (Op::Step, name.clone(), 0, 0),
+            Expr::Unary(op, a) => (*op, String::new(), self.visit(a, depth + 1)?, 0),
+            Expr::Binary(op, a, b) => {
+                let left = self.visit(a, depth + 1)?;
+                (*op, String::new(), left, self.visit(b, depth + 1)?)
+            }
+        };
+        let id = self.nodes.len();
+        if op.operands() == 0 {
+            self.atoms.push((id, f.clone()));
+        }
+        self.nodes.push(Node { op, name, left, right });
+        self.ids.insert(key, id);
+        Ok(id)
+    }
+}

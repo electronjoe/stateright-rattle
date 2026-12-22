@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+use crate::formula::{Expr, Property};
+use crate::plan::Plan;
+use crate::{Backend, Mode};
+use sr_json::Value;
+use sr_protocol::{Action, Budget, Kind, Peer, Request, Row};
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::rc::Rc;
+
+/// A transition system: initial states and a function from a state to its named transitions. The
+/// function has to return the same transitions in the same order each time.
+pub struct Model<S> {
+    initial: Vec<S>,
+    next: Rc<dyn Fn(&S) -> Vec<(String, S)>>,
+}
+
+pub struct Options {
+    pub backend: Backend,
+    pub mode: Mode,
+    pub limits: Budget,
+}
+
+impl Options {
+    /// Stateright-TL without limits, stuttering only at dead ends.
+    pub fn new() -> Options {
+        Options {
+            backend: Backend::Tl,
+            mode: Mode::Terminal,
+            limits: Budget {
+                states: None,
+                edges: None,
+                depth: None,
+                product_nodes: None,
+                product_edges: None,
+            },
+        }
+    }
+}
+
+/// A step of a trace. A stutter has slot -1 and no action name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop<S> {
+    pub slot: i64,
+    pub action: String,
+    pub to: S,
+}
+
+/// A run: `prefix`, and then `cycle` forever if it isn't empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trace<S> {
+    pub start: S,
+    pub prefix: Vec<Hop<S>>,
+    pub cycle: Vec<Hop<S>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict<S> {
+    Verified,
+    Unreachable,
+    Violated(Trace<S>),
+    Witness(Trace<S>),
+    /// No answer, and why.
+    Inconclusive(String),
+}
+
+impl<S> Verdict<S> {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Verdict::Verified => "Verified",
+            Verdict::Unreachable => "Unreachable",
+            Verdict::Violated(_) => "Violated",
+            Verdict::Witness(_) => "Witness",
+            Verdict::Inconclusive(_) => "Inconclusive",
+        }
+    }
+
+    pub fn trace(&self) -> Option<&Trace<S>> {
+        match self {
+            Verdict::Violated(t) | Verdict::Witness(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// The size of a completely explored graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub states: usize,
+    pub edges: usize,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report<S> {
+    /// `None` if a limit was reached.
+    pub complete: Option<Stats>,
+    /// The properties' names and verdicts, in order.
+    pub results: Vec<(String, Verdict<S>)>,
+}
+
+/// The states seen so far. An ID is a position in `states`.
+struct Host<'a, S> {
+    model: &'a Model<S>,
+    plan: &'a Plan<S>,
+    states: Vec<S>,
+    ids: HashMap<S, usize>,
+}
+
+impl<'a, S: Clone + Eq + Hash> Host<'a, S> {
+    fn intern(&mut self, s: S) -> usize {
+        if let Some(id) = self.ids.get(&s) {
+            return *id;
+        }
+        let id = self.states.len();
+        self.states.push(s.clone());
+        self.ids.insert(s, id);
+        id
+    }
+
+    fn state(&self, v: Option<&Value>) -> Result<S, String> {
+        match v.and_then(|v| v.as_usize()) {
+            Some(id) if id < self.states.len() => Ok(self.states[id].clone()),
+            _ => Err("the engine named an unknown state".to_string()),
+        }
+    }
+
+    fn hops(&self, v: Option<&Value>) -> Result<Vec<Hop<S>>, String> {
+        let Some(list) = v.and_then(|v| v.as_list()) else {
+            return Err("the engine sent a malformed trace".to_string());
+        };
+        let mut out = Vec::new();
+        for h in list {
+            let slot = h.get("slot").and_then(|v| v.as_i64());
+            let action = h.get("action").and_then(|v| v.as_str());
+            let (Some(slot), Some(action)) = (slot, action) else {
+                return Err("the engine sent a malformed trace".to_string());
+            };
+            out.push(Hop { slot, action: action.to_string(), to: self.state(h.get("to"))? });
+        }
+        Ok(out)
+    }
+
+    /// Reads a result, which has to be of a kind that the query allows.
+    fn verdict(&self, kind: Kind, v: &Value, complete: bool, mode: Mode) -> Result<Verdict<S>, String> {
+        let name = v.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+        if name == "Inconclusive" {
+            let reason = v.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            if reason.is_empty() || v.get("trace").is_some() {
+                return Err("the engine sent a malformed result".to_string());
+            }
+            return Ok(Verdict::Inconclusive(reason.to_string()));
+        }
+        let trace = match v.get("trace") {
+            Some(t) => {
+                let t = Trace {
+                    start: self.state(t.get("start"))?,
+                    prefix: self.hops(t.get("prefix"))?,
+                    cycle: self.hops(t.get("cycle"))?,
+                };
+                if t.cycle.is_empty() == (kind == Kind::Ltl) {
+                    return Err("the engine sent a trace of the wrong shape".to_string());
+                }
+                self.model.replay(&t, mode)?;
+                Some(t)
+            }
+            None => None,
+        };
+        let reach = kind == Kind::Reach;
+        match (name, trace) {
+            ("Verified", None) if complete && !reach => Ok(Verdict::Verified),
+            ("Violated", Some(t)) if complete && !reach => Ok(Verdict::Violated(t)),
+            ("Unreachable", None) if complete && reach => Ok(Verdict::Unreachable),
+            ("Witness", Some(t)) if complete && reach => Ok(Verdict::Witness(t)),
+            _ => Err("the engine sent an invalid verdict".to_string()),
+        }
+    }
+}
+
+impl<'a, S: Clone + Eq + Hash> Peer for Host<'a, S> {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        if id >= self.states.len() {
+            return Err("the engine named an unknown state".to_string());
+        }
+        let plan = self.plan;
+        let from = self.states[id].clone();
+        let mut truth = Vec::new();
+        for (i, f) in &plan.atoms {
+            if let Expr::State(_, p) = &*f.0 {
+                if p(&from) {
+                    truth.push(*i);
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        for (name, to) in (self.model.next)(&from) {
+            let mut truth = Vec::new();
+            for (i, f) in &plan.atoms {
+                if let Expr::Step(_, p) = &*f.0 {
+                    if p(&from, &name, &to) {
+                        truth.push(*i);
+                    }
+                }
+            }
+            actions.push(Action { name, to: self.intern(to), truth });
+        }
+        Ok(Row { truth, actions })
+    }
+}
+
+fn count(v: &Value, name: &str) -> Result<usize, String> {
+    v.get(name).and_then(|v| v.as_usize()).ok_or("the engine sent malformed statistics".to_string())
+}
+
+impl<S: Clone + Eq + Hash> Model<S> {
+    pub fn new(initial: Vec<S>, next: impl Fn(&S) -> Vec<(String, S)> + 'static) -> Model<S> {
+        Model { initial, next: Rc::new(next) }
+    }
+
+    /// Whether a trace is a run of the model: an initial state, real transitions and a closed cycle.
+    pub fn replay(&self, t: &Trace<S>, mode: Mode) -> Result<(), String> {
+        if !self.initial.contains(&t.start) {
+            return Err("the trace has an invalid start".to_string());
+        }
+        let mut state = t.start.clone();
+        let mut entry = state.clone();
+        for part in [&t.prefix, &t.cycle] {
+            entry = state.clone();
+            for h in part {
+                let row = (self.next)(&state);
+                if h.slot == -1 && h.action.is_empty() {
+                    if mode == Mode::Terminal && !row.is_empty() {
+                        return Err("the trace stutters at a live state".to_string());
+                    }
+                } else if h.slot >= 0 && (h.slot as usize) < row.len() {
+                    let (name, to) = &row[h.slot as usize];
+                    if *name != h.action {
+                        return Err("the trace has an invalid action".to_string());
+                    }
+                    state = to.clone();
+                } else {
+                    return Err("the trace has an invalid slot".to_string());
+                }
+                if state != h.to {
+                    return Err("the trace has a wrong target".to_string());
+                }
+            }
+        }
+        if state != entry { Err("the trace has an open cycle".to_string()) } else { Ok(()) }
+    }
+
+    /// Explores the model and answers every property. An `Err` means that the request was invalid or that
+    /// the model isn't deterministic, and it never stands for a verdict.
+    pub fn check(&self, properties: &[Property<S>], options: &Options) -> Result<Report<S>, String> {
+        let plan = Plan::new(properties)?;
+        let mut host =
+            Host { model: self, plan: &plan, states: Vec::new(), ids: HashMap::new() };
+        let mut initial = Vec::new();
+        for s in &self.initial {
+            initial.push(host.intern(s.clone()));
+        }
+        let request = Request {
+            tlc: options.mode == Mode::Tlc,
+            limits: options.limits,
+            initial,
+            nodes: plan.nodes.clone(),
+            queries: plan.queries.clone(),
+        };
+        request.validate()?;
+        let report = match options.backend {
+            Backend::Tl => sr_engine::run(&request, &mut host)?,
+        };
+        let complete = match report.get("complete") {
+            None => None,
+            Some(c) => {
+                let stats =
+                    Stats { states: count(c, "states")?, edges: count(c, "edges")?, depth: count(c, "depth")? };
+                if stats.states != host.states.len()
+                    || stats.depth >= stats.states
+                    || stats.edges < stats.states
+                {
+                    return Err("the engine sent invalid statistics".to_string());
+                }
+                Some(stats)
+            }
+        };
+        let list = report.get("results").and_then(|v| v.as_list()).unwrap_or(&[]);
+        if list.len() != properties.len() {
+            return Err("the engine sent the wrong number of results".to_string());
+        }
+        let mut results = Vec::new();
+        for i in 0..list.len() {
+            let v = host.verdict(properties[i].kind, &list[i], complete.is_some(), options.mode)?;
+            results.push((properties[i].name.clone(), v));
+        }
+        Ok(Report { complete, results })
+    }
+}

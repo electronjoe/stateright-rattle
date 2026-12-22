@@ -3,12 +3,14 @@
 //! `docs/protocol.md` describes it. Bad input is an `Err`, never a panic.
 
 mod decode;
+mod encode;
 mod request;
 
 use sr_json::Value;
 use std::io::{self, BufRead, Write};
 
 pub use decode::{decode_request, decode_row};
+pub use encode::{encode_request, encode_row};
 pub use request::{Assumption, Budget, Kind, Node, Op, Query, Request, Schema};
 
 pub const VERSION: &str = "stateright/1";
@@ -31,6 +33,12 @@ pub struct Row {
 /// Where rows come from: a client on standard input, or a library in the same process.
 pub trait Peer {
     fn row(&mut self, id: usize) -> Result<Row, String>;
+}
+
+impl<'a, P: Peer> Peer for &'a mut P {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        (**self).row(id)
+    }
 }
 
 /// The client on standard input and output.

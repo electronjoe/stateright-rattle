@@ -1,0 +1,202 @@
+#![dialect(Rust)]
+//! Runs both checkers on one model and compares them. A result that only one of them decides is never
+//! reported as an agreement. The original starts two processes; here both run in this one.
+
+use sr_json::Value;
+use sr_protocol::{Peer, Request, Row, decode_request, decode_row, encode_request, encode_row};
+
+pub const BACKEND: &str = "both";
+const FORMAT: &str = "sr-evidence/1";
+
+/// What to do besides comparing, as set by the environment variables of the protocol.
+pub struct Options {
+    /// A recording to compare the request, the graph and the verdicts with.
+    pub replay: Option<String>,
+    /// A new file for this run's recording.
+    pub record: Option<String>,
+    /// Answer the second checker from the first one's rows, without asking the client again.
+    pub cached: bool,
+}
+
+impl Options {
+    pub fn none() -> Options {
+        Options { replay: None, record: None, cached: false }
+    }
+
+    /// Reads `SR_REPLAY`, `SR_RECORD` and `SR_CACHE_ROWS`.
+    pub fn from_env() -> Options {
+        Options {
+            replay: std::env::var("SR_REPLAY").ok(),
+            record: std::env::var("SR_RECORD").ok(),
+            cached: match std::env::var("SR_CACHE_ROWS") {
+                Ok(v) => v == "1",
+                Err(_) => false,
+            },
+        }
+    }
+}
+
+/// Remembers the client's rows and refuses a client that changes one.
+struct Recorder<'a, P: Peer> {
+    peer: &'a mut P,
+    rows: &'a mut Vec<Row>,
+    cached: bool,
+}
+
+impl<'a, P: Peer> Peer for Recorder<'a, P> {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        if id > self.rows.len() {
+            return Err("non-dense state table".to_string());
+        }
+        if id < self.rows.len() && self.cached {
+            return Ok(self.rows[id].clone());
+        }
+        let row = self.peer.row(id)?;
+        if id == self.rows.len() {
+            self.rows.push(row.clone());
+        } else if self.rows[id] != row {
+            return Err(format!("state {} changed on re-expansion (check keys and determinism)", id));
+        }
+        Ok(row)
+    }
+}
+
+fn results<'a>(report: &'a Value) -> Result<&'a [Value], String> {
+    report.get("results").and_then(|v| v.as_list()).ok_or("missing results".to_string())
+}
+
+fn string<'a>(v: &'a Value, name: &str) -> &'a str {
+    v.get(name).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// A result in a few words, for the reason of a one-sided answer.
+fn summary(v: &Value) -> String {
+    let verdict = string(v, "verdict");
+    let reason = string(v, "reason");
+    if reason.is_empty() { verdict.to_string() } else { format!("{} {}", verdict, reason) }
+}
+
+fn size(report: &Value, name: &str) -> Option<usize> {
+    report.get("complete").and_then(|c| c.get(name)).and_then(|v| v.as_usize())
+}
+
+struct Recording {
+    request: Request,
+    rows: Vec<Row>,
+    /// Each checker's verdicts.
+    tl: Vec<String>,
+    upstream: Vec<String>,
+}
+
+fn verdicts(report: Option<&Value>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for r in results(report.ok_or("missing saved verdicts")?)? {
+        out.push(string(r, "verdict").to_string());
+    }
+    Ok(out)
+}
+
+fn load(path: &str) -> Result<Recording, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("reading {}: {}", path, e))?;
+    let v = sr_json::parse(&text).map_err(|e| format!("reading {}: {}", path, e))?;
+    if string(&v, "format") != FORMAT {
+        return Err(format!("{} is not a recording", path));
+    }
+    let mut rows = Vec::new();
+    for row in v.get("rows").and_then(|v| v.as_list()).ok_or("missing saved rows")? {
+        rows.push(decode_row(row)?);
+    }
+    Ok(Recording {
+        request: decode_request(v.get("request").ok_or("missing saved request")?)?,
+        rows,
+        tl: verdicts(v.get("tl"))?,
+        upstream: verdicts(v.get("upstream"))?,
+    })
+}
+
+fn save(path: &str, evidence: &Value) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("creating {}: {}", path, e))?;
+    file.write_all(evidence.render().as_bytes()).map_err(|e| format!("writing {}: {}", path, e))
+}
+
+/// Answers a validated request with both checkers. An `Err` reports any difference between them.
+pub fn run<P: Peer>(request: &Request, mut peer: P, options: &Options) -> Result<Value, String> {
+    let old = match &options.replay {
+        Some(path) => Some(load(path)?),
+        None => None,
+    };
+    let mut rows = Vec::new();
+    let tl = sr_engine::run(request, Recorder { peer: &mut peer, rows: &mut rows, cached: false })?;
+    let up =
+        sr_upstream::run(request, Recorder { peer: &mut peer, rows: &mut rows, cached: options.cached })?;
+    let mut differences: Vec<String> = Vec::new();
+    for k in ["states", "edges", "depth"] {
+        if size(&tl, k) != size(&up, k) {
+            differences.push(format!("graph {} differs", k));
+        }
+    }
+    let (left, right) = (results(&tl)?, results(&up)?);
+    if left.len() != request.queries.len() || right.len() != request.queries.len() {
+        return Err("a checker returned the wrong number of results".to_string());
+    }
+    let mut merged = Vec::new();
+    for i in 0..left.len() {
+        let (a, b) = (&left[i], &right[i]);
+        let (x, y) = (string(a, "verdict"), string(b, "verdict"));
+        if x == "Inconclusive" || y == "Inconclusive" {
+            merged.push(sr_protocol::inconclusive(&format!("TL={} | upstream={}", summary(a), summary(b))));
+        } else {
+            if x != y {
+                differences.push(format!("query {}: TL {} vs upstream {}", i, x, y));
+            }
+            merged.push(a.clone());
+        }
+    }
+    if let Some(old) = &old {
+        if old.request != *request || old.rows != rows {
+            return Err("recorded model, formula, or successor table changed".to_string());
+        }
+        if old.tl != verdicts(Some(&tl))? {
+            differences.push("tl changed since recording".to_string());
+        }
+        if old.upstream != verdicts(Some(&up))? {
+            differences.push("upstream changed since recording".to_string());
+        }
+    }
+    if let Some(path) = &options.record {
+        let mut table = Vec::new();
+        for row in &rows {
+            table.push(encode_row(row));
+        }
+        let mut notes = Vec::new();
+        for d in &differences {
+            notes.push(Value::text(d));
+        }
+        save(
+            path,
+            &Value::object(vec![
+                ("format", Value::text(FORMAT)),
+                ("request", encode_request(request)),
+                ("rows", Value::List(table)),
+                ("tl", tl.clone()),
+                ("upstream", up.clone()),
+                ("differences", Value::List(notes)),
+            ]),
+        )?;
+    }
+    if !differences.is_empty() {
+        return Err(differences.join(", "));
+    }
+    let mut fields =
+        vec![("version", Value::text(sr_protocol::VERSION)), ("backend", Value::text(BACKEND))];
+    if let Some(c) = tl.get("complete") {
+        fields.push(("complete", c.clone()));
+    }
+    fields.push(("results", Value::List(merged)));
+    Ok(Value::object(fields))
+}

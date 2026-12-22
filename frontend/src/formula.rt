@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+use sr_protocol::{Kind, Op};
+use std::ops::{BitAnd, BitOr, Not};
+use std::rc::Rc;
+
+pub(crate) enum Expr<S> {
+    State(String, Rc<dyn Fn(&S) -> bool>),
+    Step(String, Rc<dyn Fn(&S, &str, &S) -> bool>),
+    Unary(Op, Formula<S>),
+    Binary(Op, Formula<S>, Formula<S>),
+}
+
+/// A temporal formula. Clones share their atoms, so a predicate runs once per state however often it
+/// occurs.
+pub struct Formula<S>(pub(crate) Rc<Expr<S>>);
+
+impl<S> Clone for Formula<S> {
+    fn clone(&self) -> Self {
+        Formula(Rc::clone(&self.0))
+    }
+}
+
+/// A predicate on states.
+pub fn atom<S>(name: &str, p: impl Fn(&S) -> bool + 'static) -> Formula<S> {
+    Formula(Rc::new(Expr::State(name.to_string(), Rc::new(p))))
+}
+
+/// A predicate on steps, given the state, the action's name and the next state. False on stutters.
+pub fn step<S>(name: &str, p: impl Fn(&S, &str, &S) -> bool + 'static) -> Formula<S> {
+    Formula(Rc::new(Expr::Step(name.to_string(), Rc::new(p))))
+}
+
+fn unary<S>(op: Op, a: &Formula<S>) -> Formula<S> {
+    Formula(Rc::new(Expr::Unary(op, a.clone())))
+}
+
+fn binary<S>(op: Op, a: &Formula<S>, b: &Formula<S>) -> Formula<S> {
+    Formula(Rc::new(Expr::Binary(op, a.clone(), b.clone())))
+}
+
+impl<S> Formula<S> {
+    pub fn not(&self) -> Formula<S> {
+        unary(Op::Not, self)
+    }
+
+    pub fn and(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::And, self, b)
+    }
+
+    pub fn or(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::Or, self, b)
+    }
+
+    pub fn implies(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::Implies, self, b)
+    }
+
+    pub fn next(&self) -> Formula<S> {
+        unary(Op::Next, self)
+    }
+
+    pub fn always(&self) -> Formula<S> {
+        unary(Op::Always, self)
+    }
+
+    pub fn eventually(&self) -> Formula<S> {
+        unary(Op::Eventually, self)
+    }
+
+    pub fn until(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::Until, self, b)
+    }
+
+    /// `until`, or `self` forever.
+    pub fn weak_until(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::WeakUntil, self, b)
+    }
+
+    /// `b` holds up to and including the first `self`, or forever.
+    pub fn release(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::Release, self, b)
+    }
+
+    /// Every `self` has a `b` at the same time or later.
+    pub fn leads_to(&self, b: &Formula<S>) -> Formula<S> {
+        binary(Op::LeadsTo, self, b)
+    }
+
+    /// Some path from here satisfies this formula. For [`ctlstar`].
+    pub fn exists(&self) -> Formula<S> {
+        unary(Op::Exists, self)
+    }
+
+    /// Every path from here satisfies this formula. For [`ctlstar`].
+    pub fn forall(&self) -> Formula<S> {
+        unary(Op::Forall, self)
+    }
+}
+
+impl<S> Not for Formula<S> {
+    type Output = Formula<S>;
+    fn not(self) -> Formula<S> {
+        unary(Op::Not, &self)
+    }
+}
+
+impl<S> BitAnd for Formula<S> {
+    type Output = Formula<S>;
+    fn bitand(self, b: Formula<S>) -> Formula<S> {
+        binary(Op::And, &self, &b)
+    }
+}
+
+impl<S> BitOr for Formula<S> {
+    type Output = Formula<S>;
+    fn bitor(self, b: Formula<S>) -> Formula<S> {
+        binary(Op::Or, &self, &b)
+    }
+}
+
+/// An assumption on the steps that satisfy a [`step`] atom.
+pub struct Fairness<S> {
+    pub taken: Formula<S>,
+    pub strong: bool,
+}
+
+impl<S> Clone for Fairness<S> {
+    fn clone(&self) -> Self {
+        Fairness { taken: self.taken.clone(), strong: self.strong }
+    }
+}
+
+/// Such a step is taken again and again if it is enabled from some point on.
+pub fn weak<S>(taken: &Formula<S>) -> Fairness<S> {
+    Fairness { taken: taken.clone(), strong: false }
+}
+
+/// Such a step is taken again and again if it is enabled again and again.
+pub fn strong<S>(taken: &Formula<S>) -> Fairness<S> {
+    Fairness { taken: taken.clone(), strong: true }
+}
+
+/// A named question about a model.
+pub struct Property<S> {
+    pub kind: Kind,
+    pub name: String,
+    pub formula: Formula<S>,
+    pub fair: Vec<Fairness<S>>,
+}
+
+fn direct<S>(kind: Kind, name: &str, p: impl Fn(&S) -> bool + 'static) -> Property<S> {
+    Property { kind, name: name.to_string(), formula: atom(name, p), fair: Vec::new() }
+}
+
+/// `p` holds in every reachable state.
+pub fn invariant<S>(name: &str, p: impl Fn(&S) -> bool + 'static) -> Property<S> {
+    direct(Kind::Invariant, name, p)
+}
+
+/// Some reachable state satisfies `p`.
+pub fn reachable<S>(name: &str, p: impl Fn(&S) -> bool + 'static) -> Property<S> {
+    direct(Kind::Reach, name, p)
+}
+
+/// A state that satisfies `p` can be reached from every reachable state.
+pub fn always_reachable<S>(name: &str, p: impl Fn(&S) -> bool + 'static) -> Property<S> {
+    direct(Kind::Recover, name, p)
+}
+
+/// Every fair infinite run satisfies `f`.
+pub fn ltl<S>(name: &str, f: Formula<S>, fair: &[Fairness<S>]) -> Property<S> {
+    Property { kind: Kind::Ltl, name: name.to_string(), formula: f, fair: fair.to_vec() }
+}
+
+/// Every initial state satisfies the CTL* state formula `f`.
+pub fn ctlstar<S>(name: &str, f: Formula<S>) -> Property<S> {
+    Property { kind: Kind::CtlStar, name: name.to_string(), formula: f, fair: Vec::new() }
+}

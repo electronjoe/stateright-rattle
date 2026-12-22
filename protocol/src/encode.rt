@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+//! From the protocol's types to JSON, for recordings.
+
+use crate::request::{Budget, Request};
+use crate::{Row, VERSION};
+use sr_json::Value;
+
+fn numbers(list: &[usize]) -> Value {
+    let mut out = Vec::new();
+    for n in list {
+        out.push(Value::number(*n));
+    }
+    Value::List(out)
+}
+
+fn budget(b: &Budget) -> Value {
+    let mut out = Vec::new();
+    for (name, limit) in [
+        ("states", b.states),
+        ("edges", b.edges),
+        ("depth", b.depth),
+        ("product_nodes", b.product_nodes),
+        ("product_edges", b.product_edges),
+    ] {
+        if let Some(n) = limit {
+            out.push((name, Value::number(n)));
+        }
+    }
+    Value::object(out)
+}
+
+pub fn encode_request(r: &Request) -> Value {
+    let mut nodes = Vec::new();
+    for n in &r.nodes {
+        nodes.push(Value::object(vec![
+            ("op", Value::text(n.op.name())),
+            ("name", Value::text(&n.name)),
+            ("left", Value::number(n.left)),
+            ("right", Value::number(n.right)),
+        ]));
+    }
+    let mut queries = Vec::new();
+    for q in &r.queries {
+        let mut fair = Vec::new();
+        for f in &q.fair {
+            fair.push(Value::object(vec![("id", Value::number(f.id)), ("strong", Value::Bool(f.strong))]));
+        }
+        queries.push(Value::object(vec![
+            ("kind", Value::text(q.kind.name())),
+            ("root", Value::number(q.root)),
+            ("fair", Value::List(fair)),
+        ]));
+    }
+    Value::object(vec![
+        ("version", Value::text(VERSION)),
+        ("mode", Value::text(if r.tlc { "Tlc" } else { "Terminal" })),
+        ("limits", budget(&r.limits)),
+        ("initial", numbers(&r.initial)),
+        ("nodes", Value::List(nodes)),
+        ("queries", Value::List(queries)),
+    ])
+}
+
+pub fn encode_row(row: &Row) -> Value {
+    let mut actions = Vec::new();
+    for a in &row.actions {
+        actions.push(Value::object(vec![
+            ("name", Value::text(&a.name)),
+            ("to", Value::number(a.to)),
+            ("truth", numbers(&a.truth)),
+        ]));
+    }
+    Value::object(vec![("truth", numbers(&row.truth)), ("actions", Value::List(actions))])
+}
