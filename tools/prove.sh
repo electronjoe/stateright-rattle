@@ -15,7 +15,9 @@ flock 9
 if [ "${1:-}" = --dev ]; then
   target=$2
   shift 2
-  exec "$bazel" run --disk_cache="$cache/disk" "$target.dev" -- "$@"
+  # `9>&-`, since Bazel's server outlives this run and would keep the lock.
+  "$bazel" run --disk_cache="$cache/disk" "$target.dev" -- "$@" 9>&-
+  exit
 fi
 [ $# -gt 0 ] || set -- //...
-exec "$bazel" build --disk_cache="$cache/disk" "$@"
+"$bazel" build --disk_cache="$cache/disk" "$@" 9>&-
