@@ -18,7 +18,7 @@ fn lww_register(args: &mut Args) -> Result<(), String> {
                 .checker()
                 .target_max_depth(depth)
                 .spawn_dfs()
-                .join_and_report(&mut WriteReporter::new(&mut std::io::stdout()));
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
         }
         _ => {
             println!("USAGE:");

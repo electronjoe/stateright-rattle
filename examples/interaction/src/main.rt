@@ -11,13 +11,14 @@ fn main() {
 fn interaction(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
     match command.as_str() {
+        // Fails, as in the original: a message can be late forever.
         "check" => model()
             .checker()
             .threads(example_cli::threads())
             .target_max_depth(30)
             .spawn_bfs()
             .report(&mut WriteReporter::new(&mut std::io::stdout()))
-            .assert_properties(),
+            .verify_properties()?,
         _ => {
             println!("USAGE:");
             println!("  interaction check");

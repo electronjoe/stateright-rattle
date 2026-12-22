@@ -4,6 +4,7 @@ rattle_binary(
     name = "test_actors",
     deps = [
         "//actors:sr_actors",
+        "//checker:sr_checker",
         "//semantics:sr_semantics",
         "//stateright",
         "//tests/support:test_support",

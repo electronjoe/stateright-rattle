@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "test_examples",
+    deps = [
+        "//actors:sr_actors",
+        "//checker:sr_checker",
+        "//examples/increment:increment_model",
+        "//examples/increment_lock:increment_lock_model",
+        "//examples/interaction:interaction_model",
+        "//examples/linearizable_register:linearizable_register_model",
+        "//examples/lww_register:lww_register_model",
+        "//examples/paxos:paxos_model",
+        "//examples/raft:raft_model",
+        "//examples/single_copy_register:single_copy_register_model",
+        "//examples/timers:timers_model",
+        "//examples/two_phase:two_phase_model",
+        "//stateright",
+        "//tests/support:test_support",
+        "@rattle//library/std",
+    ],
+)

@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 use sr_actors::ordered_reliable_link::{ActorWrapper, MsgWrapper, TimerWrapper};
-use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Out, model_timeout};
+use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Network, Out, model_timeout};
+use sr_checker::Check;
 use stateright::temporal::Verdict;
 use stateright::{Expectation, Model};
 use std::borrow::Cow;
@@ -34,14 +35,19 @@ impl Actor for TestActor {
 
 pub fn test() {
     delivers_once_in_order();
+    counts();
     keeps_the_state_of_a_timeout();
 }
 
+fn system() -> ActorModel<ActorWrapper<TestActor>> {
+    ActorModel::new((), ())
+        .actor(ActorWrapper::with_default_timeout(TestActor::Sender { receiver: Id(1) }))
+        .actor(ActorWrapper::with_default_timeout(TestActor::Receiver))
+        .within_boundary(|_, s| s.network.len() < 4)
+}
+
 fn delivers_once_in_order() {
-    let wrap = |a| ActorWrapper::with_default_timeout(a);
-    let model = ActorModel::<ActorWrapper<TestActor>>::new((), ())
-        .actor(wrap(TestActor::Sender { receiver: Id(1) }))
-        .actor(wrap(TestActor::Receiver))
+    let model = system()
         .lossy(true)
         .property(Expectation::Always, "no redelivery", |_, s| {
             let received = &s.actor_states[1].wrapped_state;
@@ -59,11 +65,10 @@ fn delivers_once_in_order() {
         })
         .property(Expectation::Sometimes, "delivered", |_, s| {
             s.actor_states[1].wrapped_state == vec![(Id(0), 42), (Id(0), 43)]
-        })
-        .within_boundary(|_, s| s.network.len() < 4);
+        });
     let model = Within(model);
     let g = graph(&model);
-    println!("link: {} states", g.stats().states);
+    assert!(g.stats().states == 356);
     assert_safety(&g, &model.0);
     assert!(verdict(&g, &model.0, "ordered") == Verdict::Verified);
     let deliver = |seq, n| {
@@ -73,6 +78,32 @@ fn delivers_once_in_order() {
     // Without a loss, this leaves the boundary at its last step.
     let end = follow(&model.0, vec![deliver(1, 42), deliver(2, 43)]);
     assert!((property(&model.0, "delivered").condition)(&model.0, &end));
+}
+
+/// The original has no counts in its tests. These come from running its checker on this system,
+/// with states up to depth 8.
+fn counts() {
+    let count = |network, lossy, max_crashes| {
+        let checker = system()
+            .init_network(network)
+            .lossy(lossy)
+            .max_crashes(max_crashes)
+            .property(Expectation::Always, "true", |_, _| true)
+            .checker()
+            .target_max_depth(8)
+            .spawn_bfs()
+            .join();
+        (checker.state_count(), checker.unique_state_count())
+    };
+    assert!(count(Network::ordered(), true, 0) == (239, 111));
+    assert!(count(Network::ordered(), false, 1) == (176, 109));
+    assert!(count(Network::ordered(), true, 1) == (1287, 618));
+    assert!(count(Network::unordered_duplicating(), true, 0) == (901, 280));
+    assert!(count(Network::unordered_duplicating(), false, 1) == (118, 39));
+    assert!(count(Network::unordered_duplicating(), true, 1) == (3520, 1239));
+    assert!(count(Network::unordered_nonduplicating(), true, 0) == (550, 188));
+    assert!(count(Network::unordered_nonduplicating(), false, 1) == (551, 335));
+    assert!(count(Network::unordered_nonduplicating(), true, 1) == (4166, 1702));
 }
 
 struct Ticker;

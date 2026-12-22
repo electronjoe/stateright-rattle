@@ -2,8 +2,9 @@
 //! Not in the original, which tests these through its examples, and the write-once one not at all.
 
 use sr_actors::register::{RegisterActor, RegisterActorState, RegisterMsg};
-use sr_actors::write_once_register::{WORegisterActor, WORegisterMsg};
+use sr_actors::write_once_register::{WORegisterActor, WORegisterActorState, WORegisterMsg};
 use sr_actors::{Actor, ActorModel, ClientState, Id, Network, Out};
+use sr_checker::{Rewrite, RewritePlan};
 use sr_semantics::LinearizabilityTester;
 use sr_semantics::register::Register;
 use sr_semantics::write_once_register::WORegister;
@@ -76,6 +77,7 @@ impl Actor for OnceServer {
 pub fn test() {
     client_requests();
     write_once();
+    renames();
 }
 
 fn client_requests() {
@@ -118,6 +120,14 @@ fn write_once() {
                     .any(|e| matches!(e.msg, WORegisterMsg::PutFail(_)))
             });
     let g = graph(&model);
-    println!("write-once register: {} states", g.stats().states);
+    assert!(g.stats().states == 71);
     assert_safety(&g, &model);
+}
+
+fn renames() {
+    let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&['b', 'a']);
+    let msg = WORegisterMsg::<u64, char, Id>::Internal(Id(0));
+    assert!(msg.rewrite(&plan) == WORegisterMsg::Internal(Id(1)));
+    let state = WORegisterActorState::Server(vec![Id(1), Id(0)]);
+    assert!(state.rewrite(&plan) == WORegisterActorState::Server(vec![Id(0), Id(1)]));
 }

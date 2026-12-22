@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "sr_actors",
     deps = [
+        "//checker:sr_checker",
         "//semantics:sr_semantics",
         "//stateright",
         "@rattle//library/std",

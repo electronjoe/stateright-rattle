@@ -3,6 +3,7 @@
 
 use crate::client::{ClientState, Request};
 use crate::{Actor, Envelope, Id, Out, react};
+use sr_checker::{Rewrite, RewritePlan};
 use sr_semantics::ConsistencyTester;
 use sr_semantics::write_once_register::{WORegister, WORegisterOp, WORegisterRet};
 use std::borrow::Cow;
@@ -178,6 +179,30 @@ impl<InternalMsg> From<Request> for WORegisterMsg<u64, char, InternalMsg> {
         match request.value {
             Some(value) => WORegisterMsg::Put(request.id, value),
             None => WORegisterMsg::Get(request.id),
+        }
+    }
+}
+
+impl<R, S: Rewrite<R>> Rewrite<R> for WORegisterActorState<S> {
+    fn rewrite<P>(&self, plan: &RewritePlan<R, P>) -> Self {
+        match self {
+            WORegisterActorState::Client(c) => WORegisterActorState::Client(c.clone()),
+            WORegisterActorState::Server(s) => WORegisterActorState::Server(s.rewrite(plan)),
+        }
+    }
+}
+
+impl<R, RequestId: Clone, Value: Rewrite<R>, InternalMsg: Rewrite<R>> Rewrite<R>
+    for WORegisterMsg<RequestId, Value, InternalMsg>
+{
+    fn rewrite<P>(&self, plan: &RewritePlan<R, P>) -> Self {
+        match self {
+            WORegisterMsg::Internal(msg) => WORegisterMsg::Internal(msg.rewrite(plan)),
+            WORegisterMsg::Put(id, v) => WORegisterMsg::Put(id.clone(), v.rewrite(plan)),
+            WORegisterMsg::Get(id) => WORegisterMsg::Get(id.clone()),
+            WORegisterMsg::PutOk(id) => WORegisterMsg::PutOk(id.clone()),
+            WORegisterMsg::PutFail(id) => WORegisterMsg::PutFail(id.clone()),
+            WORegisterMsg::GetOk(id, v) => WORegisterMsg::GetOk(id.clone(), v.rewrite(plan)),
         }
     }
 }

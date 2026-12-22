@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+//! The example in the original's documentation of actors: two of them track events with logical
+//! clocks, which grow forever once a first message is sent.
+
+use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Out};
+use sr_checker::Check;
+use stateright::Expectation;
+use std::borrow::Cow;
+
+struct Clock {
+    bootstrap_to: Option<Id>,
+}
+
+impl Actor for Clock {
+    type Msg = u32;
+    type State = u32;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> u32 {
+        match self.bootstrap_to {
+            Some(peer) => {
+                o.send(peer, 1);
+                1
+            }
+            None => 0,
+        }
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<u32>, src: Id, timestamp: u32, o: &mut Out<Self>) {
+        if timestamp > **state {
+            o.send(src, timestamp + 1);
+            *state.to_mut() = timestamp + 1;
+        }
+    }
+}
+
+pub fn test() {
+    let checker = ActorModel::<Clock>::new((), ())
+        .actor(Clock { bootstrap_to: None })
+        .actor(Clock { bootstrap_to: Some(Id(0)) })
+        .property(Expectation::Always, "less than max", |_, state| {
+            state.actor_states.iter().all(|s| **s < 3)
+        })
+        .checker()
+        .spawn_bfs()
+        .join();
+    checker.assert_discovery(
+        "less than max",
+        &[
+            ActorModelAction::Deliver { src: Id(1), dst: Id(0), msg: 1 },
+            ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: 2 },
+        ],
+    );
+    let path = checker.assert_any_discovery("less than max");
+    let last = &path.last_state().actor_states;
+    assert!(*last[0] == 2 && *last[1] == 3);
+}

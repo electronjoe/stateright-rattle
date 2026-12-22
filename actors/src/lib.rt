@@ -15,6 +15,7 @@ mod network;
 pub mod ordered_reliable_link;
 pub mod register;
 mod state;
+mod symmetry;
 pub mod write_once_register;
 
 pub use client::ClientState;

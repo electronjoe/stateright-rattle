@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+use sr_actors::{Actor, ActorModelState, Envelope, Id, Network, Out};
+use sr_checker::{Representative, Rewrite, RewritePlan};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub fn test() {
+    rewrites_ids();
+    rewrites_networks();
+    finds_the_representative();
+}
+
+fn plan(values: &[u8]) -> RewritePlan<Id, Vec<Id>> {
+    RewritePlan::<Id, Vec<Id>>::from_values_to_sort(values)
+}
+
+fn ids(numbers: &[u64]) -> Vec<Id> {
+    let mut list = Vec::new();
+    for &n in numbers {
+        list.push(Id(n));
+    }
+    list
+}
+
+fn rewrites_ids() {
+    let original = ids(&[1, 2, 2]);
+    assert!(original.rewrite(&plan(&[2, 0, 1])) == ids(&[0, 1, 1]));
+    assert!(original.rewrite(&plan(&[0, 2, 1])) == ids(&[2, 1, 1]));
+}
+
+/// Actor `x` writes to the others and gets two answers. Actor `z` writes too and gets one, from `y`.
+fn sent(x: u64, y: u64, z: u64) -> Vec<Envelope<&'static str>> {
+    let e = |src, dst, msg| Envelope { src: Id(src), dst: Id(dst), msg };
+    vec![
+        e(x, y, "Write(X)"),
+        e(x, z, "Write(X)"),
+        e(y, x, "Ack(X)"),
+        e(z, x, "Ack(X)"),
+        e(z, x, "Write(Y)"),
+        e(z, y, "Write(Y)"),
+        e(y, z, "Ack(Y)"),
+    ]
+}
+
+fn rewrites_networks() {
+    // The original only tries the first.
+    for empty in
+        [Network::unordered_duplicating(), Network::unordered_nonduplicating(), Network::ordered()]
+    {
+        let original = empty.clone().with(sent(0, 1, 2));
+        let rotated = original.rewrite(&plan(&[2, 0, 1]));
+        assert!(rotated == empty.clone().with(sent(2, 0, 1)));
+        let swapped = original.rewrite(&plan(&[0, 2, 1]));
+        assert!(swapped == empty.with(sent(0, 2, 1)));
+    }
+}
+
+struct A;
+
+impl Actor for A {
+    type Msg = &'static str;
+    type State = Acks;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> Acks {
+        Acks(Vec::new())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Acks(Vec<Id>);
+
+impl Rewrite<Id> for Acks {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        Acks(self.0.rewrite(plan))
+    }
+}
+
+fn finds_the_representative() {
+    let state = |acks: [&[u64]; 3], sent, timers: [usize; 3], senders: &[u64]| {
+        let mut actor_states = Vec::new();
+        for a in acks {
+            actor_states.push(Arc::new(Acks(ids(a))));
+        }
+        let mut timers_set = Vec::new();
+        for n in timers {
+            timers_set.push(vec![(); n].into_iter().collect::<BTreeSet<()>>());
+        }
+        ActorModelState::<A, Vec<Id>> {
+            actor_states,
+            network: Network::unordered_duplicating().with(sent),
+            timers_set,
+            random_choices: vec![BTreeMap::new(); 3],
+            crashed: vec![false; 3],
+            history: ids(senders),
+            actor_storages: vec![None; 3],
+        }
+    };
+    // Actor 0 becomes 2, 1 becomes 0 and 2 becomes 1.
+    let original =
+        state([&[1, 2], &[], &[1]], sent(0, 1, 2), [1, 0, 1], &[0, 0, 2, 2, 1, 0, 1, 2]);
+    let expected =
+        state([&[], &[0], &[0, 1]], sent(2, 0, 1), [0, 1, 1], &[2, 2, 1, 1, 0, 2, 0, 1]);
+    assert!(original.representative() == expected);
+    assert!(expected.representative() == expected);
+}
