@@ -313,6 +313,8 @@ def main():
         elif ours is None:
             counts["both failed"] += 1
         else:
+            # The original has no proved checker to count for.
+            ours.get("complete", {}).pop("certified", None)
             for key in ("version", "backend", "complete"):
                 if ours.get(key) != theirs.get(key):
                     problems.append(f"{key}: {ours.get(key)} and {theirs.get(key)}")
