@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+//! The request's formula table as formulas. A row that a language lacks becomes a constant, since
+//! validation keeps it out of every query in that language.
+
+use crate::labels::Truth;
+use sr_protocol::{Action, Assumption, Node, Op};
+use stateright::temporal::{CtlStar, Fairness, Formula};
+use std::rc::Rc;
+
+pub type Linear = Formula<usize, Action>;
+
+/// Only real steps have action atoms, so all of them are false on a synthetic stutter.
+pub fn linear(nodes: &[Node], truth: &Rc<Truth>) -> Vec<Linear> {
+    let mut out: Vec<Linear> = Vec::with_capacity(nodes.len());
+    for i in 0..nodes.len() {
+        let n = &nodes[i];
+        let left = || out[n.left].clone();
+        let right = || out[n.right].clone();
+        let f = match n.op {
+            Op::State => {
+                let truth = truth.clone();
+                Formula::state(n.name.as_str(), move |s: &usize| truth.holds(*s, i))
+            }
+            Op::Step => Formula::step(n.name.as_str(), move |_: &usize, a: Option<&Action>, _: &usize| match a {
+                Some(a) => a.truth.contains(&i),
+                None => false,
+            }),
+            Op::Exists | Op::Forall => Formula::constant(false),
+            Op::Not => !left(),
+            Op::Next => left().next(),
+            Op::Always => left().always(),
+            Op::Eventually => left().eventually(),
+            Op::And => left().and(right()),
+            Op::Or => left().or(right()),
+            Op::Implies => left().implies(right()),
+            Op::Until => left().until(right()),
+            Op::WeakUntil => left().weak_until(right()),
+            Op::Release => left().release(right()),
+            Op::LeadsTo => left().leads_to(right()),
+        };
+        out.push(f);
+    }
+    out
+}
+
+pub fn branching(nodes: &[Node], truth: &Rc<Truth>) -> Vec<CtlStar<usize>> {
+    let mut out: Vec<CtlStar<usize>> = Vec::with_capacity(nodes.len());
+    for i in 0..nodes.len() {
+        let n = &nodes[i];
+        let left = || out[n.left].clone();
+        let right = || out[n.right].clone();
+        let f = match n.op {
+            Op::State => {
+                let truth = truth.clone();
+                CtlStar::state(n.name.as_str(), move |s: &usize| truth.holds(*s, i))
+            }
+            Op::Step => CtlStar::constant(false),
+            Op::Exists => left().exists(),
+            Op::Forall => left().forall(),
+            Op::Not => !left(),
+            Op::Next => left().next(),
+            Op::Always => left().always(),
+            Op::Eventually => left().eventually(),
+            Op::And => left().and(right()),
+            Op::Or => left().or(right()),
+            Op::Implies => left().implies(right()),
+            Op::Until => left().until(right()),
+            Op::WeakUntil => left().weak_until(right()),
+            Op::Release => left().release(right()),
+            Op::LeadsTo => left().leads_to(right()),
+        };
+        out.push(f);
+    }
+    out
+}
+
+pub fn fairness(nodes: &[Node], assumptions: &[Assumption]) -> Vec<Fairness<usize, Action>> {
+    let mut out = Vec::new();
+    for a in assumptions {
+        let (name, id) = (nodes[a.id].name.as_str(), a.id);
+        let taken = move |_: &usize, a: &Action, _: &usize| a.truth.contains(&id);
+        out.push(if a.strong { Fairness::strong(name, taken) } else { Fairness::weak(name, taken) });
+    }
+    out
+}
+
+/// Drops a table from its end. Each row then outlives those that use it, so dropping a formula
+/// that is nested very deeply doesn't recurse through all of it.
+pub fn discard<T>(table: Vec<T>) {
+    let mut table = table;
+    while let Some(f) = table.pop() {
+        drop(f);
+    }
+}

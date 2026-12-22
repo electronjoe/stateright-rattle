@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 use super::{Graph, Hop, Mode, Trace};
 use crate::Model;
+use std::fmt::Debug;
 
 impl<'a, M: Model> Graph<'a, M> {
     /// Whether the trace starts at a root, follows edges of the graph and closes its cycle.
@@ -76,5 +77,35 @@ where
             }
         }
         true
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M>
+where
+    M::State: Debug,
+{
+    /// The trace as text, one state or step per line. `None` if it isn't a path of this graph.
+    pub fn display(&self, t: &Trace) -> Option<String> {
+        if !self.connected(t) {
+            return None;
+        }
+        let mut out = format!("#{} {:?}", t.start, self.states[t.start]);
+        self.describe(&t.prefix, &mut out);
+        if !t.cycle.is_empty() {
+            out.push_str("\nRepeat forever");
+            self.describe(&t.cycle, &mut out);
+        }
+        Some(out)
+    }
+
+    fn describe(&self, hops: &[Hop], out: &mut String) {
+        for &(s, k) in hops {
+            let e = &self.out[s][k];
+            let label = match &e.action {
+                Some(a) => self.model.format_action(a),
+                None => "stutter".to_string(),
+            };
+            out.push_str(&format!("\n#{} --{}--> #{} {:?}", s, label, e.to, self.states[e.to]));
+        }
     }
 }

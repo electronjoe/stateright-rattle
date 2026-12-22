@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+//! The original tests of `stateright::temporal`, and some that compare its algorithms with each other.
+
+mod branching;
+mod certificates;
+mod components;
+mod dense;
+mod graphs;
+mod inclusion;
+mod linear;
+mod net;
+mod progress;
+mod refinement;
+mod star;
+mod symmetry;
+mod words;
+
+fn main() {
+    graphs::exploration();
+    graphs::eventually();
+    graphs::replay();
+    graphs::incomplete();
+    graphs::collisions();
+    graphs::parallel();
+    graphs::exhaustive_three_state_eventuality();
+    graphs::partial_graph_does_not_justify_a_pass();
+    graphs::ranking();
+    linear::fairness();
+    linear::ltl();
+    linear::shared_formulas_stay_cheap();
+    linear::huge_expansions_stop_at_a_limit();
+    refinement::refinement();
+    words::seeded_words();
+    components::partitions();
+    components::queries();
+    components::parallel_avoiding_paths();
+    components::parallel_fairness_keeps_enabling_exits();
+    components::parallel_check_agrees();
+    certificates::exhaustive();
+    certificates::damaged();
+    progress::leads_to_agrees_with_ltl();
+    dense::dense_paths();
+    branching::losing_recovery_is_a_replayable_prefix();
+    branching::possible_recovery_does_not_imply_progress();
+    branching::parallel_edges_completion_and_multiple_roots();
+    branching::formula_sharing_is_by_identity();
+    branching::interruption_is_inconclusive();
+    branching::differential_all_three_state_relations();
+    branching::nested_ctl_and_ctl_star_agree();
+    star::one_future_must_satisfy_both_obligations();
+    star::nested_quantification_with_multiple_buchi_sets();
+    star::all_paths_match_ltl_over_every_three_state_relation();
+    star::malformed_and_bounded_searches_never_certify();
+    inclusion::nondeterministic_inclusion();
+    inclusion::distinction_and_fairness();
+    inclusion::exhaustive_visible_two_state_graphs();
+    symmetry::audited_replica_quotient_preserves_queries_under_both_modes();
+    symmetry::audit_rejects_asymmetric_state_action_and_transition();
+    symmetry::bounds_and_rejected_states_are_never_hidden();
+    symmetry::two_overlapping_writes_fit_below_ten_thousand_states();
+}

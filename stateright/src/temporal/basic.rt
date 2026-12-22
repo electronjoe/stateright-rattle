@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 use super::{Graph, Reason};
-use crate::Model;
+use crate::{Expectation, Model};
 
 /// A state and the position of one of its outgoing edges, which tells parallel edges apart.
 pub type Hop = (usize, usize);
@@ -34,6 +34,27 @@ impl<'a, M: Model> Graph<'a, M> {
         }
         prefix.reverse();
         Trace { start: i, prefix, cycle: Vec::new() }
+    }
+
+    /// Checks the model's own properties. Its fairness applies to the eventual ones.
+    pub fn properties(&self) -> Vec<(&'static str, Verdict)> {
+        let fairness = self.model.fairness();
+        let mut out = Vec::new();
+        for p in self.model.properties() {
+            let test = |s: &M::State| (p.condition)(self.model, s);
+            let verdict = match p.expectation {
+                Expectation::Always => self.invariant(test),
+                Expectation::Sometimes => self.reach(test),
+                Expectation::Reachable => self.always_reachable(test),
+                Expectation::Eventually if p.trigger.is_none() && fairness.is_empty() => self.eventually(test),
+                Expectation::Eventually => match self.progress(&p, &fairness) {
+                    Ok(v) => v,
+                    Err(r) => Verdict::Inconclusive(r),
+                },
+            };
+            out.push((p.name, verdict));
+        }
+        out
     }
 
     /// Some reachable state satisfies `p`.
@@ -93,42 +114,38 @@ impl<'a, M: Model> Graph<'a, M> {
 
     /// CTL `AG EF p`. A violation is a shortest path to a state with no route to `p`.
     pub fn always_reachable(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
-        let n = self.states.len();
-        let mut reverse: Vec<Vec<usize>> = Vec::with_capacity(n);
-        for _ in 0..n {
-            reverse.push(Vec::new());
+        match self.recovering(&p) {
+            Ok(None) => Verdict::Verified,
+            Ok(Some(i)) => Verdict::Violated(self.path(i)),
+            Err(r) => Verdict::Inconclusive(r),
         }
-        let mut marked = vec![false; n];
+    }
+
+    /// The first state with no route to `p`.
+    fn recovering(&self, p: &impl Fn(&M::State) -> bool) -> Result<Option<usize>, Reason> {
+        let mut marked = self.truth(p)?;
         let mut work = Vec::new();
-        for i in 0..n {
-            if let Err(r) = self.limits.poll() {
-                return Verdict::Inconclusive(r);
-            }
-            if p(&self.states[i]) {
-                marked[i] = true;
+        for i in 0..marked.len() {
+            if marked[i] {
                 work.push(i);
             }
-            for e in &self.out[i] {
-                reverse[e.to].push(i);
-            }
         }
+        let reverse = self.rows()?.reversed();
         while let Some(i) = work.pop() {
-            if let Err(r) = self.limits.poll() {
-                return Verdict::Inconclusive(r);
-            }
-            for &pred in &reverse[i] {
-                if !marked[pred] {
-                    marked[pred] = true;
-                    work.push(pred);
+            self.limits.poll()?;
+            for &pred in reverse.row(i) {
+                if !marked[pred as usize] {
+                    marked[pred as usize] = true;
+                    work.push(pred as usize);
                 }
             }
         }
-        for i in 0..n {
+        for i in 0..marked.len() {
             if !marked[i] {
-                return Verdict::Violated(self.path(i));
+                return Ok(Some(i));
             }
         }
-        Verdict::Verified
+        Ok(None)
     }
 
     /// Every path reaches `p`, without fairness. Searches for a cycle that avoids `p`.

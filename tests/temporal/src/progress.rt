@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+//! Model properties and their LTL counterparts have the same verdicts.
+
+use crate::net::{relation, verified};
+use stateright::temporal::{Fairness as Assumption, Formula, Graph, Limits, Mode, Verdict};
+use stateright::{Fairness, Model, Property};
+
+struct Fair {
+    edges: Vec<(u8, u8)>,
+    strong: bool,
+}
+
+impl Model for Fair {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &u8, out: &mut Vec<u8>) {
+        for &(from, to) in &self.edges {
+            if from == *s {
+                out.push(to);
+            }
+        }
+    }
+
+    fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
+        Some(a)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::leads_to("1 leads to 2", |_, s| *s == 1, |_, s| *s == 2),
+            Property::eventually("2", |_, s| *s == 2),
+            Property::always("never 2", |_, s| *s != 2),
+            Property::sometimes("some 2", |_, s| *s == 2),
+            Property::always_reachable("possibly 2", |_, s| *s == 2),
+        ]
+    }
+
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        if self.strong {
+            vec![Fairness::strong(|_, a| *a == 2), Fairness::weak(|_, a| *a == 0)]
+        } else {
+            vec![Fairness::weak(|_, a| *a == 2)]
+        }
+    }
+}
+
+pub fn leads_to_agrees_with_ltl() {
+    let one: Formula<u8, u8> = Formula::state("1", |s: &u8| *s == 1);
+    let two: Formula<u8, u8> = Formula::state("2", |s: &u8| *s == 2);
+    for bits in 0..512 {
+        for strong in [false, true] {
+            for mode in [Mode::Terminal, Mode::Tlc] {
+                let m = Fair { edges: relation(bits), strong };
+                let Ok(g) = Graph::explore(&m, mode, Limits::none()) else {
+                    panic!("no graph");
+                };
+                let to_two = |_: &u8, a: &u8, _: &u8| *a == 2;
+                let fs = if strong {
+                    vec![
+                        Assumption::strong("2", to_two),
+                        Assumption::weak("0", |_: &u8, a: &u8, _: &u8| *a == 0),
+                    ]
+                } else {
+                    vec![Assumption::weak("2", to_two)]
+                };
+                let found = g.properties();
+                assert_eq!(found[0].0, "1 leads to 2");
+                let expected = [one.clone().leads_to(two.clone()), two.clone().eventually()];
+                for i in 0..2 {
+                    assert_eq!(verified(&found[i].1), verified(&g.check(&expected[i], &fs)));
+                    if let Verdict::Violated(t) = &found[i].1 {
+                        assert!(g.replay(t) && g.fair(t, &fs) && g.holds(t, &expected[i]) == Some(false));
+                    }
+                }
+                let reached = matches!(&found[3].1, Verdict::Witness(_));
+                assert!(verified(&found[2].1) != reached);
+                assert!(!verified(&found[4].1) || reached);
+            }
+        }
+    }
+}

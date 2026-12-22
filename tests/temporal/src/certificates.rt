@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+//! Every positive answer has a certificate, and the checker of those isn't a rubber stamp.
+
+use crate::net::{Random, graph, net, relation, verified};
+use stateright::temporal::streett::{GONE, Missing, Streett};
+use stateright::temporal::{Fairness, Formula, Limits, Rows};
+
+pub fn exhaustive() {
+    let f = Formula::state("one", |s: &u8| *s == 1).leads_to(Formula::state("two", |s: &u8| *s == 2));
+    let mut rounds = 0;
+    for bits in 0..512 {
+        let m = net(&[0], &relation(bits));
+        let g = graph(&m);
+        let fs = [
+            Fairness::strong("to 2", |_: &u8, a: &u8, _: &u8| *a == 2),
+            Fairness::strong("to 1", |_: &u8, a: &u8, _: &u8| *a == 1),
+            Fairness::weak("to 0", |_: &u8, a: &u8, _: &u8| *a == 0),
+        ];
+        let Ok((v, proof)) = g.check_certified(&f, &fs) else {
+            panic!("no answer");
+        };
+        assert_eq!(verified(&v), proof.is_some());
+        if let Some((product, c)) = proof {
+            assert!(product.certifies(&c));
+            rounds = c.rounds.len().max(rounds);
+        }
+    }
+    assert!(rounds > 1);
+}
+
+/// A random graph of up to 8 nodes with 2 classes, all of it reachable from node 0.
+fn random(r: &mut Random) -> Streett {
+    let n = 1 + r.below(8) as u32;
+    let mut rows = Rows::new();
+    let mut enabled = Vec::new();
+    let mut taken = Vec::new();
+    for v in 0..n {
+        let mut targets = Vec::new();
+        if v + 1 < n {
+            targets.push(v + 1);
+        }
+        for _ in 0..r.below(3) {
+            targets.push(r.below(n as u64) as u32);
+        }
+        let mut any = 0;
+        for w in targets {
+            rows.target.push(w);
+            let bits = r.below(4) & r.below(4);
+            taken.push(bits);
+            any |= bits;
+        }
+        enabled.push(any | (r.below(4) & r.below(4)));
+        rows.close();
+    }
+    let strong = vec![r.below(2) == 0, r.below(2) == 0];
+    Streett { roots: vec![0], rows, strong, words: 1, enabled, taken, hidden: Vec::new() }
+}
+
+pub fn damaged() {
+    let mut r = Random(1);
+    let limits = Limits::none();
+    let (mut proved, mut refused) = (0, 0);
+    for _ in 0..3000 {
+        let mut g = random(&mut r);
+        let found = g.find(&limits).unwrap().is_some();
+        let c = g.certificate(&limits).unwrap();
+        assert_eq!(found, c.is_none());
+        let parallel = g.find_parallel(3, &limits).unwrap();
+        assert_eq!(found, parallel.is_some());
+        let Some(c) = c else {
+            continue;
+        };
+        assert!(g.certifies(&c));
+        proved += 1;
+        // Dropping the last round leaves nodes unexplained.
+        let mut short = c.clone();
+        short.rounds.pop();
+        assert!(!g.certifies(&short));
+        // Whatever the change, only a graph without accepting runs can pass.
+        let at = r.below(c.rounds.len() as u64) as usize;
+        let mut other = c.clone();
+        let ranks = other.rounds[at].missing.len() as u64;
+        let v = r.below(g.nodes() as u64) as usize;
+        if other.rounds[at].rank[v] != GONE {
+            other.rounds[at].rank[v] = r.below(ranks + 1) as u32;
+        }
+        let k = r.below(ranks) as usize;
+        other.rounds[at].missing[k] = if r.below(2) == 0 { Missing::Cycle } else { Missing::Class(r.below(3) as u32) };
+        refused += !g.certifies(&other) as usize;
+        for e in 0..g.taken.len() {
+            g.taken[e] = 3;
+        }
+        if g.find(&limits).unwrap().is_some() {
+            assert!(!g.certifies(&c) && !g.certifies(&other));
+        }
+    }
+    assert!(proved > 300 && refused > 100, "{} {}", proved, refused);
+}

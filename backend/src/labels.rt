@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+use sr_protocol::{Node, Op};
+use std::collections::HashMap;
+
+/// What the client said about each state, in the order in which it was asked.
+pub struct Labels {
+    ids: Vec<usize>,
+    /// The atoms of the `k`th state are `atoms[start[k]..start[k + 1]]`.
+    atoms: Vec<usize>,
+    start: Vec<usize>,
+}
+
+impl Labels {
+    pub fn new() -> Labels {
+        Labels { ids: Vec::new(), atoms: Vec::new(), start: vec![0] }
+    }
+
+    pub fn push(&mut self, id: usize, atoms: &[usize]) {
+        self.ids.push(id);
+        self.atoms.extend_from_slice(atoms);
+        self.start.push(self.atoms.len());
+    }
+}
+
+/// The labels of a complete graph, as a table of bits.
+pub struct Truth {
+    labels: Labels,
+    /// The place of each state whose number isn't its place. Well-behaved clients have none.
+    moved: HashMap<usize, usize>,
+    /// The column of each state atom in the formula table.
+    column: Vec<usize>,
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl Truth {
+    pub fn new(labels: Labels, nodes: &[Node]) -> Truth {
+        let mut column = Vec::with_capacity(nodes.len());
+        let mut columns: usize = 0;
+        for n in nodes {
+            column.push(columns);
+            if n.op == Op::State {
+                columns += 1;
+            }
+        }
+        let words = columns.div_ceil(64);
+        let mut bits = vec![0; labels.ids.len() * words];
+        let mut moved = HashMap::new();
+        for k in 0..labels.ids.len() {
+            if labels.ids[k] != k {
+                moved.insert(labels.ids[k], k);
+            }
+            for &atom in &labels.atoms[labels.start[k]..labels.start[k + 1]] {
+                bits[k * words + column[atom] / 64] |= 1u64 << (column[atom] % 64);
+            }
+        }
+        Truth { labels, moved, column, words, bits }
+    }
+
+    fn place(&self, id: usize) -> Option<usize> {
+        if id < self.labels.ids.len() && self.labels.ids[id] == id {
+            return Some(id);
+        }
+        self.moved.get(&id).copied()
+    }
+
+    /// The client's own list for a state.
+    pub fn of(&self, id: usize) -> Option<&[usize]> {
+        let k = self.place(id)?;
+        Some(&self.labels.atoms[self.labels.start[k]..self.labels.start[k + 1]])
+    }
+
+    pub fn holds(&self, id: usize, atom: usize) -> bool {
+        match self.place(id) {
+            Some(k) => self.bits[k * self.words + self.column[atom] / 64] >> (self.column[atom] % 64) & 1 == 1,
+            None => false,
+        }
+    }
+}

@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+use crate::net::{Net, graph, net};
+use stateright::temporal::{Fairness, Inclusion, Reason};
+
+pub fn nondeterministic_inclusion() {
+    // One system chooses the suffix at the second letter, and the other guesses it at the first.
+    // Their languages are equal all the same.
+    let left = net(&[0], &[(0, 1), (1, 2), (1, 3), (2, 2), (3, 3)]);
+    let right = net(&[0], &[(0, 2), (0, 3), (2, 2), (3, 3)]);
+    let (a, b) = (graph(&left), graph(&right));
+    let emit = |s: &u8, _: Option<&u8>, t: &u8| if *s == 0 { 0 } else { *t };
+    let Ok(x) = a.language(emit, &[]) else { panic!() };
+    let Ok(y) = b.language(emit, &[]) else { panic!() };
+    assert!(matches!(x.included_in(&y, 128, 128), Inclusion::Included { .. }));
+    assert!(matches!(y.included_in(&x, 128, 128), Inclusion::Included { .. }));
+    assert_eq!(x.included_in(&y, 1, 128), Inclusion::Inconclusive(Reason::Product));
+}
+
+pub fn distinction_and_fairness() {
+    let m = net(&[0], &[(0, 2), (2, 0), (0, 1), (1, 1)]);
+    let g = graph(&m);
+    let emit = |_: &u8, _: Option<&u8>, s: &u8| *s;
+    let f = |_: &u8, a: &u8, _: &u8| *a == 1;
+    let Ok(x) = g.language(emit, &[Fairness::weak("exit", f)]) else { panic!() };
+    let Ok(y) = g.language(emit, &[Fairness::strong("exit", f)]) else { panic!() };
+    let Inclusion::Violated { prefix, period } = x.included_in(&y, 200, 200) else { panic!() };
+    assert!(!period.is_empty() && !period.contains(&1) && !prefix.contains(&1));
+    assert!(matches!(y.included_in(&x, 200, 200), Inclusion::Included { .. }));
+    let never = Fairness::weak("false", |_: &u8, _: &u8, _: &u8| false).enabled(|_| true);
+    let Ok(none) = g.language(emit, &[never]) else { panic!() };
+    assert_eq!(none.included_in(&x, 200, 200), Inclusion::Inconclusive(Reason::NoFairBehavior));
+    assert!(matches!(x.included_in(&none, 200, 200), Inclusion::Violated { .. }));
+}
+
+/// A graph on two states, and the successors of each as a set.
+fn system(mask: u8) -> (Net, [u8; 2]) {
+    let mut rows = [mask & 3, mask >> 2];
+    let mut edges = Vec::new();
+    for s in 0..2u8 {
+        for t in 0..2u8 {
+            if rows[s as usize] >> t & 1 == 1 {
+                edges.push((s, t));
+            }
+        }
+        if rows[s as usize] == 0 {
+            rows[s as usize] = 1 << s;
+        }
+    }
+    (net(&[0], &edges), rows)
+}
+
+pub fn exhaustive_visible_two_state_graphs() {
+    // Every state of a run shows in its word, and every prefix extends, so inclusion comes down to
+    // the reachable edges.
+    let mut included = 0;
+    for i in 0..16 {
+        for j in 0..16 {
+            let (m, a) = system(i);
+            let (n, b) = system(j);
+            let expected = a[0] & !b[0] == 0 && (a[0] & 2 == 0 || a[1] & !b[1] == 0);
+            let (g, h) = (graph(&m), graph(&n));
+            let emit = |s: &u8, _: Option<&u8>, _: &u8| *s;
+            let Ok(left) = g.language(emit, &[]) else { panic!() };
+            let Ok(right) = h.language(emit, &[]) else { panic!() };
+            match left.included_in(&right, 256, 16) {
+                Inclusion::Included { .. } => {
+                    assert!(expected);
+                    included += 1;
+                }
+                Inclusion::Inconclusive(r) => panic!("{:?}", r),
+                Inclusion::Violated { prefix, period } => {
+                    assert!(!expected && !period.is_empty());
+                    let mut letters = prefix;
+                    letters.extend_from_slice(&period);
+                    letters.extend_from_slice(&period);
+                    assert_eq!(letters[0], 0);
+                    let legal = |r: [u8; 2]| {
+                        for i in 1..letters.len() {
+                            if r[letters[i - 1] as usize] >> letters[i] & 1 == 0 {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    assert!(legal(a) && !legal(b));
+                }
+            }
+        }
+    }
+    assert!(included > 0);
+}

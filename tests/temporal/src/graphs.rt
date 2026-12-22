@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+use crate::net::{Net, complete, graph, net, refuted, relation, verified};
+use stateright::Model;
+use stateright::temporal::{Formula, Graph, Limits, Mode, Reason, Report, Scope, Verdict, verify};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+pub fn exploration() {
+    let m = net(&[0, 0, 2], &[(0, 255), (0, 2), (0, 2), (2, 2), (2, 3)]);
+    let g = graph(&m);
+    assert!(g.initial() == &[0, 1]);
+    assert_eq!(g.stats().edges, 5);
+    assert_eq!(g.edges(0)[0].index, Some(1));
+    assert!(g.terminal(2));
+    assert_eq!(g.stats().depth, 1);
+    for (l, r) in [
+        (Limits { depth: Some(0), ..Limits::none() }, Reason::Depth),
+        (Limits { states: Some(1), ..Limits::none() }, Reason::States),
+        (Limits { bytes: Some(0), ..Limits::none() }, Reason::Memory),
+        (Limits { edges: Some(1), ..Limits::none() }, Reason::Edges),
+        // A row that is over the limit of edges is refused before its states are counted.
+        (Limits { edges: Some(1), states: Some(2), ..Limits::none() }, Reason::Edges),
+    ] {
+        assert_eq!(Graph::explore(&m, Mode::Terminal, l).err(), Some(r));
+    }
+}
+
+pub fn eventually() {
+    let cases: Vec<(Vec<u8>, Vec<(u8, u8)>, bool)> = vec![
+        (vec![0], vec![(0, 0)], false),
+        (vec![0], vec![(0, 2), (2, 0), (2, 1), (1, 0)], false),
+        (vec![0], vec![(0, 1), (0, 2), (1, 3), (2, 3)], false),
+        (vec![0], vec![(0, 2), (0, 3), (2, 1), (3, 1), (1, 4), (4, 4)], true),
+        (vec![0, 1], vec![], false),
+        (vec![1], vec![], true),
+        (vec![0], vec![(0, 1), (2, 2)], true),
+    ];
+    for (init, edges, ok) in cases {
+        let m = Net(init, edges, None);
+        assert_eq!(verified(&graph(&m).properties()[0].1), ok);
+    }
+    let m = net(&[0], &[(0, 1)]);
+    assert!(!verified(&complete(&m, Mode::Tlc).properties()[0].1));
+}
+
+pub fn replay() {
+    let m = net(&[0], &[(0, 255), (0, 2), (2, 3), (3, 2)]);
+    let g = graph(&m);
+    let mut t = refuted(g.eventually(|s| *s == 1));
+    assert!(g.replay(&t));
+    assert_eq!(t.prefix.len(), 1);
+    assert_eq!(t.cycle.len(), 2);
+    assert_eq!(
+        g.display(&t).unwrap(),
+        "#0 0\n#0 --action--> #1 2\nRepeat forever\n#1 --action--> #2 3\n#2 --action--> #1 2".to_string()
+    );
+    t.cycle.pop();
+    assert!(!g.replay(&t) && g.display(&t).is_none());
+    t.cycle[0].1 = 99;
+    assert!(!g.replay(&t));
+}
+
+fn trivial(m: &Net, limits: Limits) -> Report {
+    verify(m, Mode::Terminal, limits, Scope::Modeled, "true", &Formula::constant(true), &[])
+}
+
+pub fn incomplete() {
+    let m = net(&[0], &[(0, 1)]);
+    for (l, r) in [
+        (Limits { deadline: Some(Instant::now()), ..Limits::none() }, Reason::Timeout),
+        (Limits { cancel: Some(Arc::new(AtomicBool::new(true))), ..Limits::none() }, Reason::Cancelled),
+        (Limits { product_nodes: Some(0), ..Limits::none() }, Reason::Product),
+        (Limits { depth: Some(0), ..Limits::none() }, Reason::Depth),
+        (Limits { states: Some(1), ..Limits::none() }, Reason::States),
+        (Limits { bytes: Some(1), ..Limits::none() }, Reason::Memory),
+    ] {
+        assert_eq!(trivial(&m, l).verdict, Verdict::Inconclusive(r));
+    }
+    let done = trivial(&m, Limits::none());
+    assert_eq!(done.verdict, Verdict::Verified);
+    assert_eq!(done.complete_graph.unwrap().states, 2);
+    let bounded = Net(vec![0], vec![(0, 1)], Some(1));
+    assert_eq!(trivial(&bounded, Limits::none()).verdict, Verdict::Inconclusive(Reason::Boundary));
+    let empty = trivial(&net(&[], &[]), Limits::none());
+    assert!(matches!(empty.verdict, Verdict::Inconclusive(Reason::Invalid(_))));
+    let g = graph(&m);
+    let mut p = Formula::constant(true);
+    for _ in 0..260 {
+        p = p.next();
+    }
+    assert!(matches!(g.check(&p, &[]), Verdict::Inconclusive(Reason::Unsupported(_))));
+    assert!(matches!(g.deadlocks(|_| false), Verdict::Violated(_)));
+    assert!(matches!(g.reach(|_| false), Verdict::Unreachable));
+    assert!(matches!(g.step_invariant(|_, _, _| false), Verdict::Violated(_)));
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Bad(u8);
+
+impl Hash for Bad {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u8(0);
+    }
+}
+
+struct Line;
+
+impl Model for Line {
+    type State = Bad;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<Bad> {
+        vec![Bad(0)]
+    }
+
+    fn actions(&self, s: &Bad, out: &mut Vec<()>) {
+        if s.0 < 100 {
+            out.push(());
+        }
+    }
+
+    fn next_state(&self, s: &Bad, _: ()) -> Option<Bad> {
+        Some(Bad(s.0 + 1))
+    }
+}
+
+pub fn collisions() {
+    let Ok(g) = Graph::explore(&Line, Mode::Terminal, Limits::none()) else {
+        panic!("no graph");
+    };
+    assert_eq!(g.stats().states, 101);
+    assert_eq!(g.eventually(|s| s.0 == 100), Verdict::Verified);
+}
+
+pub fn parallel() {
+    let mut roots = Vec::new();
+    let mut edges = Vec::new();
+    for x in 0..200u8 {
+        roots.push(x);
+        for to in [0, x, 201] {
+            edges.push((x, to));
+        }
+    }
+    let m = Net(roots, edges, None);
+    let a = complete(&m, Mode::Tlc);
+    let Ok(b) = Graph::parallel(&m, Mode::Tlc, Limits::none(), 3) else {
+        panic!("no graph");
+    };
+    assert_eq!(a.stats(), b.stats());
+    assert!(a.states() == b.states());
+    for i in 0..a.stats().states {
+        assert_eq!(a.edges(i).len(), b.edges(i).len());
+        for k in 0..a.edges(i).len() {
+            let (x, y) = (&a.edges(i)[k], &b.edges(i)[k]);
+            assert!((x.to, x.index, x.action) == (y.to, y.index, y.action));
+        }
+    }
+    let limits = Limits { edges: Some(300), ..Limits::none() };
+    assert_eq!(Graph::parallel(&m, Mode::Tlc, limits, 3).err(), Some(Reason::Edges));
+}
+
+pub fn exhaustive_three_state_eventuality() {
+    // The least fixed point of `p || (some successor && every successor in X)`.
+    for bits in 0..512 {
+        let edges = relation(bits);
+        for roots in 1..8u8 {
+            let mut init = Vec::new();
+            for s in 0..3 {
+                if roots >> s & 1 == 1 {
+                    init.push(s);
+                }
+            }
+            let m = Net(init, edges.clone(), None);
+            let g = graph(&m);
+            for p in 0..8u8 {
+                let mut good = p;
+                for _ in 0..3 {
+                    for s in 0..3 {
+                        let mut succ = 0u8;
+                        for &(x, y) in &edges {
+                            if x == s {
+                                succ |= 1 << y;
+                            }
+                        }
+                        if succ != 0 && succ & !good == 0 {
+                            good |= 1 << s;
+                        }
+                    }
+                }
+                let result = g.eventually(|s| p >> *s & 1 == 1);
+                assert_eq!(verified(&result), roots & !good == 0);
+                if let Verdict::Violated(t) = result {
+                    assert!(g.replay(&t));
+                    for &(s, _) in t.prefix.iter().chain(&t.cycle) {
+                        assert_eq!(p >> g.states()[s] & 1, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn partial_graph_does_not_justify_a_pass() {
+    // Even an initial state that is known to fail doesn't count before the graph is complete.
+    let m = net(&[0], &[(0, 2), (2, 3)]);
+    let v = verify(
+        &m,
+        Mode::Terminal,
+        Limits { states: Some(1), ..Limits::none() },
+        Scope::Modeled,
+        "bad at root",
+        &Formula::state("nonzero", |s: &u8| *s != 0).always(),
+        &[],
+    );
+    assert_eq!(v.verdict, Verdict::Inconclusive(Reason::States));
+    assert!(v.complete_graph.is_none());
+    let g = graph(&m);
+    let t = refuted(g.invariant(|s| *s != 0));
+    assert!(t.prefix.is_empty() && g.replay(&t));
+}
+
+pub fn ranking() {
+    let m = net(&[0], &[(0, 2), (2, 1), (1, 3), (3, 3)]);
+    let g = graph(&m);
+    let Ok(rank) = g.ranking(|s| *s == 1) else {
+        panic!("no ranking");
+    };
+    assert_eq!(rank, vec![Some(1), Some(0), None, None]);
+    assert!(matches!(g.ranking(|_| false), Err(Verdict::Violated(_))));
+    for bits in 0..512 {
+        let m = net(&[0], &relation(bits));
+        let g = graph(&m);
+        for mask in 0..8u8 {
+            let p = |s: &u8| mask >> *s & 1 == 1;
+            match g.ranking(p) {
+                Err(v) => assert!(!verified(&v) && v == g.eventually(p)),
+                Ok(rank) => {
+                    assert!(verified(&g.eventually(p)));
+                    for i in 0..rank.len() {
+                        let Some(r) = rank[i] else {
+                            continue;
+                        };
+                        for e in g.edges(i) {
+                            assert!(p(&g.states()[e.to]) || rank[e.to].unwrap() < r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

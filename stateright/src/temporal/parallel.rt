@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+//! Work that is divided among threads. No result depends on their scheduling.
+
+use super::rows::{Rows, reached};
+use super::streett::{Components, GONE, Lasso, Streett};
+use super::{Graph, Limits, Mode, Reason, Row, Trace, Verdict};
+use crate::Model;
+use std::hash::Hash;
+use std::thread;
+
+/// The least member of each node's strongly connected component.
+///
+/// A component is within or outside each of the sets that a pivot reaches and is reached from. So
+/// two threads find those sets, whose intersection is the pivot's component, and up to three then
+/// decompose the rest.
+fn partition(rows: &Rows, hidden: &[bool], workers: usize, limits: &Limits) -> Result<Vec<u32>, Reason> {
+    if workers == 0 {
+        return Err(Reason::Invalid("zero workers".to_string()));
+    }
+    limits.poll()?;
+    let n = rows.nodes();
+    let mut part = vec![0u32; n];
+    let mut pivot = n;
+    for v in 0..n {
+        if !hidden.is_empty() && hidden[v] {
+            part[v] = GONE;
+        } else if pivot == n {
+            pivot = v;
+        }
+    }
+    let mut labels = vec![GONE; n];
+    if pivot == n {
+        return Ok(labels);
+    }
+    if workers > 1 {
+        let blocked = if hidden.is_empty() { vec![false; n] } else { hidden.to_vec() };
+        let reverse = rows.reversed();
+        let seeds = [pivot as u32];
+        let (ahead, behind) = thread::scope(|scope| {
+            let ahead = scope.spawn(|| reached(rows, &seeds, &blocked, limits));
+            let behind = reached(&reverse, &seeds, &blocked, limits);
+            (ahead.join(), behind)
+        });
+        let Ok(ahead) = ahead else {
+            return Err(Reason::Internal("worker panicked".to_string()));
+        };
+        let (ahead, behind) = (ahead?, behind?);
+        for v in 0..n {
+            if ahead[v] && behind[v] {
+                // No smaller node is active.
+                labels[v] = pivot as u32;
+                part[v] = GONE;
+            } else if part[v] != GONE {
+                part[v] = ahead[v] as u32 + 2 * behind[v] as u32;
+            }
+        }
+    }
+    let count = workers.min(3);
+    let region = &part;
+    let solved = share(count, |worker| {
+        let mut todo = Vec::new();
+        for v in 0..n {
+            if region[v] != GONE && region[v] as usize % count == worker {
+                todo.push(v as u32);
+            }
+        }
+        let mut found: Vec<(u32, u32)> = Vec::with_capacity(todo.len());
+        let mut parts = Components::new(rows, region.clone(), 3);
+        let mut at = 0;
+        while let Some(base) = parts.next(&todo, &mut at, limits)? {
+            let mut least = GONE;
+            for &v in &parts.open[base..] {
+                least = least.min(v);
+            }
+            for &v in &parts.open[base..] {
+                found.push((v, least));
+            }
+            parts.open.truncate(base);
+        }
+        Ok(found)
+    })?;
+    for found in solved {
+        for (v, least) in found {
+            labels[v as usize] = least;
+        }
+    }
+    limits.poll()?;
+    Ok(labels)
+}
+
+/// Runs `work` for each number below `count` on a thread of its own, and returns the results in order.
+fn share<T: Send>(count: usize, work: impl Fn(usize) -> Result<T, Reason> + Sync) -> Result<Vec<T>, Reason> {
+    if count == 1 {
+        return Ok(vec![work(0)?]);
+    }
+    let work = &work;
+    let joined = thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for i in 0..count {
+            jobs.push(scope.spawn(move || work(i)));
+        }
+        let mut joined = Vec::new();
+        for job in jobs {
+            joined.push(job.join());
+        }
+        joined
+    });
+    let mut out = Vec::new();
+    for one in joined {
+        match one {
+            Ok(one) => out.push(one?),
+            Err(_) => return Err(Reason::Internal("worker panicked".to_string())),
+        }
+    }
+    Ok(out)
+}
+
+impl Streett {
+    /// An accepting run, if there is one. With several workers, the first of them that finds one
+    /// wins, however fast the others are.
+    pub fn find_parallel(&self, workers: usize, limits: &Limits) -> Result<Option<Lasso>, Reason> {
+        if workers == 1 {
+            return self.find(limits);
+        }
+        let labels = partition(&self.rows, &self.hidden, workers, limits)?;
+        let mut jobs: Vec<Vec<u32>> = Vec::new();
+        let mut job_of = vec![GONE; self.nodes()];
+        let mut turn = 0;
+        for v in 0..self.nodes() {
+            let least = labels[v];
+            if least == GONE {
+                continue;
+            }
+            // Each node of a cyclic component has an edge within it.
+            let mut cyclic = false;
+            for &w in self.rows.row(v) {
+                cyclic = cyclic || labels[w as usize] == least;
+            }
+            if !cyclic {
+                continue;
+            }
+            if least as usize == v {
+                if turn == jobs.len() {
+                    jobs.push(Vec::new());
+                }
+                job_of[v] = turn as u32;
+                turn = (turn + 1) % workers;
+            }
+            jobs[job_of[least as usize] as usize].push(v as u32);
+        }
+        if jobs.is_empty() {
+            return Ok(None);
+        }
+        let found = share(jobs.len(), |i| {
+            let parts = Components::new(&self.rows, labels.clone(), self.nodes() as u32);
+            self.search(parts, jobs[i].clone(), None, limits)
+        })?;
+        for one in found {
+            if let Some(one) = one {
+                return Ok(Some(self.lasso(&one, limits)?));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// The least state of each state's strongly connected component.
+    pub fn components(&self, workers: usize) -> Result<Vec<usize>, Reason> {
+        let mut out = Vec::with_capacity(self.states.len());
+        for least in partition(&self.rows()?, &[], workers, &self.limits)? {
+            out.push(least as usize);
+        }
+        Ok(out)
+    }
+
+    /// Every path reaches `p`, without fairness, by a parallel search for a cycle that avoids it.
+    /// It needs more memory than [`eventually`](Self::eventually).
+    pub fn parallel_eventually(&self, workers: usize, p: impl Fn(&M::State) -> bool) -> Verdict {
+        match self.avoiding(workers, &p) {
+            Ok(Some(t)) => Verdict::Violated(t),
+            Ok(None) => Verdict::Verified,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn avoiding(&self, workers: usize, p: &impl Fn(&M::State) -> bool) -> Result<Option<Trace>, Reason> {
+        let mut g = self.classes(&[])?;
+        g.restrict(&self.truth(p)?, &self.limits)?;
+        match g.find_parallel(workers, &self.limits)? {
+            Some(l) => Ok(Some(self.lift(&g, l))),
+            None => Ok(None),
+        }
+    }
+
+    /// Answers independent queries in order. Each has its own product limits, and has to build its
+    /// formulas itself, since those can't cross threads.
+    pub fn batch<Q>(&self, workers: usize, queries: &[Q]) -> Result<Vec<Verdict>, Reason>
+    where
+        Q: Fn(&Self) -> Verdict + Sync,
+        M: Sync,
+        M::State: Sync,
+        M::Action: Sync,
+    {
+        if workers == 0 {
+            return Err(Reason::Invalid("zero workers".to_string()));
+        }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let size = queries.len().div_ceil(workers);
+        let parts = share(queries.len().div_ceil(size), |i| {
+            let end = queries.len().min((i + 1) * size);
+            let mut out = Vec::new();
+            for q in &queries[i * size..end] {
+                out.push(q(self));
+            }
+            Ok(out)
+        })?;
+        self.limits.poll()?;
+        let mut out = Vec::new();
+        for mut part in parts {
+            out.append(&mut part);
+        }
+        Ok(out)
+    }
+}
+
+/// States that are expanded together, at most.
+const BATCH: usize = 8192;
+
+impl<'a, M: Model> Graph<'a, M>
+where
+    M: Sync,
+    M::State: Clone + Hash + Eq + Send + Sync,
+    M::Action: Clone + Send,
+{
+    /// Like [`explore`](Graph::explore), and gives the same graph, but expands the states of a
+    /// layer on several threads.
+    pub fn parallel(model: &'a M, mode: Mode, limits: Limits, workers: usize) -> Result<Self, Reason> {
+        if workers == 0 {
+            return Err(Reason::Invalid("zero workers".to_string()));
+        }
+        Graph::build(model, mode, limits, BATCH, |states, limits| {
+            let chunk = states.len().div_ceil(workers).max(64);
+            let parts = share(states.len().div_ceil(chunk), |i| {
+                let mut rows: Vec<Row<M>> = Vec::new();
+                for s in &states[i * chunk..states.len().min((i + 1) * chunk)] {
+                    rows.push(Graph::row(model, s, limits)?);
+                }
+                Ok(rows)
+            })?;
+            let mut rows = Vec::new();
+            for mut part in parts {
+                rows.append(&mut part);
+            }
+            Ok(rows)
+        })
+    }
+}

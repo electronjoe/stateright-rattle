@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+use crate::net::{complete, graph, net, refuted, verified};
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Reason, Trace, Verdict};
+
+pub fn fairness() {
+    let m = net(&[0], &[(0, 2), (2, 0), (0, 1), (2, 255)]);
+    let g = graph(&m);
+    let hit = |s: &u8| *s == 1;
+    let deliver = |_: &u8, a: &u8, _: &u8| *a == 1;
+    assert!(!verified(&g.fair_eventually(hit, &[Fairness::weak("deliver", deliver)])));
+    assert_eq!(g.fair_eventually(hit, &[Fairness::strong("deliver", deliver)]), Verdict::Verified);
+    let impossible = [Fairness::weak("impossible", |_: &u8, _: &u8, _: &u8| false).enabled(|_| true)];
+    assert_eq!(g.fair_eventually(hit, &impossible), Verdict::Inconclusive(Reason::NoFairBehavior));
+    let m = net(&[0], &[(0, 2), (2, 0), (0, 1), (2, 2)]);
+    let g = graph(&m);
+    let fs = [
+        Fairness::strong("deliver", deliver),
+        Fairness::weak("idle", |s: &u8, _: &u8, t: &u8| s == t),
+    ];
+    let t = refuted(g.fair_eventually(hit, &fs));
+    assert!(g.replay(&t) && g.fair(&t, &fs));
+    for &(i, _) in &t.cycle {
+        assert_eq!(g.states()[i], 2);
+    }
+}
+
+pub fn ltl() {
+    let m = net(&[0], &[(0, 1), (1, 0)]);
+    let g = graph(&m);
+    let p: Formula<u8, u8> = Formula::state("zero", |s: &u8| *s == 0);
+    let q = !p.clone();
+    let a = Formula::step("to1", |_: &u8, a: Option<&u8>, _: &u8| a == Some(&1));
+    for f in [
+        p.clone().until(q.clone()),
+        q.clone().next(),
+        p.clone().leads_to(q.clone()),
+        p.clone().eventually().always(),
+        a.eventually().always(),
+        q.clone().release(q.clone().or(p.clone())),
+        p.clone().weak_until(q.clone()),
+        Formula::all(vec![p.clone(), q.clone().next(), p.clone().next().next()]),
+        Formula::any(vec![q.clone(), p.clone(), q.clone()]),
+        Formula::all(Vec::new()),
+    ] {
+        assert_eq!(g.check(&f, &[]), Verdict::Verified);
+    }
+    for f in [
+        p.clone().always().eventually(),
+        q.clone().until(p.clone().next()),
+        q.clone().release(p.clone()),
+        p.clone().next(),
+        Formula::constant(false),
+        Formula::any(Vec::new()),
+    ] {
+        let t = refuted(g.check(&f, &[]));
+        assert!(g.replay(&t));
+        assert_eq!(g.holds(&t, &f), Some(false));
+    }
+    let finite = Trace { start: 0, prefix: vec![(0, 0)], cycle: Vec::new() };
+    assert_eq!(g.holds(&finite, &p), None);
+}
+
+/// `f || f` 100 times over has 2^100 paths but only 101 formulas.
+pub fn shared_formulas_stay_cheap() {
+    let m = net(&[0], &[(0, 1)]);
+    let g = complete(&m, Mode::Tlc);
+    let mut f: Formula<u8, u8> = Formula::state("one", |s: &u8| *s == 1).eventually();
+    for _ in 0..100 {
+        f = f.clone().or(f);
+    }
+    let t = refuted(g.check(&f, &[]));
+    assert!(g.replay(&t));
+    let move_on = Fairness::weak("move", |_: &u8, _: &u8, _: &u8| true);
+    assert_eq!(g.check(&f, &[move_on]), Verdict::Verified);
+}
+
+/// One letter has 2^40 expansions here, which a limit has to stop.
+pub fn huge_expansions_stop_at_a_limit() {
+    let m = net(&[0], &[(0, 0)]);
+    let mut f: Formula<u8, u8> = Formula::constant(false);
+    for _ in 0..40 {
+        let x: Formula<u8, u8> = Formula::constant(true).next();
+        let y: Formula<u8, u8> = Formula::constant(true).next();
+        f = f.or(x.and(y));
+    }
+    for limits in [
+        Limits { product_nodes: Some(100), ..Limits::none() },
+        Limits { product_edges: Some(100), ..Limits::none() },
+    ] {
+        let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else {
+            panic!("no graph");
+        };
+        assert_eq!(g.check(&f, &[]), Verdict::Inconclusive(Reason::Product));
+    }
+}

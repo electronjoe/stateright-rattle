@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+use crate::net::refuted;
+use stateright::Model;
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Reason, Symmetry, Verdict};
+
+type State = [bool; 4];
+
+struct Replicas {
+    block_zero: bool,
+    exclude_zero: bool,
+}
+
+const PLAIN: Replicas = Replicas { block_zero: false, exclude_zero: false };
+
+impl Model for Replicas {
+    type State = State;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<State> {
+        vec![[false; 4]]
+    }
+
+    fn actions(&self, _: &State, out: &mut Vec<usize>) {
+        for i in self.block_zero as usize..4 {
+            out.push(i);
+        }
+    }
+
+    fn next_state(&self, s: &State, i: usize) -> Option<State> {
+        let mut t = *s;
+        t[i] = true;
+        if s[i] { None } else { Some(t) }
+    }
+
+    fn within_boundary(&self, s: &State) -> bool {
+        !self.exclude_zero || !s[0]
+    }
+}
+
+fn canonical(s: &State) -> State {
+    let mut t = *s;
+    t.sort_unstable();
+    t
+}
+
+fn done(s: &State) -> bool {
+    *s == [true; 4]
+}
+
+fn explored<M: Model>(m: &M, mode: Mode) -> Graph<'_, M>
+where
+    M::State: Clone + std::hash::Hash + Eq,
+    M::Action: Clone,
+{
+    match Graph::explore(m, mode, Limits::none()) {
+        Ok(g) => g,
+        Err(r) => panic!("no graph: {:?}", r),
+    }
+}
+
+pub fn audited_replica_quotient_preserves_queries_under_both_modes() {
+    let m = PLAIN;
+    let symmetry = Symmetry::new(&m, canonical);
+    for mode in [Mode::Terminal, Mode::Tlc] {
+        let g = explored(&m, mode);
+        let q = symmetry.audit(mode, Limits::none(), done, |_: &State, a: Option<&usize>, _: &State| a.is_some());
+        let q = match q {
+            Ok(q) => q,
+            Err(r) => panic!("{:?}", r),
+        };
+        assert_eq!((g.stats().states, q.stats().states), (16, 5));
+        let mut edges = 0;
+        for e in q.edges(0) {
+            edges += (e.to == 1) as usize;
+        }
+        assert_eq!(edges, 4);
+        let eventually = Formula::state("done", done).eventually();
+        let fair = [Fairness::weak("any write", |_: &State, _: &usize, _: &State| true)];
+        assert_eq!(q.check(&eventually, &fair), Verdict::Verified);
+        assert_eq!(g.check(&eventually, &fair), Verdict::Verified);
+        assert_eq!(q.always_reachable(done), g.always_reachable(done));
+        let Verdict::Witness(t) = q.reach(done) else {
+            panic!("expected a complete trace");
+        };
+        assert_eq!(t.prefix.len(), 4);
+        assert!(q.replay(&t));
+        if mode == Mode::Tlc {
+            assert!(q.replay(&refuted(q.check(&eventually, &[]))));
+        }
+    }
+}
+
+fn invalid<M: Model>(r: Result<Graph<'_, M>, Reason>) -> bool {
+    matches!(r, Err(Reason::Invalid(_)))
+}
+
+pub fn audit_rejects_asymmetric_state_action_and_transition() {
+    let m = PLAIN;
+    let q = Symmetry::new(&m, canonical);
+    let none = Limits::none;
+    let blind = |_: &State, _: Option<&usize>, _: &State| ();
+    assert!(invalid(q.audit(Mode::Terminal, none(), |s: &State| s[0], blind)));
+    // A fairness class for writes to replica 0 alone isn't preserved.
+    let first = |_: &State, a: Option<&usize>, _: &State| a == Some(&0);
+    assert!(invalid(q.audit(Mode::Tlc, none(), done, first)));
+    // Nor is this one, which names no replica, but reads a slot that sorting may move.
+    let moved = |_: &State, a: Option<&usize>, t: &State| match a {
+        Some(i) => t[*i],
+        None => false,
+    };
+    assert!(invalid(q.audit(Mode::Terminal, none(), done, moved)));
+    let broken = Replicas { block_zero: true, exclude_zero: false };
+    let descending = |s: &State| {
+        let mut t = canonical(s);
+        t.reverse();
+        t
+    };
+    assert!(invalid(Symmetry::new(&broken, descending).audit(Mode::Terminal, none(), |_: &State| (), blind)));
+}
+
+pub fn bounds_and_rejected_states_are_never_hidden() {
+    let m = PLAIN;
+    let limited = Limits { states: Some(5), ..Limits::none() };
+    let q = Symmetry::new(&m, canonical);
+    assert!(Graph::explore(&q, Mode::Terminal, limited.clone()).is_ok());
+    let blind = |_: &State, _: Option<&usize>, _: &State| ();
+    assert!(matches!(q.audit(Mode::Terminal, limited, done, blind), Err(Reason::States)));
+    let flipped = Symmetry::new(&m, |s: &State| [!s[0], !s[1], !s[2], !s[3]]);
+    assert!(matches!(Graph::explore(&flipped, Mode::Terminal, Limits::none()), Err(Reason::Boundary)));
+    let bounded = Replicas { block_zero: false, exclude_zero: true };
+    let q = Symmetry::new(&bounded, canonical);
+    assert!(matches!(Graph::explore(&q, Mode::Terminal, Limits::none()), Err(Reason::Boundary)));
+}
+
+/// Two values may reach seven interchangeable replicas in any order. Each slot is a set of values.
+struct Writes;
+
+impl Model for Writes {
+    type State = [u8; 7];
+    type Action = (usize, u8);
+
+    fn init_states(&self) -> Vec<[u8; 7]> {
+        vec![[0; 7]]
+    }
+
+    fn actions(&self, s: &[u8; 7], out: &mut Vec<(usize, u8)>) {
+        for i in 0..7 {
+            for bit in [1, 2] {
+                if s[i] & bit == 0 {
+                    out.push((i, bit));
+                }
+            }
+        }
+    }
+
+    fn next_state(&self, s: &[u8; 7], a: (usize, u8)) -> Option<[u8; 7]> {
+        let mut t = *s;
+        t[a.0] |= a.1;
+        Some(t)
+    }
+}
+
+pub fn two_overlapping_writes_fit_below_ten_thousand_states() {
+    let m = Writes;
+    let q = Symmetry::new(&m, |s: &[u8; 7]| {
+        let mut t = *s;
+        t.sort_unstable();
+        t
+    });
+    let cap = Limits { states: Some(10_000), ..Limits::none() };
+    let done = |s: &[u8; 7]| *s == [3; 7];
+    let g = explored(&m, Mode::Terminal);
+    assert_eq!(g.stats().states, 16_384);
+    assert_eq!(g.always_reachable(done), Verdict::Verified);
+    drop(g);
+    assert!(matches!(Graph::explore(&m, Mode::Terminal, cap.clone()), Err(Reason::States)));
+    let bit = |_: &[u8; 7], a: Option<&(usize, u8)>, _: &[u8; 7]| match a {
+        Some(a) => Some(a.1),
+        None => None,
+    };
+    let Ok(audited) = q.audit(Mode::Terminal, Limits::none(), done, bit) else {
+        panic!("refused");
+    };
+    let Ok(reduced) = Graph::explore(&q, Mode::Terminal, cap) else {
+        panic!("no graph");
+    };
+    assert_eq!(reduced.stats(), audited.stats());
+    assert_eq!(reduced.stats().states, 120);
+    assert_eq!(reduced.always_reachable(done), Verdict::Verified);
+}

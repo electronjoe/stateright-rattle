@@ -1,0 +1,385 @@
+#![dialect(Rust)]
+//! LTL by a generalized Büchi tableau with acceptance on its edges, built only where it is
+//! reachable. After Gerth, Peled, Vardi and Wolper, "Simple on-the-fly automatic verification of
+//! linear temporal logic" (1995).
+
+use super::ltl::{Expr, Formula, Test};
+use super::rows::{Ids, Rows, has, pair, put, unpair, words_for};
+use super::streett::{Certificate, Lasso, Streett};
+use super::{Fairness, Graph, Hop, Limits, Reason, Trace, Verdict, over};
+use crate::Model;
+use std::collections::HashMap;
+
+/// A formula in negation normal form. Operands are indices of earlier nodes.
+#[derive(Clone, Copy)]
+enum Node {
+    Constant(bool),
+    /// An atom, or its negation.
+    Literal(usize, bool),
+    Both(usize, usize),
+    Either(usize, usize),
+    Next(usize),
+    /// The last number counts the untils.
+    Until(usize, usize, usize),
+    Release(usize, usize),
+}
+
+const DEEPEST: usize = 256;
+
+pub(super) struct Tableau<'f, S, A> {
+    nodes: Vec<Node>,
+    /// By address and sign, so that each shared subformula is one obligation.
+    known: HashMap<(usize, bool), usize>,
+    atoms: Vec<&'f Test<S, A>>,
+    atom_ids: HashMap<usize, usize>,
+    untils: usize,
+    root: usize,
+}
+
+impl<'f, S, A> Tableau<'f, S, A> {
+    /// Accepts the runs that violate `p`.
+    pub fn negated(p: &'f Formula<S, A>) -> Result<Tableau<'f, S, A>, Reason> {
+        let mut t = Tableau {
+            nodes: Vec::new(),
+            known: HashMap::new(),
+            atoms: Vec::new(),
+            atom_ids: HashMap::new(),
+            untils: 0,
+            root: 0,
+        };
+        t.root = t.normal(p, true, 0)?;
+        Ok(t)
+    }
+
+    fn normal(&mut self, f: &'f Formula<S, A>, negated: bool, depth: usize) -> Result<usize, Reason> {
+        if depth > DEEPEST {
+            return Err(Reason::Unsupported("formula depth exceeds 256".to_string()));
+        }
+        let key = (f.address(), negated);
+        if let Some(i) = self.known.get(&key) {
+            return Ok(*i);
+        }
+        let node = match &*f.0 {
+            Expr::Constant(v) => Node::Constant(*v != negated),
+            Expr::Atom(_, test) => {
+                let next = self.atoms.len();
+                let atom = *self.atom_ids.entry(f.address()).or_insert(next);
+                if atom == next {
+                    self.atoms.push(&**test);
+                }
+                Node::Literal(atom, negated)
+            }
+            Expr::Not(a) => return self.normal(a, !negated, depth + 1),
+            Expr::Next(a) => Node::Next(self.normal(a, negated, depth + 1)?),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let (l, r) = (self.normal(a, negated, depth + 1)?, self.normal(b, negated, depth + 1)?);
+                if matches!(&*f.0, Expr::And(_, _)) != negated { Node::Both(l, r) } else { Node::Either(l, r) }
+            }
+            Expr::Until(a, b) | Expr::Release(a, b) => {
+                let (l, r) = (self.normal(a, negated, depth + 1)?, self.normal(b, negated, depth + 1)?);
+                if matches!(&*f.0, Expr::Until(_, _)) != negated {
+                    self.untils += 1;
+                    Node::Until(l, r, self.untils - 1)
+                } else {
+                    Node::Release(l, r)
+                }
+            }
+        };
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        self.known.insert(key, id);
+        Ok(id)
+    }
+
+    /// Emits all ways to meet the obligations with a letter: what each leaves to the next step, and
+    /// which untils it doesn't put off.
+    fn expand(
+        &self,
+        obligations: &[usize],
+        letter: &[u64],
+        limits: &Limits,
+        mut emit: impl FnMut(Vec<usize>, &[bool]) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        let mut work = vec![Branch {
+            todo: obligations.to_vec(),
+            seen: vec![false; self.nodes.len()],
+            next: Vec::new(),
+            met: vec![true; self.untils],
+        }];
+        while let Some(mut b) = work.pop() {
+            limits.poll()?;
+            let mut consistent = true;
+            while let Some(i) = b.todo.pop() {
+                if b.seen[i] {
+                    continue;
+                }
+                b.seen[i] = true;
+                match self.nodes[i] {
+                    Node::Constant(v) => consistent = v,
+                    Node::Literal(atom, negated) => consistent = has(letter, atom) != negated,
+                    Node::Both(l, r) => {
+                        b.todo.push(l);
+                        b.todo.push(r);
+                    }
+                    Node::Either(l, r) => {
+                        let mut other = b.clone();
+                        other.todo.push(r);
+                        work.push(other);
+                        b.todo.push(l);
+                    }
+                    Node::Next(a) => b.next.push(a),
+                    Node::Until(l, r, u) => {
+                        let mut later = b.clone();
+                        later.todo.push(l);
+                        later.next.push(i);
+                        later.met[u] = false;
+                        work.push(later);
+                        b.todo.push(r);
+                    }
+                    Node::Release(l, r) => {
+                        b.todo.push(r);
+                        let mut later = b.clone();
+                        later.next.push(i);
+                        work.push(later);
+                        b.todo.push(l);
+                    }
+                }
+                if !consistent {
+                    break;
+                }
+            }
+            if consistent {
+                b.next.sort_unstable();
+                b.next.dedup();
+                emit(b.next, &b.met)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Branch {
+    todo: Vec<usize>,
+    seen: Vec<bool>,
+    next: Vec<usize>,
+    met: Vec<bool>,
+}
+
+/// The product of a graph and a tableau. The first nodes are those of the seeds.
+pub(super) struct Product {
+    pub graph: Streett,
+    /// A state and a set of obligations.
+    nodes: Vec<u64>,
+    /// By edge, the slot of the graph's edge below it.
+    slot: Vec<u32>,
+}
+
+impl Product {
+    pub fn trace(&self, l: Lasso) -> Trace {
+        let mut prefix: Vec<Hop> = Vec::new();
+        for (v, e) in l.prefix {
+            prefix.push((unpair(self.nodes[v as usize]).0, self.slot[e] as usize));
+        }
+        let mut cycle: Vec<Hop> = Vec::new();
+        for (v, e) in l.cycle {
+            cycle.push((unpair(self.nodes[v as usize]).0, self.slot[e] as usize));
+        }
+        let start = if prefix.is_empty() { cycle[0].0 } else { prefix[0].0 };
+        Trace { start, prefix, cycle }
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// The runs from `seeds` that violate the tableau's formula and meet the classes of `base`.
+    /// `atom` gives an atom's value on an edge.
+    pub(super) fn product<S, A>(
+        &self,
+        tableau: &Tableau<'_, S, A>,
+        base: &Streett,
+        seeds: &[u32],
+        atom: impl Fn(&Test<S, A>, usize, usize) -> bool,
+    ) -> Result<Product, Reason> {
+        let limits = &self.limits;
+        // The value of all atoms on each edge. Equal ones share a number.
+        let width = words_for(tableau.atoms.len());
+        let mut letters: Vec<Vec<u64>> = Vec::new();
+        let mut letter_ids: HashMap<Vec<u64>, usize> = HashMap::new();
+        let mut letter_of: Vec<u32> = Vec::with_capacity(base.rows.target.len());
+        let mut bits = vec![0u64; width];
+        for s in 0..self.out.len() {
+            limits.poll()?;
+            for k in 0..self.out[s].len() {
+                for i in 0..tableau.atoms.len() {
+                    put(&mut bits, i, atom(tableau.atoms[i], s, k));
+                }
+                let id = match letter_ids.get(&bits) {
+                    Some(id) => *id,
+                    None => {
+                        letter_ids.insert(bits.clone(), letters.len());
+                        letters.push(bits.clone());
+                        letters.len() - 1
+                    }
+                };
+                letter_of.push(id as u32);
+            }
+        }
+
+        let user = base.strong.len();
+        let mut strong = base.strong.clone();
+        for _ in 0..tableau.untils {
+            strong.push(false);
+        }
+        let words = words_for(strong.len());
+        // An until asks for a step that doesn't put it off, from every node.
+        let mut asked = vec![0u64; words];
+        for j in user..strong.len() {
+            put(&mut asked, j, true);
+        }
+
+        let mut sets: Vec<Vec<usize>> = vec![vec![tableau.root]];
+        let mut set_ids: HashMap<Vec<usize>, usize> = HashMap::new();
+        set_ids.insert(vec![tableau.root], 0);
+        // Expansions by set and letter: ranges of `moves`, which hold a set, and of `met`.
+        let mut expanded = Ids::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut moves: Vec<usize> = Vec::new();
+        let mut met: Vec<u64> = Vec::new();
+
+        let mut ids = Ids::new();
+        let mut roots = Vec::new();
+        for &s in seeds {
+            roots.push(ids.id(pair(s as usize, 0), limits.product_nodes)? as u32);
+        }
+        let mut rows = Rows::new();
+        let mut enabled = Vec::new();
+        let mut taken = Vec::new();
+        let mut slot = Vec::new();
+        let mut v = 0;
+        while v < ids.keys.len() {
+            limits.poll()?;
+            let (s, set) = unpair(ids.keys[v]);
+            for i in 0..words {
+                let from = if i < base.words { base.enabled[s * base.words + i] } else { 0 };
+                enabled.push(from | asked[i]);
+            }
+            let first = base.rows.start[s];
+            for e in first..base.rows.start[s + 1] {
+                let letter = letter_of[e] as usize;
+                let key = expanded.id(pair(set, letter), None)?;
+                if key == ranges.len() {
+                    let begin = moves.len();
+                    let obligations = sets[set].clone();
+                    tableau.expand(&obligations, &letters[letter], limits, |next, done| {
+                        // Each move becomes an edge and each set a node, so this stops a huge
+                        // expansion only if the product is over its limit in any case.
+                        if over(limits.product_edges, rows.target.len() + moves.len() - begin) {
+                            return Err(Reason::Product);
+                        }
+                        let id = match set_ids.get(&next) {
+                            Some(id) => *id,
+                            None => {
+                                if over(limits.product_nodes, sets.len()) {
+                                    return Err(Reason::Product);
+                                }
+                                set_ids.insert(next.clone(), sets.len());
+                                sets.push(next);
+                                sets.len() - 1
+                            }
+                        };
+                        moves.push(id);
+                        let at = met.len();
+                        met.resize(at + words, 0);
+                        for u in 0..done.len() {
+                            put(&mut met[at..], user + u, done[u]);
+                        }
+                        Ok(())
+                    })?;
+                    ranges.push((begin, moves.len()));
+                }
+                let (begin, end) = ranges[key];
+                let to = base.rows.target[e] as usize;
+                for m in begin..end {
+                    if over(limits.product_edges, rows.target.len()) {
+                        return Err(Reason::Product);
+                    }
+                    rows.target.push(ids.id(pair(to, moves[m]), limits.product_nodes)? as u32);
+                    slot.push((e - first) as u32);
+                    for i in 0..words {
+                        let from = if i < base.words { base.taken[e * base.words + i] } else { 0 };
+                        taken.push(from | met[m * words + i]);
+                    }
+                }
+            }
+            rows.close();
+            v += 1;
+        }
+        let graph = Streett { roots, rows, strong, words, enabled, taken, hidden: Vec::new() };
+        Ok(Product { graph, nodes: ids.keys, slot })
+    }
+
+    /// Whether every infinite run that meets the assumptions satisfies the formula. It is
+    /// inconclusive if no run meets them.
+    pub fn check(&self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>]) -> Verdict {
+        self.check_parallel(p, fs, 1)
+    }
+
+    /// Like [`check`](Self::check), but divides the cyclic components among threads.
+    pub fn check_parallel(
+        &self,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+        workers: usize,
+    ) -> Verdict {
+        match self.refute(p, fs, workers) {
+            Ok((v, _)) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    /// Like [`check`](Self::check). A verified formula comes with its product, and the reason why
+    /// no run of that is accepted.
+    pub fn check_certified(
+        &self,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<(Verdict, Option<(Streett, Certificate)>), Reason> {
+        let (verdict, product) = self.refute(p, fs, 1)?;
+        if verdict != Verdict::Verified {
+            return Ok((verdict, None));
+        }
+        match product.graph.certificate(&self.limits)? {
+            Some(c) => Ok((verdict, Some((product.graph, c)))),
+            None => Err(Reason::Internal("the search missed a run".to_string())),
+        }
+    }
+
+    fn refute(
+        &self,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+        workers: usize,
+    ) -> Result<(Verdict, Product), Reason> {
+        if workers == 0 {
+            return Err(Reason::Invalid("zero workers".to_string()));
+        }
+        let tableau = Tableau::negated(p)?;
+        let base = self.classes(fs)?;
+        if !fs.is_empty() && base.find_parallel(workers, &self.limits)?.is_none() {
+            return Err(Reason::NoFairBehavior);
+        }
+        let product = self.product(&tableau, &base, &base.roots, |test, s, k| {
+            let e = &self.out[s][k];
+            test(&self.states[s], e.action.as_ref(), &self.states[e.to])
+        })?;
+        drop(base);
+        let Some(lasso) = product.graph.find_parallel(workers, &self.limits)? else {
+            return Ok((Verdict::Verified, product));
+        };
+        let t = product.trace(lasso);
+        if !self.fair(&t, fs) || self.holds(&t, p) != Some(false) {
+            return Err(Reason::Internal("counterexample failed semantic check".to_string()));
+        }
+        Ok((Verdict::Violated(t), product))
+    }
+}
