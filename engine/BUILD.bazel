@@ -4,6 +4,7 @@ rattle_binary(
     name = "stateright_engine",
     deps = [
         "//backend:sr_engine",
+        "//certify:sr_certify",
         "//json:sr_json",
         "//protocol:sr_protocol",
         "@rattle//library/std",

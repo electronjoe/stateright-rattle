@@ -11,6 +11,8 @@ fn main() {
 fn serve() -> Result<(), String> {
     sr_protocol::deadline()?;
     let request = sr_protocol::decode_request(&sr_protocol::receive()?)?;
-    let report = sr_both::run(&request, sr_protocol::Stdio, &sr_both::Options::from_env())?;
+    let options = sr_both::Options::from_env();
+    let report =
+        sr_certify::run(&request, sr_protocol::Stdio, |r, p| sr_both::run(r, p, &options))?;
     sr_protocol::send(&report)
 }

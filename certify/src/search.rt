@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+//! Finds certificates for the kernel. Mistakes here can't confirm a wrong verdict.
+
+/// The edges backwards, as one array with the range of each state.
+struct Reverse {
+    first: Vec<usize>,
+    from: Vec<usize>,
+}
+
+impl Reverse {
+    fn new(out: &[Vec<usize>]) -> Reverse {
+        let n = out.len();
+        let mut first = vec![0; n + 1];
+        for targets in out {
+            for &t in targets {
+                if t < n {
+                    first[t + 1] += 1;
+                }
+            }
+        }
+        for s in 0..n {
+            first[s + 1] += first[s];
+        }
+        let mut next = first.clone();
+        let mut from = vec![0; first[n]];
+        for s in 0..n {
+            for &t in &out[s] {
+                if t < n {
+                    from[next[t]] = s;
+                    next[t] += 1;
+                }
+            }
+        }
+        Reverse { first, from }
+    }
+
+    fn to(&self, s: usize) -> &[usize] {
+        &self.from[self.first[s]..self.first[s + 1]]
+    }
+}
+
+/// One more than each state's distance to `goal`, or 0 if there is no path.
+pub fn distance(out: &[Vec<usize>], goal: &[bool]) -> Vec<usize> {
+    let back = Reverse::new(out);
+    let mut rank = vec![0; out.len()];
+    let mut queue = Vec::new();
+    for s in 0..out.len() {
+        if goal[s] {
+            rank[s] = 1;
+            queue.push(s);
+        }
+    }
+    let mut i = 0;
+    while i < queue.len() {
+        let t = queue[i];
+        i += 1;
+        for &s in back.to(t) {
+            if rank[s] == 0 {
+                rank[s] = rank[t] + 1;
+                queue.push(s);
+            }
+        }
+    }
+    rank
+}
+
+/// A rank for each state outside `goal` that is higher than those of its successors outside `goal`. States
+/// that can avoid `goal` forever get 0.
+pub fn falling(out: &[Vec<usize>], goal: &[bool]) -> Vec<usize> {
+    let back = Reverse::new(out);
+    let mut left = Vec::with_capacity(out.len());
+    let mut rank = vec![0; out.len()];
+    let mut ready = Vec::new();
+    for s in 0..out.len() {
+        left.push(out[s].len());
+        if goal[s] {
+            ready.push(s);
+        }
+    }
+    // Finished states are taken in the order of their ranks, so the last successor to finish decides.
+    let mut i = 0;
+    while i < ready.len() {
+        let t = ready[i];
+        i += 1;
+        for &s in back.to(t) {
+            left[s] -= 1;
+            if left[s] == 0 && !goal[s] {
+                rank[s] = rank[t] + 1;
+                ready.push(s);
+            }
+        }
+    }
+    rank
+}
+
+/// The states that can be reached from `start`.
+pub fn closure(out: &[Vec<usize>], start: usize) -> Vec<bool> {
+    let mut inside = vec![false; out.len()];
+    if start >= out.len() {
+        return inside;
+    }
+    inside[start] = true;
+    let mut todo = vec![start];
+    while let Some(s) = todo.pop() {
+        for &t in &out[s] {
+            if t < out.len() && !inside[t] {
+                inside[t] = true;
+                todo.push(t);
+            }
+        }
+    }
+    inside
+}

@@ -92,6 +92,8 @@ pub struct Stats {
     pub states: usize,
     pub edges: usize,
     pub depth: usize,
+    /// How many of the verdicts the proved kernel confirmed.
+    pub certified: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,16 +272,21 @@ impl<S: Clone + Eq + Hash> Model<S> {
             queries: plan.queries.clone(),
         };
         request.validate()?;
-        let report = match options.backend {
-            Backend::Tl => sr_engine::run(&request, &mut host)?,
-            Backend::Upstream => sr_upstream::run(&request, &mut host)?,
-            Backend::Both => sr_both::run(&request, &mut host, &options.comparison)?,
-        };
+        // The proved kernel confirms what it can before the report counts.
+        let report = sr_certify::run(&request, &mut host, |r, p| match options.backend {
+            Backend::Tl => sr_engine::run(r, p),
+            Backend::Upstream => sr_upstream::run(r, p),
+            Backend::Both => sr_both::run(r, p, &options.comparison),
+        })?;
         let complete = match report.get("complete") {
             None => None,
             Some(c) => {
-                let stats =
-                    Stats { states: count(c, "states")?, edges: count(c, "edges")?, depth: count(c, "depth")? };
+                let stats = Stats {
+                    states: count(c, "states")?,
+                    edges: count(c, "edges")?,
+                    depth: count(c, "depth")?,
+                    certified: count(c, "certified")?,
+                };
                 if stats.states != host.states.len()
                     || stats.depth >= stats.states
                     || stats.edges < stats.states
