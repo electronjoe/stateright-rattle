@@ -1,0 +1,39 @@
+#![dialect(Rust)]
+//! The original unit tests of `util`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+mod boundaries;
+mod dense;
+mod map;
+mod set;
+mod vector_clock;
+
+pub fn fingerprint<T: Hash>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn main() {
+    boundaries::set_hashing_is_order_independent();
+    boundaries::hashing_preserves_set_boundaries();
+    boundaries::map_hashing_is_order_independent();
+    boundaries::hashing_preserves_map_boundaries();
+    boundaries::hashing_preserves_nested_collection_boundaries();
+    dense::can_construct_and_insert();
+    dense::can_look_up_and_replace();
+    map::different_hash_if_items_differ();
+    map::insertion_order_is_irrelevant();
+    map::can_hash_map_of_maps();
+    set::different_hash_if_items_differ();
+    set::insertion_order_is_irrelevant();
+    set::can_hash_set_of_sets();
+    vector_clock::can_display();
+    vector_clock::can_equate();
+    vector_clock::can_hash();
+    vector_clock::can_increment();
+    vector_clock::can_merge();
+    vector_clock::can_order_partially();
+}

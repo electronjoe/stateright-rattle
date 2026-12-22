@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+//! Port of Stateright's `VectorClock`.
+
+use std::cmp::{Ordering, max};
+use std::fmt::{self, Display, Formatter};
+use std::hash::{Hash, Hasher};
+
+/// A vector clock, which orders events of a distributed system partially by cause. A component
+/// that is missing is zero, so clocks that differ only in zeros at the end are equal.
+#[derive(Clone, Debug, Default)]
+pub struct VectorClock(Vec<u32>);
+
+impl VectorClock {
+    pub fn new() -> Self {
+        VectorClock(Vec::new())
+    }
+
+    fn at(&self, index: usize) -> u32 {
+        if index < self.0.len() { self.0[index] } else { 0 }
+    }
+
+    /// The larger value of each component.
+    pub fn merge_max(a: &VectorClock, b: &VectorClock) -> Self {
+        let mut out = Vec::new();
+        for i in 0..max(a.0.len(), b.0.len()) {
+            out.push(max(a.at(i), b.at(i)));
+        }
+        VectorClock(out)
+    }
+
+    /// This clock with one component raised by one.
+    pub fn incremented(mut self, index: usize) -> Self {
+        while self.0.len() <= index {
+            self.0.push(0);
+        }
+        self.0[index] += 1;
+        self
+    }
+}
+
+impl From<Vec<u32>> for VectorClock {
+    fn from(components: Vec<u32>) -> Self {
+        VectorClock(components)
+    }
+}
+
+impl Display for VectorClock {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("<")?;
+        for c in &self.0 {
+            write!(f, "{}, ", c)?;
+        }
+        f.write_str("...>")
+    }
+}
+
+impl Hash for VectorClock {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut len = self.0.len();
+        while len > 0 && self.0[len - 1] == 0 {
+            len -= 1;
+        }
+        self.0[..len].hash(state);
+    }
+}
+
+impl PartialOrd for VectorClock {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let mut out = Ordering::Equal;
+        for i in 0..max(self.0.len(), other.0.len()) {
+            let here = self.at(i).cmp(&other.at(i));
+            if out == Ordering::Equal {
+                out = here;
+            } else if here != Ordering::Equal && here != out {
+                return None;
+            }
+        }
+        Some(out)
+    }
+}
+
+impl PartialEq for VectorClock {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl Eq for VectorClock {}
