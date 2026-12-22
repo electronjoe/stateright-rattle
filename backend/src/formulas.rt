@@ -84,11 +84,15 @@ pub fn fairness(nodes: &[Node], assumptions: &[Assumption]) -> Vec<Fairness<usiz
     out
 }
 
-/// Drops a table from its end. Each row then outlives those that use it, so dropping a formula
-/// that is nested very deeply doesn't recurse through all of it.
-pub fn discard<T>(table: Vec<T>) {
-    let mut table = table;
-    while let Some(f) = table.pop() {
-        drop(f);
+/// A formula for each row of the protocol's table. It is dropped from its end. Each row then outlives
+/// those that use it, so a formula that is nested very deeply doesn't recurse through all of it, on
+/// any way out of a check.
+pub struct Table<T>(pub Vec<T>);
+
+impl<T> Drop for Table<T> {
+    fn drop(&mut self) {
+        while let Some(f) = self.0.pop() {
+            drop(f);
+        }
     }
 }

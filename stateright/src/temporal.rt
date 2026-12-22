@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 //! Exact, deterministic exploration of finite models, and temporal checks on the complete graph.
-//! See `docs/semantics.md`.
+//! `docs/semantics.md` defines the graphs and the logics.
 
 mod basic;
 mod ctl;

@@ -8,9 +8,9 @@ This is a from-scratch port of [Stateright-TL](https://github.com/ANRGUSC/stater
 of [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0`. The Go, C, C++, Java,
 Python and JavaScript clients of the latter work with these engines unchanged.
 
-**What the port adds is proof.** The search is ordinary code and isn't trusted. Before the engine reports a verdict of a
-supported kind, a small [proved kernel](kernel/) checks it against the client's own transitions, and refuses it
-if it doesn't hold. [Proofs](docs/proofs.md) says exactly which verdicts that covers, and what you still trust.
+**What the port adds is proof.** The search is ordinary code and isn't trusted. Before one of the engines or `frontend/` reports
+a verdict of a supported kind, a small [proved kernel](kernel/) checks it against the client's own transitions, and
+refuses it if it doesn't hold. [Proofs](docs/proofs.md) says exactly which verdicts that covers, and what you still trust.
 
 ## Start
 
@@ -62,8 +62,9 @@ this repository's `bin/` first on `PATH`. See [the protocol](docs/protocol.md).
 
 [`examples/`](examples/) has two-phase commit, Paxos, Raft, registers and more, such as `bin/paxos check 2`.
 
-`Terminal` mode stutters only at dead ends, and `Tlc` mode at every state, as TLC does. A finite graph that
-hits a limit gives `Inconclusive`, never a pass.
+`Terminal` mode stutters only at dead ends, and `Tlc` mode at every state, as TLC does. In the engines and exact
+graphs, a run that hits a limit gives `Inconclusive`, never a pass. The checkers in `checker/` follow the original
+instead: after a limit you set, their assertions cover only what was explored. Ask `is_exhaustive()`.
 
 ## How it is checked
 

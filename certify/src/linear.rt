@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+//! Counterexamples to linear properties: the kernel evaluates the formula and the fairness assumptions on
+//! the lasso.
+
+use crate::table::{Path, Table};
+use sr_kernel_word::Op as Row;
+use sr_protocol::{Node, Op, Query, Request};
+
+/// The protocol's table in the kernel's smaller language. This translation is trusted.
+struct Translation {
+    rows: Vec<Row>,
+    /// Which row says what each of the protocol's nodes says.
+    of: Vec<usize>,
+}
+
+impl Translation {
+    fn row(&mut self, row: Row) -> usize {
+        self.rows.push(row);
+        self.rows.len() - 1
+    }
+
+    fn always(&mut self, a: usize) -> usize {
+        let never = self.row(Row::Const(false));
+        self.row(Row::Release(never, a))
+    }
+
+    fn eventually(&mut self, a: usize) -> usize {
+        let ever = self.row(Row::Const(true));
+        self.row(Row::Until(ever, a))
+    }
+
+    fn implies(&mut self, a: usize, b: usize) -> usize {
+        let not = self.row(Row::Not(a));
+        self.row(Row::Or(not, b))
+    }
+
+    /// A step atom and a state atom are both columns, by the number of their node. Quantifiers don't occur
+    /// in a linear query, but may in other rows of the table, where any value does.
+    fn new(nodes: &[Node]) -> Translation {
+        let mut t = Translation { rows: Vec::new(), of: Vec::new() };
+        for i in 0..nodes.len() {
+            let n = &nodes[i];
+            let arity = n.op.operands();
+            let a = if arity > 0 { t.of[n.left] } else { 0 };
+            let b = if arity > 1 { t.of[n.right] } else { 0 };
+            let row = match n.op {
+                Op::State | Op::Step => t.row(Row::Atom(i)),
+                Op::Exists | Op::Forall => t.row(Row::Const(false)),
+                Op::Not => t.row(Row::Not(a)),
+                Op::Next => t.row(Row::Next(a)),
+                Op::And => t.row(Row::And(a, b)),
+                Op::Or => t.row(Row::Or(a, b)),
+                Op::Until => t.row(Row::Until(a, b)),
+                Op::Release => t.row(Row::Release(a, b)),
+                Op::Always => t.always(a),
+                Op::Eventually => t.eventually(a),
+                Op::Implies => t.implies(a, b),
+                Op::WeakUntil => {
+                    let either = t.row(Row::Or(a, b));
+                    t.row(Row::Release(b, either))
+                }
+                Op::LeadsTo => {
+                    let later = t.eventually(b);
+                    let each = t.implies(a, later);
+                    t.always(each)
+                }
+            };
+            t.of.push(row);
+        }
+        t
+    }
+}
+
+/// Whether the trace is an infinite fair run on which the query's formula is false.
+pub fn violated(request: &Request, table: &Table, q: &Query, p: &Path) -> bool {
+    if !table.lasso(p) {
+        return false;
+    }
+    let mut hops = p.hops.clone();
+    hops.extend_from_slice(&p.cycle);
+    let knot = p.hops.len();
+    let mut columns = Vec::new();
+    for i in 0..request.nodes.len() {
+        let op = request.nodes[i].op;
+        let mut column = Vec::with_capacity(hops.len());
+        for &(s, slot) in &hops {
+            column.push(match op {
+                Op::State => table.holds(s, i),
+                Op::Step => table.taken(s, slot, i),
+                _ => false,
+            });
+        }
+        columns.push(column);
+    }
+    for f in &q.fair {
+        let mut enabled = Vec::with_capacity(hops.len());
+        for &(s, _) in &hops {
+            enabled.push(table.enabled(s, f.id));
+        }
+        let fair = if f.strong {
+            sr_kernel_word::strongly_fair(&enabled, &columns[f.id], knot)
+        } else {
+            sr_kernel_word::weakly_fair(&enabled, &columns[f.id], knot)
+        };
+        if fair != Some(true) {
+            return false;
+        }
+    }
+    let t = Translation::new(&request.nodes);
+    sr_kernel_word::satisfies(&t.rows, t.of[q.root], &columns, hops.len(), knot) == Some(false)
+}

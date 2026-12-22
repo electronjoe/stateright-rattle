@@ -3,7 +3,7 @@
 //! of them when the verdict is flipped or its trace is damaged.
 
 use sr_json::Value;
-use sr_protocol::{Action, Budget, Kind, Node, Op, Peer, Query, Request, Row};
+use sr_protocol::{Action, Assumption, Budget, Kind, Node, Op, Peer, Query, Request, Row};
 
 struct Random(u64);
 
@@ -51,7 +51,8 @@ fn graph(r: &mut Random) -> Table {
             if to == order.len() {
                 order.push(t);
             }
-            actions.push(Action { name: "step".to_string(), to, truth: Vec::new() });
+            let truth = if r.below(2) == 0 { vec![3] } else { Vec::new() };
+            actions.push(Action { name: "step".to_string(), to, truth });
         }
         rows.push(Row { truth: if r.below(3) == 0 { vec![0] } else { Vec::new() }, actions });
         i += 1;
@@ -60,7 +61,7 @@ fn graph(r: &mut Random) -> Table {
 }
 
 fn node(op: Op) -> Node {
-    let name = if op == Op::State { "p" } else { "" };
+    let name = if op.operands() == 0 { "p" } else { "" };
     Node { op, name: name.to_string(), left: 0, right: 0 }
 }
 
@@ -73,13 +74,15 @@ fn request(tlc: bool) -> Request {
         tlc,
         limits: Budget { states: None, edges: None, depth: None, product_nodes: None, product_edges: None },
         initial: vec![0],
-        nodes: vec![node(Op::State), node(Op::Always), node(Op::Eventually)],
+        nodes: vec![node(Op::State), node(Op::Always), node(Op::Eventually), node(Op::Step)],
         queries: vec![
             query(Kind::Invariant, 0),
             query(Kind::Reach, 0),
             query(Kind::Recover, 0),
             query(Kind::Ltl, 1),
             query(Kind::Ltl, 2),
+            Query { kind: Kind::Ltl, root: 2, fair: vec![Assumption { id: 3, strong: false }] },
+            Query { kind: Kind::Ltl, root: 2, fair: vec![Assumption { id: 3, strong: true }] },
         ],
     }
 }
@@ -128,6 +131,35 @@ fn stay(end: usize) -> Value {
     ])
 }
 
+/// A random infinite run of the graph.
+fn lasso(r: &mut Random, table: &Table, tlc: bool) -> Value {
+    let mut at = 0;
+    let mut seen = Vec::new();
+    let mut hops = Vec::new();
+    while !seen.contains(&at) {
+        seen.push(at);
+        let actions = &table.rows[at].actions;
+        let choices = actions.len() + if tlc || actions.is_empty() { 1 } else { 0 };
+        let slot = r.below(choices);
+        if slot == actions.len() {
+            hops.push(sr_protocol::hop(-1, "", at));
+        } else {
+            at = actions[slot].to;
+            hops.push(sr_protocol::hop(slot as i64, "step", at));
+        }
+    }
+    let mut knot = 0;
+    while seen[knot] != at {
+        knot += 1;
+    }
+    let cycle = hops.split_off(knot);
+    Value::object(vec![
+        ("start", Value::number(0)),
+        ("prefix", Value::List(hops)),
+        ("cycle", Value::List(cycle)),
+    ])
+}
+
 fn main() {
     let mut r = Random(20261222);
     let mut lies = 0;
@@ -140,7 +172,7 @@ fn main() {
         let other = sr_certify::run(&request, table.clone(), |q, p| sr_upstream::run(q, p)).unwrap();
         confirmed += report.get("complete").unwrap().get("certified").unwrap().as_usize().unwrap();
         assert!(forged(&request, &table, &plain, 0, result(&plain, 0)), "an honest report is refused");
-        for i in 0..5 {
+        for i in 0..7 {
             let honest = result(&plain, i);
             if i < 3 {
                 assert_eq!(verdict(&result(&report, i)), verdict(&result(&other, i)));
@@ -157,8 +189,19 @@ fn main() {
                         assert!(!forged(&request, &table, &plain, i, lie), "a made-up trace passes");
                         lies += 1;
                     }
+                } else {
+                    for _ in 0..6 {
+                        let trace = lasso(&mut r, &table, request.tlc);
+                        let lie = Value::object(vec![("verdict", Value::text(bad)), ("trace", trace)]);
+                        assert!(!forged(&request, &table, &plain, i, lie), "a harmless run passes");
+                        lies += 1;
+                    }
                 }
             } else if verdict(&honest) != "Inconclusive" {
+                // The kernel has no check yet that could tell a fair property's false "Verified".
+                if i >= 5 {
+                    continue;
+                }
                 let good = if reach { "Unreachable" } else { "Verified" };
                 let lie = Value::object(vec![("verdict", Value::text(good))]);
                 assert!(!forged(&request, &table, &plain, i, lie), "a wrong verdict passes");
