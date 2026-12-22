@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+use crate::net::{complete, graph, net, refuted, relation, verified};
+use stateright::temporal::{CtlStar, Formula, Graph, Limits, Mode, Reason, Verdict};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn at(s: u8) -> CtlStar<u8> {
+    CtlStar::state("location", move |v: &u8| *v == s)
+}
+
+pub fn one_future_must_satisfy_both_obligations() {
+    // At 0 both futures are open. After the choice there is no way back.
+    let m = net(&[0], &[(0, 1), (0, 2)]);
+    let g = graph(&m);
+    let p = at(1).eventually();
+    let q = at(2).eventually();
+    let split = p.clone().exists().and(q.clone().exists());
+    assert_eq!(g.check_ctl_star(&split), Verdict::Verified);
+    let same = p.clone().and(q.clone()).exists();
+    assert_eq!(g.ctl_star_labels(&same), Ok(vec![false, false, false]));
+    assert_eq!(g.check_ctl_star(&p.or(q).forall()), Verdict::Verified);
+    // Every path loses the option of visiting both branches at some point.
+    assert_eq!(g.check_ctl_star(&(!split).eventually().forall()), Verdict::Verified);
+}
+
+pub fn nested_quantification_with_multiple_buchi_sets() {
+    // From 0, alternate between 1 and 2 forever while an exit stays open.
+    let m = net(&[0, 3], &[(0, 1), (1, 0), (0, 2), (2, 0), (0, 3)]);
+    let g = graph(&m);
+    let live = at(1).eventually().always().and(at(2).eventually().always());
+    let exit = at(3).eventually().exists().always();
+    let f = live.and(exit).exists();
+    assert_eq!(g.ctl_star_labels(&f), Ok(vec![true, false, true, true]));
+    let t = refuted(g.check_ctl_star(&f));
+    assert_eq!(g.states()[t.start], 3);
+    assert!(g.replay(&t));
+}
+
+pub fn all_paths_match_ltl_over_every_three_state_relation() {
+    let p: Formula<u8, u8> = Formula::state("one", |x: &u8| *x == 1);
+    let q: Formula<u8, u8> = Formula::state("two", |x: &u8| *x == 2);
+    let formulas = [
+        (
+            p.clone().eventually().always().or(q.clone().always().eventually()),
+            at(1).eventually().always().or(at(2).always().eventually()),
+        ),
+        (
+            p.clone().next().weak_until(q.clone()).and(q.clone().release(p.clone().eventually())),
+            at(1).next().weak_until(at(2)).and(at(2).release(at(1).eventually())),
+        ),
+        (p.leads_to(q), at(1).leads_to(at(2))),
+    ];
+    for bits in 0..512 {
+        let m = net(&[0], &relation(bits));
+        for mode in [Mode::Terminal, Mode::Tlc] {
+            let g = complete(&m, mode);
+            for (linear, star) in &formulas {
+                let expected = verified(&g.check(linear, &[]));
+                assert_eq!(g.ctl_star_labels(&star.clone().forall()).unwrap()[0], expected, "relation {}", bits);
+                assert_eq!(g.ctl_star_labels(&(!star.clone()).exists()).unwrap()[0], !expected);
+            }
+        }
+    }
+}
+
+pub fn malformed_and_bounded_searches_never_certify() {
+    let m = net(&[0], &[(0, 1)]);
+    let f = at(1).eventually().exists();
+    for limits in [
+        Limits { product_edges: Some(0), ..Limits::none() },
+        Limits { product_nodes: Some(1), ..Limits::none() },
+    ] {
+        let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else {
+            panic!("no graph");
+        };
+        assert_eq!(g.check_ctl_star(&f), Verdict::Inconclusive(Reason::Product));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = Limits { cancel: Some(cancel.clone()), ..Limits::none() };
+    let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else {
+        panic!("no graph");
+    };
+    assert!(matches!(g.check_ctl_star(&at(1).next()), Verdict::Inconclusive(Reason::Invalid(_))));
+    let mut deep = at(0);
+    for _ in 0..300 {
+        deep = deep.next();
+    }
+    assert!(matches!(g.check_ctl_star(&deep.exists()), Verdict::Inconclusive(Reason::Unsupported(_))));
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(g.check_ctl_star(&f), Verdict::Inconclusive(Reason::Cancelled));
+}

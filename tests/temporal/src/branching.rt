@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+use crate::net::{complete, graph, net, refuted, relation};
+use stateright::temporal::{Ctl, CtlStar, Graph, Limits, Mode, Reason, Trace, Verdict};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn here(start: usize) -> Verdict {
+    Verdict::Violated(Trace { start, prefix: Vec::new(), cycle: Vec::new() })
+}
+
+pub fn losing_recovery_is_a_replayable_prefix() {
+    // The second initial state can enter the trap sooner than the first.
+    let m = net(&[0, 4], &[(0, 1), (1, 2), (1, 0), (4, 2), (4, 0)]);
+    let g = graph(&m);
+    let recover = Ctl::state("healthy", |s: &u8| *s == 0).ef();
+    assert_eq!(g.ctl_labels(&recover), Ok(vec![true, true, true, false]));
+    let result = g.check_ctl(&recover.ag());
+    assert_eq!(result.clone(), g.always_reachable(|s| *s == 0));
+    let t = refuted(result);
+    assert!(g.replay(&t));
+    assert_eq!(g.states()[t.start], 4);
+    assert_eq!(t.prefix, vec![(t.start, 0)]);
+    assert!(t.cycle.is_empty());
+}
+
+pub fn possible_recovery_does_not_imply_progress() {
+    let m = net(&[0], &[(0, 0), (0, 1), (1, 0)]);
+    let g = graph(&m);
+    let healthy = Ctl::state("healthy", |s: &u8| *s == 1);
+    assert_eq!(g.check_ctl(&healthy.clone().ef().ag()), Verdict::Verified);
+    assert_eq!(g.check_ctl(&healthy.clone().af().ag()), here(0));
+    assert_eq!(g.check_ctl(&(!healthy.clone()).eg()), Verdict::Verified);
+    assert_eq!(g.check_ctl(&healthy.clone().ex().ag().ef()), here(0));
+    assert_eq!(g.check_ctl(&healthy.clone().implies((!healthy).ax()).ag()), Verdict::Verified);
+}
+
+pub fn parallel_edges_completion_and_multiple_roots() {
+    let m = net(&[0, 1], &[(0, 1), (0, 1)]);
+    let p = Ctl::state("one", |s: &u8| *s == 1);
+    for mode in [Mode::Terminal, Mode::Tlc] {
+        let g = complete(&m, mode);
+        assert_eq!(g.ctl_labels(&p.clone().ex()), Ok(vec![true, true]));
+        for f in [p.clone().ax(), p.clone().af()] {
+            assert_eq!(g.ctl_labels(&f), Ok(vec![mode == Mode::Terminal, true]));
+        }
+        let t = refuted(g.check_ctl(&!p.clone()));
+        assert!(g.replay(&t));
+        assert_eq!(t.start, 1);
+    }
+}
+
+pub fn formula_sharing_is_by_identity() {
+    let m = net(&[0, 1], &[]);
+    let g = graph(&m);
+    let counter = Rc::new(Cell::new(0));
+    let seen = counter.clone();
+    let p = Ctl::state("x", move |s: &u8| {
+        seen.set(seen.get() + 1);
+        *s == 0
+    });
+    assert_eq!(p.atom_name(), Some("x"));
+    let q = Ctl::state("x", |s: &u8| *s == 1);
+    let mut f = p.or(q);
+    for _ in 0..64 {
+        f = f.clone().and(f);
+    }
+    assert_eq!(g.check_ctl(&f), Verdict::Verified);
+    assert_eq!(counter.get(), 2);
+}
+
+pub fn interruption_is_inconclusive() {
+    let m = net(&[0], &[]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = Limits { cancel: Some(cancel.clone()), ..Limits::none() };
+    let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else {
+        panic!("no graph");
+    };
+    let p = Ctl::state("halt", move |_: &u8| {
+        cancel.store(true, Ordering::Relaxed);
+        true
+    });
+    assert_eq!(g.check_ctl(&p), Verdict::Inconclusive(Reason::Cancelled));
+    assert_eq!(g.ctl_labels(&p), Err(Reason::Cancelled));
+}
+
+/// A plain fixed point over sets of states. Unlike the checker, it scans the rows again and again,
+/// without counting predecessors, sharing or duality.
+fn fix(start: u8, step: impl Fn(u8) -> u8) -> u8 {
+    let mut x = start;
+    loop {
+        let next = step(x);
+        if next == x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+fn atom(mask: u8) -> Ctl<u8> {
+    Ctl::state("p", move |s: &u8| mask >> *s & 1 == 1)
+}
+
+pub fn differential_all_three_state_relations() {
+    for bits in 0..512 {
+        let m = net(&[0, 1, 2], &relation(bits));
+        for mode in [Mode::Terminal, Mode::Tlc] {
+            let g = complete(&m, mode);
+            // The states of which some or every successor is in a set.
+            let pre = |goal: u8, all: bool| {
+                let mut set = 0u8;
+                for i in 0..3 {
+                    let mut ok = all;
+                    for e in g.edges(i) {
+                        let hit = goal >> e.to & 1 == 1;
+                        ok = if all { ok && hit } else { ok || hit };
+                    }
+                    set |= (ok as u8) << i;
+                }
+                set
+            };
+            let check = |f: Ctl<u8>, expected: u8| {
+                let labels = g.ctl_labels(&f).unwrap();
+                for i in 0..3 {
+                    assert_eq!(labels[i], expected >> i & 1 == 1);
+                }
+            };
+            for p in 0..8u8 {
+                check(atom(p).ex(), pre(p, false));
+                check(atom(p).ax(), pre(p, true));
+                check(atom(p).eg(), fix(7, |s| p & pre(s, false)));
+                check(atom(p).ag(), fix(7, |s| p & pre(s, true)));
+                check(atom(p).ef(), fix(0, |s| p | pre(s, false)));
+                check(atom(p).af(), fix(0, |s| p | pre(s, true)));
+                assert_eq!(g.check_ctl(&atom(p).ef().ag()), g.always_reachable(|s| p >> *s & 1 == 1));
+                for q in 0..8u8 {
+                    check(atom(p).eu(atom(q)), fix(0, |s| q | (p & pre(s, false))));
+                    check(atom(p).au(atom(q)), fix(0, |s| q | (p & pre(s, true))));
+                }
+            }
+        }
+    }
+}
+
+/// The CTL* products against the CTL fixed points, with nested quantifiers and at every state.
+pub fn nested_ctl_and_ctl_star_agree() {
+    let p = atom(2);
+    let q = atom(4);
+    let a = CtlStar::state("p", |s: &u8| *s == 1);
+    let b = CtlStar::state("q", |s: &u8| *s == 2);
+    let cases = [
+        (p.clone().ef().ag(), a.clone().eventually().exists().always().forall()),
+        (q.clone().eg().af(), b.clone().always().exists().eventually().forall()),
+        (p.clone().ax().eu(q.clone().ex()), a.clone().next().forall().until(b.clone().next().exists()).exists()),
+        (
+            p.clone().ef().au(q.clone().eg()),
+            a.clone().eventually().exists().until(b.clone().always().exists()).forall(),
+        ),
+        (p.af().or(q.ag()).ex(), a.eventually().forall().or(b.always().forall()).next().exists()),
+    ];
+    for bits in 0..512 {
+        let m = net(&[0], &relation(bits));
+        for mode in [Mode::Terminal, Mode::Tlc] {
+            let g = complete(&m, mode);
+            for (ctl, star) in &cases {
+                assert_eq!(g.ctl_labels(ctl).unwrap(), g.ctl_star_labels(star).unwrap(), "relation {}", bits);
+            }
+        }
+    }
+}

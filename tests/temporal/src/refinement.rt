@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+use crate::net::{complete, graph, net, refuted, verified};
+use stateright::temporal::{Fairness, Formula, Mode, Verdict};
+
+pub fn refinement() {
+    let a = net(&[0], &[(0, 1)]);
+    let c = net(&[0], &[(0, 2), (2, 2), (2, 1)]);
+    let spec = complete(&a, Mode::Tlc);
+    let g = graph(&c);
+    let map = |s: &u8| if *s == 1 { 1u8 } else { 0 };
+    let label = |_: &u8, a: Option<&u8>, _: &u8| if a == Some(&1) { Some(1u8) } else { None };
+    assert_eq!(g.simulates(&spec, map, label, |_, _| true), Verdict::Verified);
+    for v in [
+        g.simulates(&spec, |_| 1, label, |_, _| true),
+        g.simulates(&spec, map, |_, a, _| a.copied(), |_, _| true),
+        g.simulates(&spec, map, label, |s, _| *s != 2),
+    ] {
+        assert!(g.replay(&refuted(v)));
+    }
+    let Ok(af) = spec.fairness_formula(&[Fairness::weak("decide", |_: &u8, _: &u8, _: &u8| true)]) else {
+        panic!("no formula");
+    };
+    let progress = af.and(Formula::state("decided", |s: &u8| *s == 1).eventually()).pullback(map, label);
+    assert!(!verified(&g.check(&progress, &[])));
+    let send = Fairness::weak("send", |_: &u8, a: &u8, _: &u8| *a == 1);
+    assert_eq!(g.check(&progress, &[send]), Verdict::Verified);
+}

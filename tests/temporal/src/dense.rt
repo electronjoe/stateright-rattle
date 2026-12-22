@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+use crate::net::verified;
+use stateright::Model;
+use stateright::temporal::{Graph, Limits, Mode, Reason, Verdict, dense_eventually};
+
+struct Machine(usize);
+
+impl Model for Machine {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![2, 0]
+    }
+
+    fn actions(&self, s: &usize, out: &mut Vec<usize>) {
+        for i in 0..3 {
+            if self.0 >> (s * 3 + i) & 1 == 1 {
+                out.push(i);
+            }
+        }
+    }
+
+    fn next_state(&self, _: &usize, a: usize) -> Option<usize> {
+        Some(a)
+    }
+}
+
+pub fn dense_paths() {
+    let none = Limits::none();
+    for mask in 0..512 {
+        let m = Machine(mask);
+        for mode in [Mode::Terminal, Mode::Tlc] {
+            let Ok(g) = Graph::explore(&m, mode, Limits::none()) else {
+                panic!("no graph");
+            };
+            let mut id = [0; 3];
+            for i in 0..g.states().len() {
+                id[g.states()[i]] = i;
+            }
+            for bits in 0..8usize {
+                let p = |s: usize| bits >> s & 1 == 1;
+                let (stats, v) = dense_eventually(&m, 3, mode, &none, p).unwrap();
+                assert_eq!((stats.states, stats.edges), (g.stats().states, g.stats().edges));
+                assert_eq!(verified(&v), verified(&g.eventually(|s| p(*s))));
+                if let Verdict::Violated(mut t) = v {
+                    t.start = id[t.start];
+                    for h in t.prefix.iter_mut().chain(&mut t.cycle) {
+                        assert!(!p(h.0));
+                        h.0 = id[h.0];
+                    }
+                    assert!(!t.cycle.is_empty() && g.replay(&t));
+                }
+            }
+        }
+    }
+    assert_eq!(dense_eventually(&Machine(511), 2, Mode::Terminal, &none, |_| true), Err(Reason::States));
+}
