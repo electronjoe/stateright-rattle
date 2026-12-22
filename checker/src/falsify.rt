@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+//! Judges a given path. From Stateright's `checker.rs`.
+
+use crate::fingerprint::{Prints, fingerprint};
+use crate::path::next_steps;
+use std::hash::Hash;
+use stateright::{Fairness, Model, Property};
+
+/// Whether some path from `state` reaches the condition.
+pub(crate) fn reaches<M>(model: &M, state: &M::State, condition: fn(&M, &M::State) -> bool) -> bool
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    let mut seen: Prints<()> = Prints::default();
+    let mut pending = vec![state.clone()];
+    while let Some(s) = pending.pop() {
+        if condition(model, &s) {
+            return true;
+        }
+        if seen.insert(fingerprint(&s), ()).is_none() {
+            for (_, t) in next_steps(model, &s) {
+                if model.within_boundary(&t) {
+                    pending.push(t);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a path from an initial state falsifies an `eventually` property. After the start, or
+/// after a state that satisfies the trigger, the condition never holds, and the path ends in a dead
+/// end or in a fair cycle. The condition must not hold anywhere on that cycle, since it repeats.
+pub(crate) fn falsifies<M>(model: &M, p: &Property<M>, path: &[(M::State, Option<M::Action>)]) -> bool
+where
+    M: Model,
+    M::State: PartialEq,
+    M::Action: Clone + PartialEq,
+{
+    let last = path.len() - 1;
+    let fairness = model.fairness();
+    let mut enabled = Vec::with_capacity(path.len());
+    for (s, _) in path {
+        let mut actions = Vec::new();
+        for (a, t) in next_steps(model, s) {
+            if model.within_boundary(&t) {
+                actions.push(a);
+            }
+        }
+        enabled.push(actions);
+    }
+    if enabled[last].is_empty() && avoids(model, p, path, last) {
+        return true;
+    }
+    for j in 0..last {
+        if path[j].0 == path[last].0
+            && fair(model, &fairness, &path[j..], &enabled[j..])
+            && avoids(model, p, path, j)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the condition never holds from some start on, nor after `end`, where the last part begins.
+fn avoids<M: Model>(
+    model: &M,
+    p: &Property<M>,
+    path: &[(M::State, Option<M::Action>)],
+    end: usize,
+) -> bool {
+    // The first position from which the condition never holds.
+    let mut clear = path.len();
+    while clear > 0 && !(p.condition)(model, &path[clear - 1].0) {
+        clear -= 1;
+    }
+    for i in 0..path.len() {
+        let starts = match p.trigger {
+            Some(trigger) => trigger(model, &path[i].0),
+            None => i == 0,
+        };
+        if starts && i.min(end) >= clear {
+            return true;
+        }
+    }
+    false
+}
+
+fn fair<M>(
+    model: &M,
+    fairness: &[Fairness<M>],
+    cycle: &[(M::State, Option<M::Action>)],
+    enabled: &[Vec<M::Action>],
+) -> bool
+where
+    M: Model,
+    M::Action: PartialEq,
+{
+    for f in fairness {
+        let mut taken = false;
+        let mut anywhere = false;
+        let mut everywhere = true;
+        for i in 0..cycle.len() {
+            let mut here = false;
+            for a in &enabled[i] {
+                here = here || (f.taken)(model, a);
+            }
+            anywhere = anywhere || here;
+            everywhere = everywhere && here;
+            if let Some(a) = &cycle[i].1 {
+                // Paths of a simulation have ignored actions too, which are never enabled.
+                taken = taken || ((f.taken)(model, a) && enabled[i].contains(a));
+            }
+        }
+        if !taken && (if f.strong { anywhere } else { everywhere }) {
+            return false;
+        }
+    }
+    true
+}

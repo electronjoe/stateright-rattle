@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+//! From Stateright's `has_discoveries.rs`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use stateright::{Model, Property};
+
+/// When a checker may stop early, by the names of the properties that have a discovery.
+#[derive(Clone, Debug)]
+pub enum HasDiscoveries {
+    All,
+    Any,
+    /// Any that counts as a failure, which only that of a `sometimes` property doesn't.
+    AnyFailures,
+    AllFailures,
+    AllOf(BTreeSet<&'static str>),
+    AnyOf(BTreeSet<&'static str>),
+}
+
+impl HasDiscoveries {
+    /// A model with no property matches `All` at once.
+    pub fn matches<M: Model, D>(
+        &self,
+        found: &BTreeMap<&'static str, D>,
+        properties: &[Property<M>],
+    ) -> bool {
+        match self {
+            HasDiscoveries::All => found.len() == properties.len(),
+            HasDiscoveries::Any => !found.is_empty(),
+            HasDiscoveries::AnyFailures => failures(found, properties).0 > 0,
+            HasDiscoveries::AllFailures => failures(found, properties).1 == 0,
+            HasDiscoveries::AllOf(names) => hits(found, names) == names.len(),
+            HasDiscoveries::AnyOf(names) => hits(found, names) > 0,
+        }
+    }
+}
+
+/// How many properties that can fail have a discovery, and how many have none.
+fn failures<M: Model, D>(
+    found: &BTreeMap<&'static str, D>,
+    properties: &[Property<M>],
+) -> (usize, usize) {
+    let (mut with, mut without) = (0, 0);
+    for p in properties {
+        if p.expectation.discovery_is_failure() {
+            if found.contains_key(p.name) {
+                with += 1;
+            } else {
+                without += 1;
+            }
+        }
+    }
+    (with, without)
+}
+
+fn hits<D>(found: &BTreeMap<&'static str, D>, names: &BTreeSet<&'static str>) -> usize {
+    let mut n = 0;
+    for name in names {
+        if found.contains_key(*name) {
+            n += 1;
+        }
+    }
+    n
+}

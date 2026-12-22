@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+//! From Stateright's `report.rs`.
+
+use crate::Path;
+use std::collections::BTreeMap;
+use std::fmt::{self, Debug, Display, Formatter};
+use std::io::Write;
+use std::time::Duration;
+use stateright::Model;
+
+/// What a checker has done so far.
+#[derive(Clone, Debug)]
+pub struct ReportData {
+    /// Including repeats.
+    pub total_states: usize,
+    pub unique_states: usize,
+    pub max_depth: usize,
+    pub duration: Duration,
+    pub done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryClassification {
+    Example,
+    Counterexample,
+}
+
+impl Display for DiscoveryClassification {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DiscoveryClassification::Example => "example",
+            DiscoveryClassification::Counterexample => "counterexample",
+        })
+    }
+}
+
+pub struct ReportDiscovery<M: Model> {
+    pub path: Path<M::State, M::Action>,
+    pub classification: DiscoveryClassification,
+}
+
+/// Where `Checker::report` sends its progress.
+pub trait Reporter<M: Model> {
+    fn report_checking(&mut self, data: ReportData);
+
+    fn report_discoveries(&mut self, model: &M, found: BTreeMap<&'static str, ReportDiscovery<M>>);
+
+    /// The time between two reports of progress.
+    fn delay(&self) -> Duration {
+        Duration::from_millis(1_000)
+    }
+}
+
+/// Writes text, and ignores errors in doing so.
+pub struct WriteReporter<'a, W> {
+    writer: &'a mut W,
+}
+
+impl<'a, W> WriteReporter<'a, W> {
+    pub fn new(writer: &'a mut W) -> Self {
+        WriteReporter { writer }
+    }
+}
+
+impl<'a, M, W> Reporter<M> for WriteReporter<'a, W>
+where
+    M: Model,
+    M::State: PartialEq,
+    M::Action: PartialEq + Debug,
+    W: Write,
+{
+    fn report_checking(&mut self, data: ReportData) {
+        let counts = format!(
+            "states={}, unique={}, depth={}",
+            data.total_states, data.unique_states, data.max_depth
+        );
+        let _ = if data.done {
+            writeln!(self.writer, "Done. {}, sec={}", counts, data.duration.as_secs())
+        } else {
+            writeln!(self.writer, "Checking. {}", counts)
+        };
+    }
+
+    fn report_discoveries(&mut self, model: &M, found: BTreeMap<&'static str, ReportDiscovery<M>>) {
+        for (name, d) in found {
+            let _ = write!(self.writer, "Discovered \"{}\" {} {}", name, d.classification, d.path);
+            let _ = match d.path.encode(model) {
+                Ok(text) => writeln!(self.writer, "Action index path: {}", text),
+                Err(why) => writeln!(self.writer, "No action index path: {}", why),
+            };
+        }
+    }
+}
