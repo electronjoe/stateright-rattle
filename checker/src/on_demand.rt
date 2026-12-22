@@ -40,7 +40,7 @@ where
     for (i, state) in shared.inits() {
         let key = fingerprint(&state);
         let place = Place::initial(i);
-        shared.table.add(key, place, 0);
+        shared.tables.steps.add(key, place, 0);
         shared.states.fetch_add(1, Ordering::Relaxed);
         first.push_back(Job { state, key, place, depth: 1, owed: owed.clone() });
     }
@@ -56,7 +56,7 @@ where
     Checker::new(shared, handles, false)
 }
 
-fn work<M>(c: &Shared<M>, market: &Market<Job<M::State>>)
+fn work<M>(c: &Shared<M>, market: &Market<(), Job<M::State>>)
 where
     M: Model,
     M::State: Hash + Clone,
@@ -68,7 +68,7 @@ where
     let mut running = false;
     loop {
         if pending.is_empty() {
-            pending = market.pop();
+            pending = market.pop().1;
             if pending.is_empty() {
                 return;
             }
@@ -100,7 +100,7 @@ where
             }
         }
         if c.options.threads > 1 && pending.len() > 1 {
-            market.share(&mut pending);
+            market.share(&(), &mut pending);
         }
     }
 }
@@ -118,8 +118,8 @@ where
     let mut block = std::mem::replace(pending, later);
     while let Some(Job { state, place, depth, mut owed, .. }) = block.pop_back() {
         c.reach_depth(depth);
-        c.visit(place);
-        if !c.check_on_path(&state, &mut owed, || c.table.trail(place)) {
+        c.visit(|| c.tables.steps.trail(place));
+        if !c.check_on_path(&state, &mut owed, || c.tables.steps.trail(place)) {
             return;
         }
         let mut ends = true;
@@ -131,7 +131,7 @@ where
                     ends = false;
                     c.states.fetch_add(1, Ordering::Relaxed);
                     let key = fingerprint(&next);
-                    if c.table.add(key, place, index) {
+                    if c.tables.steps.add(key, place, index) {
                         let place = Place::at(key);
                         pending.push_front(Job { state: next, key, place, depth: depth + 1, owed: owed.clone() });
                     }
@@ -140,7 +140,7 @@ where
             index += 1;
         }
         if ends && !owed.is_empty() {
-            let path = c.table.trail(place);
+            let path = c.tables.steps.trail(place);
             for i in 0..c.properties.len() {
                 if owed.contains(i) {
                     c.replace(c.properties[i].name, (path.clone(), None));

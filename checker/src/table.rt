@@ -1,6 +1,7 @@
 #![dialect(Rust)]
-//! The states that a search has generated, each with the step that first led to it. Paths are rebuilt
-//! from these, where the original copies a list of action indices into every pending state.
+//! The states that a search has generated, and how it knows the paths to them. The original copies a list
+//! of action indices into every pending state. Here a breadth-first search keeps the step that first led to
+//! each state, and a depth-first search keeps one path.
 
 use crate::fingerprint::{Fingerprint, Prints};
 use std::collections::hash_map::Entry;
@@ -34,9 +35,12 @@ pub(crate) struct Step {
 
 impl Step {
     pub fn new(from: Place, index: usize) -> Step {
-        let index = u32::try_from(index).expect("a state has more than 2^32 actions");
-        Step { from: from.key, index, root: from.root }
+        Step { from: from.key, index: narrow(index), root: from.root }
     }
+}
+
+fn narrow(index: usize) -> u32 {
+    u32::try_from(index).expect("a state has more than 2^32 actions")
 }
 
 /// The initial index and the action indices that lead to `place`.
@@ -54,12 +58,12 @@ pub(crate) fn trail(place: Place, step_to: impl Fn(Fingerprint) -> Step) -> Vec<
 }
 
 /// Split by fingerprint, so that threads rarely wait for each other.
-pub(crate) struct Table {
-    shards: Vec<Mutex<Prints<Step>>>,
+pub(crate) struct Table<V> {
+    shards: Vec<Mutex<Prints<V>>>,
 }
 
-impl Table {
-    pub fn new(threads: usize) -> Table {
+impl<V> Table<V> {
+    pub fn new(threads: usize) -> Table<V> {
         let count = if threads > 1 { threads.saturating_mul(16).min(1024) } else { 1 };
         let mut shards = Vec::with_capacity(count);
         for _ in 0..count {
@@ -68,15 +72,15 @@ impl Table {
         Table { shards }
     }
 
-    fn shard(&self, key: Fingerprint) -> &Mutex<Prints<Step>> {
+    fn shard(&self, key: Fingerprint) -> &Mutex<Prints<V>> {
         &self.shards[(key >> 32) as usize % self.shards.len()]
     }
 
-    /// Whether `key` is new. Only then is the step kept.
-    pub fn add(&self, key: Fingerprint, from: Place, index: usize) -> bool {
+    /// Whether `key` is new. Only then is the value kept.
+    pub fn insert(&self, key: Fingerprint, value: V) -> bool {
         match self.shard(key).lock().unwrap().entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert(Step::new(from, index));
+                slot.insert(value);
                 true
             }
             Entry::Occupied(_) => false,
@@ -90,8 +94,112 @@ impl Table {
         }
         n
     }
+}
+
+impl Table<Step> {
+    pub fn add(&self, key: Fingerprint, from: Place, index: usize) -> bool {
+        self.insert(key, Step::new(from, index))
+    }
 
     pub fn trail(&self, place: Place) -> Vec<usize> {
         trail(place, |key| self.shard(key).lock().unwrap()[&key])
+    }
+}
+
+/// How a search knows the path to the state that it expands.
+pub(crate) trait Trail: Clone + Default {
+    /// What a pending state remembers of its path.
+    type Link;
+
+    fn initial(index: usize) -> Self::Link;
+
+    /// Moves to a pending state at `depth`, where the initial states have depth 1.
+    fn enter(&mut self, link: Self::Link, depth: usize);
+
+    /// Records the state that action `index` leads to, or returns `None` if it isn't new.
+    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<Self::Link>;
+
+    fn path(&self, tables: &Tables) -> Vec<usize>;
+}
+
+/// The generated states: with their steps for a breadth-first or an on-demand search, and without them
+/// for a depth-first one.
+pub(crate) struct Tables {
+    pub steps: Table<Step>,
+    pub seen: Table<()>,
+}
+
+impl Tables {
+    pub fn new(threads: usize) -> Tables {
+        Tables { steps: Table::new(threads), seen: Table::new(threads) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.steps.len() + self.seen.len()
+    }
+}
+
+/// For any order of expansion.
+#[derive(Clone)]
+pub(crate) struct Steps {
+    at: Place,
+}
+
+impl Default for Steps {
+    fn default() -> Steps {
+        Steps { at: Place::initial(0) }
+    }
+}
+
+impl Trail for Steps {
+    type Link = Place;
+
+    fn initial(index: usize) -> Place {
+        Place::initial(index)
+    }
+
+    fn enter(&mut self, link: Place, _: usize) {
+        self.at = link;
+    }
+
+    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<Place> {
+        if tables.steps.add(key, self.at, index) { Some(Place::at(key)) } else { None }
+    }
+
+    fn path(&self, tables: &Tables) -> Vec<usize> {
+        tables.steps.trail(self.at)
+    }
+}
+
+/// The path to the state that a depth-first search expanded last, as an initial index and action indices.
+/// The parent of each pending state is on it, as the last pending state is always the next. So a pending
+/// state needs only its own index, and its depth says where it leaves the path.
+#[derive(Clone, Default)]
+pub(crate) struct Spine {
+    path: Vec<u32>,
+}
+
+impl Trail for Spine {
+    type Link = u32;
+
+    fn initial(index: usize) -> u32 {
+        narrow(index)
+    }
+
+    fn enter(&mut self, link: u32, depth: usize) {
+        self.path.truncate(depth - 1);
+        self.path.push(link);
+    }
+
+    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<u32> {
+        if tables.seen.insert(key, ()) { Some(narrow(index)) } else { None }
+    }
+
+    fn path(&self, _: &Tables) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.path.len());
+        for &index in &self.path {
+            out.push(index as usize);
+        }
+        out
     }
 }

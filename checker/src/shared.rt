@@ -5,7 +5,7 @@ use crate::Path;
 use crate::bits::Bits;
 use crate::builder::Options;
 use crate::control::Control;
-use crate::table::{Place, Table};
+use crate::table::Tables;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -23,7 +23,7 @@ pub(crate) struct Shared<M: Model> {
     /// Counts generated states with repeats.
     pub states: AtomicUsize,
     pub depth: AtomicUsize,
-    pub table: Table,
+    pub tables: Tables,
     pub control: Control,
     found: Mutex<BTreeMap<&'static str, Discovery>>,
     deadline: Option<Instant>,
@@ -44,7 +44,7 @@ impl<M: Model> Shared<M> {
         };
         Shared {
             properties: model.properties(),
-            table: Table::new(options.threads),
+            tables: Tables::new(options.threads),
             model,
             options,
             states: AtomicUsize::new(0),
@@ -243,9 +243,9 @@ where
         }
     }
 
-    pub fn visit(&self, place: Place) {
+    pub fn visit(&self, path: impl FnOnce() -> Vec<usize>) {
         if let Some(visitor) = &self.options.visitor {
-            visitor(&self.model, self.path(&self.table.trail(place)));
+            visitor(&self.model, self.path(&path()));
         }
     }
 }

@@ -6,7 +6,7 @@ mod counts;
 mod symmetry;
 mod text;
 
-use checker_models::{DGraph, Guess, LinearEquation};
+use checker_models::{DGraph, Guess, LinearEquation, TwoPhaseSys};
 use sr_checker::{Check, Checker, Path, StateRecorder, fingerprint};
 use std::time::Duration;
 use stateright::Property;
@@ -16,6 +16,7 @@ fn main() {
     exhaustive();
     bfs_order();
     dfs_order();
+    dfs_paths();
     first_violations();
     leads_to_on_demand();
     asks_for_each_state();
@@ -73,6 +74,21 @@ fn dfs_order() {
         expected.push((0u8, y));
     }
     assert_eq!(recorder.states(), expected);
+}
+
+/// Each state is visited once, at the end of a path that leads to it, also after threads share work.
+fn dfs_paths() {
+    for threads in [1, 2, 4, 9] {
+        let recorder = StateRecorder::new();
+        let done = TwoPhaseSys(5).checker().threads(threads).visitor(recorder.clone()).spawn_dfs().join();
+        assert_eq!(done.unique_state_count(), 8832);
+        let mut seen = std::collections::HashSet::new();
+        for state in recorder.states() {
+            assert!(seen.insert(fingerprint(&state)), "a path leads to another state");
+        }
+        assert_eq!(seen.len(), 8832);
+        done.assert_properties();
+    }
 }
 
 fn first_violations() {

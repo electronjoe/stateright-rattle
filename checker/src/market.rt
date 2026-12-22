@@ -4,36 +4,37 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-pub(crate) struct Market<Job> {
-    stall: Mutex<Stall<Job>>,
+pub(crate) struct Market<Trail, Job> {
+    stall: Mutex<Stall<Trail, Job>>,
     changed: Condvar,
     threads: usize,
 }
 
-struct Stall<Job> {
+struct Stall<Trail, Job> {
     open: bool,
     waiting: usize,
-    batches: Vec<VecDeque<Job>>,
+    /// Jobs with the trail of the thread that they come from.
+    batches: Vec<(Trail, VecDeque<Job>)>,
 }
 
-impl<Job> Market<Job> {
-    pub fn new(threads: usize, first: VecDeque<Job>) -> Market<Job> {
-        let stall = Stall { open: true, waiting: 0, batches: vec![first] };
+impl<Trail: Clone + Default, Job> Market<Trail, Job> {
+    pub fn new(threads: usize, first: VecDeque<Job>) -> Market<Trail, Job> {
+        let stall = Stall { open: true, waiting: 0, batches: vec![(Trail::default(), first)] };
         Market { stall: Mutex::new(stall), changed: Condvar::new(), threads }
     }
 
-    fn enter(&self) -> MutexGuard<'_, Stall<Job>> {
+    fn enter(&self) -> MutexGuard<'_, Stall<Trail, Job>> {
         self.stall.lock().unwrap()
     }
 
     /// Waits for work. An empty batch means that there will be no more, since the market has closed
     /// or every thread is waiting.
-    pub fn pop(&self) -> VecDeque<Job> {
+    pub fn pop(&self) -> (Trail, VecDeque<Job>) {
         let mut stall = self.enter();
         while stall.open {
-            if let Some(jobs) = stall.batches.pop() {
+            if let Some((trail, jobs)) = stall.batches.pop() {
                 if !jobs.is_empty() {
-                    return jobs;
+                    return (trail, jobs);
                 }
                 continue;
             }
@@ -46,11 +47,11 @@ impl<Job> Market<Job> {
             stall = self.changed.wait(stall).unwrap();
             stall.waiting -= 1;
         }
-        VecDeque::new()
+        (Trail::default(), VecDeque::new())
     }
 
     /// Offers a share of `jobs` to each waiting thread. In a closed market the jobs are dropped.
-    pub fn share(&self, jobs: &mut VecDeque<Job>) {
+    pub fn share(&self, trail: &Trail, jobs: &mut VecDeque<Job>) {
         let mut stall = self.enter();
         if !stall.open {
             jobs.clear();
@@ -63,7 +64,7 @@ impl<Job> Market<Job> {
         }
         for _ in 1..pieces {
             let share = jobs.split_off(jobs.len() - size);
-            stall.batches.push(share);
+            stall.batches.push((trail.clone(), share));
             self.changed.notify_one();
         }
     }

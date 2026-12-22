@@ -45,7 +45,7 @@ impl<M: Model> Checker<M> {
     /// How many fingerprints have been generated. A simulation doesn't keep track, and gives
     /// `state_count`.
     pub fn unique_state_count(&self) -> usize {
-        match self.shared.table.len() {
+        match self.shared.tables.len() {
             0 => self.state_count(),
             n => n,
         }
