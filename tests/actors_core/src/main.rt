@@ -1,5 +1,0 @@
-#![dialect(Rust)]
-use sr_actors::*;
-fn main() {
-    assert!(majority(5) == 3);
-}

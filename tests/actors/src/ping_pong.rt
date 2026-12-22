@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+use sr_actors::{Actor, ActorModel, ActorModelAction, ActorModelState, Envelope, Id, Network, Out};
+use stateright::temporal::{Graph, Limits, Mode, Reason, Verdict};
+use stateright::{Expectation, Model};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+use test_support::{Within, end, follow, graph, property, verdict};
+
+/// Two actors that send messages and count them.
+pub struct PingPongActor {
+    serve_to: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PingPongMsg {
+    Ping(u32),
+    Pong(u32),
+}
+use PingPongMsg::*;
+
+impl Actor for PingPongActor {
+    type Msg = PingPongMsg;
+    type State = u32;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _id: Id, _storage: &Option<()>, o: &mut Out<Self>) -> u32 {
+        if let Some(id) = self.serve_to {
+            o.send(id, Ping(0));
+        }
+        0
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<u32>, src: Id, msg: PingPongMsg, o: &mut Out<Self>) {
+        match msg {
+            Pong(n) if **state == n => {
+                o.send(src, Ping(n + 1));
+                *state.to_mut() += 1;
+            }
+            Ping(n) if **state == n => {
+                o.send(src, Pong(n));
+                *state.to_mut() += 1;
+            }
+            _ => (),
+        }
+    }
+}
+
+pub struct Cfg {
+    maintains_history: bool,
+    max_nat: u32,
+}
+
+/// The number of messages in and out.
+type History = (u32, u32);
+type PingPong = ActorModel<PingPongActor, Cfg, History>;
+
+fn any_is(s: &ActorModelState<PingPongActor, History>, n: u32) -> bool {
+    s.actor_states.iter().any(|c| **c == n)
+}
+
+fn model(max_nat: u32, maintains_history: bool) -> PingPong {
+    ActorModel::new(Cfg { maintains_history, max_nat }, (0, 0))
+        .actor(PingPongActor { serve_to: Some(Id(1)) })
+        .actor(PingPongActor { serve_to: None })
+        .record_msg_in(|cfg, &(i, o), _| if cfg.maintains_history { Some((i + 1, o)) } else { None })
+        .record_msg_out(|cfg, &(i, o), _| if cfg.maintains_history { Some((i, o + 1)) } else { None })
+        .within_boundary(|cfg, s| s.actor_states.iter().all(|c| **c <= cfg.max_nat))
+        .property(Expectation::Always, "delta within 1", |_, s| {
+            let (a, b) = (*s.actor_states[0], *s.actor_states[1]);
+            a <= b + 1 && b <= a + 1
+        })
+        .property(Expectation::Sometimes, "can reach max", |m, s| any_is(s, m.cfg.max_nat))
+        .property(Expectation::Eventually, "must reach max", |m, s| any_is(s, m.cfg.max_nat))
+        .property(Expectation::Eventually, "must exceed max", |m, s| any_is(s, m.cfg.max_nat + 1))
+        .property(Expectation::Always, "#in <= #out", |_, s| s.history.0 <= s.history.1)
+        .property(Expectation::Eventually, "#out <= #in + 1", |_, s| s.history.1 <= s.history.0 + 1)
+}
+
+pub fn test() {
+    visits_expected_states();
+    exact_ping_pong();
+    lossy_and_duplicating();
+    perfect_delivery();
+    duplicating();
+    histories();
+}
+
+fn ping(n: u32) -> Envelope<PingPongMsg> {
+    Envelope { src: Id(0), dst: Id(1), msg: Ping(n) }
+}
+
+fn pong(n: u32) -> Envelope<PingPongMsg> {
+    Envelope { src: Id(1), dst: Id(0), msg: Pong(n) }
+}
+
+fn visits_expected_states() {
+    let state = |a: u32, b: u32, sent: Vec<Envelope<PingPongMsg>>, last| ActorModelState::<PingPongActor, History> {
+        actor_states: vec![Arc::new(a), Arc::new(b)],
+        network: Network::UnorderedDuplicating(sent.into_iter().collect(), last),
+        timers_set: vec![BTreeSet::new(); 2],
+        random_choices: vec![BTreeMap::new(); 2],
+        crashed: vec![false; 2],
+        history: (0, 0),
+        actor_storages: vec![None; 2],
+    };
+    let model = Within(model(1, false).lossy(true));
+    let g = graph(&model);
+    assert!(g.stats().states == 14);
+    let expected = vec![
+        // The network loses nothing.
+        state(0, 0, vec![ping(0)], None),
+        state(0, 1, vec![ping(0), pong(0)], Some(ping(0))),
+        state(1, 1, vec![ping(0), pong(0), ping(1)], Some(pong(0))),
+        // It loses the only message.
+        state(0, 0, vec![], None),
+        // It loses some in state (0, 1).
+        state(0, 1, vec![pong(0)], Some(ping(0))),
+        state(0, 1, vec![ping(0)], Some(ping(0))),
+        state(0, 1, vec![], Some(ping(0))),
+        // It loses some in state (1, 1).
+        state(1, 1, vec![pong(0), ping(1)], Some(pong(0))),
+        state(1, 1, vec![ping(0), ping(1)], Some(pong(0))),
+        state(1, 1, vec![ping(0), pong(0)], Some(pong(0))),
+        state(1, 1, vec![ping(1)], Some(pong(0))),
+        state(1, 1, vec![pong(0)], Some(pong(0))),
+        state(1, 1, vec![ping(0)], Some(pong(0))),
+        state(1, 1, vec![], Some(pong(0))),
+    ];
+    let mut found = HashSet::new();
+    for s in g.states() {
+        found.insert(s.clone());
+    }
+    for s in expected {
+        assert!(found.remove(&s), "missing {:?}", s);
+    }
+    assert!(found.is_empty());
+}
+
+fn exact_ping_pong() {
+    for lossy in [false, true] {
+        let model = if lossy {
+            model(5, false).lossy(true)
+        } else {
+            model(5, false).init_network(Network::unordered_nonduplicating())
+        };
+        let refused = Graph::explore(&model, Mode::Terminal, Limits::none());
+        assert!(matches!(refused, Err(Reason::Boundary)));
+        let finite = Within(model);
+        let g = graph(&finite);
+        assert!(g.stats().states == if lossy { 4094 } else { 11 });
+        match verdict(&g, &finite.0, "must reach max") {
+            Verdict::Violated(t) => assert!(lossy && g.replay(&t)),
+            v => assert!(!lossy && v == Verdict::Verified),
+        }
+    }
+}
+
+fn lossy_and_duplicating() {
+    let model = Within(model(5, false).lossy(true));
+    let g = graph(&model);
+    assert!(g.stats().states == 4_094);
+    assert!(verdict(&g, &model.0, "delta within 1") == Verdict::Verified);
+    // Losing the first message is enough to get stuck, for example.
+    let stuck = follow(&model, vec![ActorModelAction::Drop(ping(0))]);
+    let mut actions = Vec::new();
+    model.actions(&stuck, &mut actions);
+    assert!(actions.is_empty());
+    assert!(!(property(&model.0, "must reach max").condition)(&model.0, &stuck));
+}
+
+fn perfect_delivery() {
+    let model = Within(model(5, false).init_network(Network::unordered_nonduplicating()));
+    let g = graph(&model);
+    assert!(g.stats().states == 11);
+    assert!(verdict(&g, &model.0, "must reach max") == Verdict::Verified);
+    // The boundary stops it from getting further.
+    match verdict(&g, &model.0, "must exceed max") {
+        Verdict::Violated(t) => {
+            assert!(end(&g, &t).actor_states == vec![Arc::new(5), Arc::new(5)]);
+        }
+        _ => panic!("it can't exceed the maximum"),
+    }
+}
+
+fn duplicating() {
+    let model = Within(model(5, false));
+    let g = graph(&model);
+    assert!(g.stats().states == 11);
+    match verdict(&g, &model.0, "can reach max") {
+        // The first state in breadth-first order has one actor at the maximum.
+        Verdict::Witness(t) => {
+            assert!(end(&g, &t).actor_states == vec![Arc::new(4), Arc::new(5)]);
+        }
+        _ => panic!("it can reach the maximum"),
+    }
+}
+
+/// Not in the original, which never turns the history on.
+fn histories() {
+    let model = Within(model(3, true).init_network(Network::unordered_nonduplicating()));
+    let g = graph(&model);
+    assert!(g.stats().states == 7);
+    assert!(g.states()[6].history == (6, 7));
+    assert!(verdict(&g, &model.0, "#in <= #out") == Verdict::Verified);
+    assert!(verdict(&g, &model.0, "#out <= #in + 1") == Verdict::Verified);
+}

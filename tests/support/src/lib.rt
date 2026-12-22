@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+//! What several test programs need to ask of a model.
+
+use stateright::temporal::{Graph, Limits, Mode, Trace, Verdict};
+use stateright::{Expectation, Fairness, Model, Property};
+use std::hash::Hash;
+
+/// The same model without the steps that leave its boundary. The original's checkers explore this
+/// one, but an exact graph refuses a model with a boundary that matters.
+pub struct Within<M>(pub M);
+
+impl<M: Model> Model for Within<M> {
+    type State = M::State;
+    type Action = M::Action;
+
+    fn init_states(&self) -> Vec<M::State> {
+        self.0.init_states()
+    }
+
+    fn actions(&self, state: &M::State, actions: &mut Vec<M::Action>) {
+        self.0.actions(state, actions)
+    }
+
+    fn next_state(&self, state: &M::State, action: M::Action) -> Option<M::State> {
+        let next = self.0.next_state(state, action)?;
+        if self.0.within_boundary(&next) { Some(next) } else { None }
+    }
+}
+
+pub fn graph<M: Model>(model: &M) -> Graph<'_, M>
+where
+    M::State: Clone + Hash + Eq,
+    M::Action: Clone,
+{
+    match Graph::explore(model, Mode::Terminal, Limits::none()) {
+        Ok(g) => g,
+        Err(reason) => panic!("no graph: {:?}", reason),
+    }
+}
+
+/// The model's property of that name.
+pub fn property<M: Model>(model: &M, name: &str) -> Property<M> {
+    for p in model.properties() {
+        if p.name == name {
+            return p;
+        }
+    }
+    panic!("no property {}", name)
+}
+
+/// The verdict of a property that has no trigger, on a graph of `model` or of its [`Within`].
+pub fn verdict<M, G>(g: &Graph<'_, G>, model: &M, name: &str) -> Verdict
+where
+    M: Model,
+    G: Model<State = M::State>,
+{
+    let p = property(model, name);
+    let holds = |s: &M::State| (p.condition)(model, s);
+    match p.expectation {
+        Expectation::Always => g.invariant(holds),
+        Expectation::Sometimes => g.reach(holds),
+        Expectation::Reachable => g.always_reachable(holds),
+        Expectation::Eventually => g.eventually(holds),
+    }
+}
+
+/// Asserts that every `Always` holds and every `Sometimes` has an example.
+pub fn assert_safety<M, G>(g: &Graph<'_, G>, model: &M)
+where
+    M: Model,
+    G: Model<State = M::State>,
+{
+    for p in model.properties() {
+        let ok = match (p.expectation, verdict(g, model, p.name)) {
+            (Expectation::Always, Verdict::Verified) => true,
+            (Expectation::Sometimes, Verdict::Witness(_)) => true,
+            (Expectation::Always | Expectation::Sometimes, _) => false,
+            _ => true,
+        };
+        assert!(ok, "{} fails", p.name);
+    }
+}
+
+/// Where the actions lead. Panics if one isn't offered or is ignored.
+pub fn follow<M: Model>(model: &M, actions: Vec<M::Action>) -> M::State
+where
+    M::Action: Clone + PartialEq + std::fmt::Debug,
+{
+    let mut state = model.init_states().remove(0);
+    for a in actions {
+        let mut offered = Vec::new();
+        model.actions(&state, &mut offered);
+        assert!(offered.contains(&a), "{:?} isn't offered", a);
+        state = match model.next_state(&state, a.clone()) {
+            Some(s) => s,
+            None => panic!("{:?} is ignored", a),
+        };
+    }
+    state
+}
+
+/// The state that a finite trace ends in.
+pub fn end<'g, M: Model>(g: &'g Graph<'_, M>, t: &Trace) -> &'g M::State {
+    let mut at = t.start;
+    for &(s, k) in &t.prefix {
+        at = g.edges(s)[k].to;
+    }
+    &g.states()[at]
+}

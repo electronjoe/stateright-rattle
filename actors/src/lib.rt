@@ -9,10 +9,15 @@
 //! The actors of a model have one type. [`any_actor!`] writes an enum for a system of several.
 
 mod any;
+mod client;
 mod model;
 mod network;
+pub mod ordered_reliable_link;
+pub mod register;
 mod state;
+pub mod write_once_register;
 
+pub use client::ClientState;
 pub use model::{ActorModel, ActorModelAction, model_peers, model_timeout};
 pub use network::{Envelope, Network};
 pub use state::ActorModelState;

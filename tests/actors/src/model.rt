@@ -1,0 +1,348 @@
+#![dialect(Rust)]
+use sr_actors::{
+    Actor, ActorModel, ActorModelAction, Envelope, Id, Network, Out, Script, model_timeout,
+};
+use stateright::{Expectation, Model};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use test_support::{Within, follow, graph, property};
+
+pub fn test() {
+    no_op_depends_on_network();
+    undeliverable();
+    ordered_network();
+    copies_of_a_message();
+    timers();
+    choices();
+    replaced_choices();
+    crashes();
+    recovery();
+    impossible_actions();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Msg {
+    Ignored,
+    Interesting,
+}
+
+enum Picky {
+    Client { server: Id },
+    Server,
+}
+
+impl Actor for Picky {
+    type Msg = Msg;
+    type State = bool;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> bool {
+        if let Picky::Client { server } = self {
+            o.send(*server, Msg::Ignored);
+            o.send(*server, Msg::Interesting);
+        }
+        false
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<bool>, _: Id, msg: Msg, _: &mut Out<Self>) {
+        if msg == Msg::Interesting {
+            *state.to_mut() = true;
+        }
+    }
+}
+
+fn no_op_depends_on_network() {
+    let count = |network| {
+        let model = ActorModel::<Picky>::new((), ())
+            .actor(Picky::Client { server: Id(1) })
+            .actor(Picky::Server)
+            .init_network(network);
+        graph(&model).stats().states
+    };
+    // Only an ordered network has a state between the two deliveries.
+    assert!(count(Network::ordered()) == 3);
+    assert!(count(Network::unordered_duplicating()) == 2);
+    assert!(count(Network::unordered_nonduplicating()) == 2);
+}
+
+fn undeliverable() {
+    let lost = Envelope { src: Id(0), dst: Id(99), msg: () };
+    let model = ActorModel::<Script<()>>::new((), ())
+        .actor(Script(Vec::new()))
+        .init_network(Network::unordered_duplicating().with([lost]));
+    assert!(graph(&model).stats().states == 1);
+}
+
+struct CountDown;
+
+impl Actor for CountDown {
+    type Msg = u8;
+    type State = Vec<u8>;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, id: Id, _: &Option<()>, o: &mut Out<Self>) -> Vec<u8> {
+        if id == Id(0) {
+            o.send(Id(1), 2);
+            o.send(Id(1), 1);
+        }
+        Vec::new()
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<Vec<u8>>, _: Id, msg: u8, _: &mut Out<Self>) {
+        state.to_mut().push(msg);
+    }
+}
+
+fn ordered_network() {
+    let received = |network| {
+        let model = ActorModel::<CountDown>::new((), ())
+            .actors([CountDown, CountDown])
+            .init_network(network);
+        let mut all = BTreeSet::new();
+        for s in graph(&model).states() {
+            all.insert((*s.actor_states[1]).clone());
+        }
+        all
+    };
+    let expected: BTreeSet<Vec<u8>> = [vec![], vec![2], vec![2, 1]].into_iter().collect();
+    assert!(received(Network::ordered()) == expected);
+    let expected: BTreeSet<Vec<u8>> =
+        [vec![], vec![1], vec![2], vec![1, 2], vec![2, 1]].into_iter().collect();
+    assert!(received(Network::unordered_nonduplicating()) == expected);
+}
+
+/// The first of two sends the same message twice, and the other counts them.
+struct Twice;
+
+impl Actor for Twice {
+    type Msg = ();
+    type State = usize;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, id: Id, _: &Option<()>, o: &mut Out<Self>) -> usize {
+        if id == Id(0) {
+            o.send(Id(1), ());
+            o.send(Id(1), ());
+        }
+        0
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<usize>, _: Id, _: (), _: &mut Out<Self>) {
+        *state.to_mut() += 1;
+    }
+}
+
+/// Every action sequence, with `>` for a delivery and `x` for a loss. The original only has one
+/// path to each state, so an absence here says more.
+fn sequences(network: Network<()>, lossy: bool) -> BTreeSet<String> {
+    let model = Within(
+        ActorModel::<Twice>::new((), ())
+            .actors([Twice, Twice])
+            .init_network(network)
+            .lossy(lossy)
+            .within_boundary(|_, s| *s.actor_states[1] < 4),
+    );
+    let mut found = BTreeSet::new();
+    let mut work = vec![(String::new(), model.init_states().remove(0))];
+    while let Some((path, state)) = work.pop() {
+        let mut actions = Vec::new();
+        model.actions(&state, &mut actions);
+        for a in actions {
+            let mut path = path.clone();
+            path.push(if matches!(a, ActorModelAction::Drop(_)) { 'x' } else { '>' });
+            if let Some(next) = model.next_state(&state, a) {
+                work.push((path, next));
+            }
+        }
+        found.insert(path);
+    }
+    found
+}
+
+fn copies_of_a_message() {
+    let s = sequences(Network::ordered(), false);
+    assert!(s.contains(">>") && !s.contains(">>>"));
+    let s = sequences(Network::ordered(), true);
+    assert!(s.contains(">>") && s.contains(">x") && s.contains("xx"));
+
+    // A lost message never arrives again.
+    let s = sequences(Network::unordered_duplicating(), false);
+    assert!(s.contains(">>>"));
+    let s = sequences(Network::unordered_duplicating(), true);
+    assert!(s.contains(">>>") && s.contains(">>x") && s.contains(">x") && s.contains("x"));
+    assert!(!s.contains("x>"));
+
+    let s = sequences(Network::unordered_nonduplicating(), false);
+    assert!(s.contains(">>") && !s.contains(">>>"));
+    let s = sequences(Network::unordered_nonduplicating(), true);
+    assert!(s.contains(">x") && s.contains("xx"));
+}
+
+struct Timer;
+
+impl Actor for Timer {
+    type Msg = ();
+    type State = ();
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) {
+        o.set_timer((), model_timeout());
+    }
+}
+
+fn timers() {
+    // With the timer, and then without.
+    assert!(graph(&ActorModel::<Timer>::new((), ()).actor(Timer)).stats().states == 2);
+}
+
+struct Chooser;
+
+impl Actor for Chooser {
+    type Msg = ();
+    type State = Option<u8>;
+    type Timer = ();
+    type Random = u8;
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> Option<u8> {
+        o.choose_random("key1", vec![3, 1, 2]);
+        None
+    }
+
+    fn on_random(&self, _: Id, state: &mut Cow<Option<u8>>, random: &u8, _: &mut Out<Self>) {
+        *state.to_mut() = Some(*random);
+    }
+}
+
+fn choices() {
+    let model = ActorModel::<Chooser>::new((), ()).actor(Chooser);
+    let g = graph(&model);
+    assert!(g.stats().states == 4);
+    // They are listed in order, whatever the actor's order.
+    assert!(*g.states()[1].actor_states[0] == Some(1));
+    assert!(*g.states()[3].actor_states[0] == Some(3));
+}
+
+struct Rechooser;
+
+impl Actor for Rechooser {
+    type Msg = ();
+    type State = Vec<u8>;
+    type Timer = ();
+    type Random = u8;
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> Vec<u8> {
+        o.choose_random("key1", vec![1]);
+        o.choose_random("key2", vec![2, 3]);
+        Vec::new()
+    }
+
+    fn on_random(&self, _: Id, state: &mut Cow<Vec<u8>>, random: &u8, o: &mut Out<Self>) {
+        if *random == 1 {
+            // Takes 2 away, or offers 3 again if the choice was already made.
+            o.choose_random("key2", vec![3]);
+        }
+        state.to_mut().push(*random);
+    }
+}
+
+fn replaced_choices() {
+    // [], [1], [1, 3], [2], [2, 1], [2, 1, 3], [3], [3, 1], [3, 1, 3]
+    assert!(graph(&ActorModel::<Rechooser>::new((), ()).actor(Rechooser)).stats().states == 9);
+}
+
+fn crashes() {
+    let model = |down| {
+        ActorModel::<Script<()>>::new((), ()).actors(vec![Script(Vec::new()); 3]).max_crashes(down)
+    };
+    // The three actors are up, or one of them is down.
+    assert!(graph(&model(1)).stats().states == 4);
+    assert!(graph(&model(2)).stats().states == 7);
+    assert!(graph(&model(3)).stats().states == 8);
+}
+
+struct Persistent;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Counters {
+    volatile: usize,
+    non_volatile: usize,
+}
+
+impl Actor for Persistent {
+    type Msg = ();
+    type State = Counters;
+    type Timer = ();
+    type Random = ();
+    type Storage = usize;
+
+    fn on_start(&self, _: Id, storage: &Option<usize>, o: &mut Out<Self>) -> Counters {
+        o.set_timer((), model_timeout());
+        Counters { volatile: 0, non_volatile: storage.unwrap_or(0) }
+    }
+
+    fn on_timeout(&self, _: Id, state: &mut Cow<Counters>, _: &(), o: &mut Out<Self>) {
+        let state = state.to_mut();
+        state.volatile += 1;
+        state.non_volatile += 1;
+        o.save(state.non_volatile);
+        if state.non_volatile < 3 {
+            o.set_timer((), model_timeout());
+        }
+    }
+}
+
+fn recovery() {
+    let model = ActorModel::<Persistent>::new((), ())
+        .actor(Persistent)
+        .property(Expectation::Sometimes, "recovered", |_, s| {
+            s.actor_states[0].non_volatile > s.actor_states[0].volatile
+        })
+        .max_crashes(1);
+    let end = follow(
+        &model,
+        vec![
+            ActorModelAction::Timeout(Id(0), ()),
+            ActorModelAction::Crash(Id(0)),
+            ActorModelAction::Recover(Id(0)),
+        ],
+    );
+    assert!((property(&model, "recovered").condition)(&model, &end));
+    assert!(end.timers_set[0].len() == 1);
+    // A crash stops the timers, but the old state stays visible.
+    let down = follow(
+        &model,
+        vec![ActorModelAction::Timeout(Id(0), ()), ActorModelAction::Crash(Id(0))],
+    );
+    assert!(down.crashed == vec![true] && down.timers_set[0].is_empty());
+    assert!(down.actor_states[0].volatile == 1);
+}
+
+/// The original panics on most of these.
+fn impossible_actions() {
+    let model = ActorModel::<Script<()>>::new((), ())
+        .actor(Script(Vec::new()))
+        .init_network(Network::unordered_nonduplicating());
+    let s = model.init_states().remove(0);
+    let e = || Envelope { src: Id(0), dst: Id(0), msg: () };
+    for a in [
+        ActorModelAction::Drop(e()),
+        ActorModelAction::Deliver { src: Id(0), dst: Id(7), msg: () },
+        ActorModelAction::Timeout(Id(7), ()),
+        ActorModelAction::Crash(Id(7)),
+        ActorModelAction::Recover(Id(0)),
+        ActorModelAction::Recover(Id(7)),
+        ActorModelAction::SelectRandom { actor: Id(7), key: String::new(), random: () },
+    ] {
+        assert!(model.next_state(&s, a).is_none());
+    }
+}

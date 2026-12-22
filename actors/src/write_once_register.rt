@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+//! An interface for actors that serve a write-once register, and clients that exercise it.
+
+use crate::client::{ClientState, Request};
+use crate::{Actor, Envelope, Id, Out, react};
+use sr_semantics::ConsistencyTester;
+use sr_semantics::write_once_register::{WORegister, WORegisterOp, WORegisterRet};
+use std::borrow::Cow;
+use std::fmt::Debug;
+use std::hash::Hash;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WORegisterMsg<RequestId, Value, InternalMsg> {
+    /// A message of the servers' own protocol.
+    Internal(InternalMsg),
+    /// Asks to write a value.
+    Put(RequestId, Value),
+    /// Asks for the value.
+    Get(RequestId),
+    PutOk(RequestId),
+    /// The register already has another value.
+    PutFail(RequestId),
+    GetOk(RequestId, Value),
+}
+
+impl<RequestId, Value, InternalMsg> WORegisterMsg<RequestId, Value, InternalMsg>
+where
+    Value: Clone + PartialEq,
+{
+    /// Records each `Put` and `Get`. Pass it to
+    /// [`record_msg_out`](crate::ActorModel::record_msg_out). An operation that the tester refuses
+    /// makes the history inconsistent from then on.
+    pub fn record_invocations<C, H>(_: &C, history: &H, e: Envelope<&Self>) -> Option<H>
+    where
+        H: Clone + ConsistencyTester<Id, WORegister<Value>>,
+    {
+        let op = match e.msg {
+            WORegisterMsg::Get(_) => WORegisterOp::Read,
+            WORegisterMsg::Put(_, value) => WORegisterOp::Write(value.clone()),
+            _ => return None,
+        };
+        let mut history = history.clone();
+        let _ = history.on_invoke(e.src, op);
+        Some(history)
+    }
+
+    /// Records each `PutOk`, `PutFail` and `GetOk`. Pass it to
+    /// [`record_msg_in`](crate::ActorModel::record_msg_in).
+    pub fn record_returns<C, H>(_: &C, history: &H, e: Envelope<&Self>) -> Option<H>
+    where
+        H: Clone + ConsistencyTester<Id, WORegister<Value>>,
+    {
+        let ret = match e.msg {
+            WORegisterMsg::GetOk(_, value) => WORegisterRet::ReadOk(Some(value.clone())),
+            WORegisterMsg::PutOk(_) => WORegisterRet::WriteOk,
+            WORegisterMsg::PutFail(_) => WORegisterRet::WriteFail,
+            _ => return None,
+        };
+        let mut history = history.clone();
+        let _ = history.on_return(e.dst, ret);
+        Some(history)
+    }
+}
+
+/// A server under test, or a client that writes `put_count` times and then reads. The servers have
+/// to come first in the model, since clients address them by position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WORegisterActor<Server> {
+    Client { put_count: usize, server_count: usize },
+    Server(Server),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WORegisterActorState<ServerState> {
+    Client(ClientState),
+    Server(ServerState),
+}
+
+/// The server's `Msg` has to be a [`WORegisterMsg`] with such requests and values.
+impl<Server, InternalMsg> Actor for WORegisterActor<Server>
+where
+    Server: Actor<Msg = WORegisterMsg<u64, char, InternalMsg>>,
+    InternalMsg: Clone + Debug + Ord + Hash,
+{
+    type Msg = WORegisterMsg<u64, char, InternalMsg>;
+    type Timer = Server::Timer;
+    type State = WORegisterActorState<Server::State>;
+    type Storage = Server::Storage;
+    type Random = Server::Random;
+
+    fn on_start(&self, id: Id, storage: &Option<Self::Storage>, o: &mut Out<Self>) -> Self::State {
+        match self {
+            WORegisterActor::Client { put_count, server_count } => {
+                let mut state = ClientState::default();
+                if *put_count > 0 {
+                    let request = state.request(id, *put_count, *server_count);
+                    o.send(request.server, request.into());
+                }
+                WORegisterActorState::Client(state)
+            }
+            WORegisterActor::Server(server) => {
+                WORegisterActorState::Server(o.nest(|o| server.on_start(id, storage, o)))
+            }
+        }
+    }
+
+    fn on_msg(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        src: Id,
+        msg: Self::Msg,
+        o: &mut Out<Self>,
+    ) {
+        match (self, &**state) {
+            (WORegisterActor::Client { put_count, server_count }, WORegisterActorState::Client(c)) => {
+                let mut c = c.clone();
+                match msg {
+                    WORegisterMsg::PutOk(request) | WORegisterMsg::PutFail(request)
+                        if c.awaiting == Some(request) =>
+                    {
+                        let request = c.request(id, *put_count, *server_count);
+                        o.send(request.server, request.into());
+                    }
+                    WORegisterMsg::GetOk(request, _) if c.awaiting == Some(request) => c.finish(),
+                    _ => return,
+                }
+                *state = Cow::Owned(WORegisterActorState::Client(c));
+            }
+            (WORegisterActor::Server(server), WORegisterActorState::Server(s)) => {
+                let next = react(s, |s| o.nest(|o| server.on_msg(id, s, src, msg, o)));
+                if let Some(s) = next {
+                    *state = Cow::Owned(WORegisterActorState::Server(s));
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn on_timeout(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        timer: &Self::Timer,
+        o: &mut Out<Self>,
+    ) {
+        if let (WORegisterActor::Server(server), WORegisterActorState::Server(s)) = (self, &**state) {
+            if let Some(s) = react(s, |s| o.nest(|o| server.on_timeout(id, s, timer, o))) {
+                *state = Cow::Owned(WORegisterActorState::Server(s));
+            }
+        }
+    }
+
+    fn on_random(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        random: &Self::Random,
+        o: &mut Out<Self>,
+    ) {
+        if let (WORegisterActor::Server(server), WORegisterActorState::Server(s)) = (self, &**state) {
+            if let Some(s) = react(s, |s| o.nest(|o| server.on_random(id, s, random, o))) {
+                *state = Cow::Owned(WORegisterActorState::Server(s));
+            }
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            WORegisterActor::Client { .. } => "Client".to_string(),
+            WORegisterActor::Server(server) => server.name(),
+        }
+    }
+}
+
+impl<InternalMsg> From<Request> for WORegisterMsg<u64, char, InternalMsg> {
+    fn from(request: Request) -> Self {
+        match request.value {
+            Some(value) => WORegisterMsg::Put(request.id, value),
+            None => WORegisterMsg::Get(request.id),
+        }
+    }
+}

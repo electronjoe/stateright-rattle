@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+use sr_actors::ordered_reliable_link::{ActorWrapper, MsgWrapper, TimerWrapper};
+use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Out, model_timeout};
+use stateright::temporal::Verdict;
+use stateright::{Expectation, Model};
+use std::borrow::Cow;
+use test_support::{Within, assert_safety, follow, graph, property, verdict};
+
+enum TestActor {
+    Sender { receiver: Id },
+    Receiver,
+}
+
+impl Actor for TestActor {
+    type Msg = u64;
+    /// What it received.
+    type State = Vec<(Id, u64)>;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> Self::State {
+        if let TestActor::Sender { receiver } = self {
+            o.send(*receiver, 42);
+            o.send(*receiver, 43);
+        }
+        Vec::new()
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<Self::State>, src: Id, msg: u64, _: &mut Out<Self>) {
+        state.to_mut().push((src, msg));
+    }
+}
+
+pub fn test() {
+    delivers_once_in_order();
+    keeps_the_state_of_a_timeout();
+}
+
+fn delivers_once_in_order() {
+    let wrap = |a| ActorWrapper::with_default_timeout(a);
+    let model = ActorModel::<ActorWrapper<TestActor>>::new((), ())
+        .actor(wrap(TestActor::Sender { receiver: Id(1) }))
+        .actor(wrap(TestActor::Receiver))
+        .lossy(true)
+        .property(Expectation::Always, "no redelivery", |_, s| {
+            let received = &s.actor_states[1].wrapped_state;
+            let count = |n| received.iter().filter(|(_, v)| *v == n).count();
+            count(42) < 2 && count(43) < 2
+        })
+        .property(Expectation::Always, "ordered", |_, s| {
+            let received = &s.actor_states[1].wrapped_state;
+            for i in 1..received.len() {
+                if received[i - 1].1 > received[i].1 {
+                    return false;
+                }
+            }
+            true
+        })
+        .property(Expectation::Sometimes, "delivered", |_, s| {
+            s.actor_states[1].wrapped_state == vec![(Id(0), 42), (Id(0), 43)]
+        })
+        .within_boundary(|_, s| s.network.len() < 4);
+    let model = Within(model);
+    let g = graph(&model);
+    println!("link: {} states", g.stats().states);
+    assert_safety(&g, &model.0);
+    assert!(verdict(&g, &model.0, "ordered") == Verdict::Verified);
+    let deliver = |seq, n| {
+        let msg = MsgWrapper::Deliver(seq, n);
+        ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg }
+    };
+    // Without a loss, this leaves the boundary at its last step.
+    let end = follow(&model.0, vec![deliver(1, 42), deliver(2, 43)]);
+    assert!((property(&model.0, "delivered").condition)(&model.0, &end));
+}
+
+struct Ticker;
+
+impl Actor for Ticker {
+    type Msg = ();
+    type State = u8;
+    type Timer = ();
+    type Random = u8;
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> u8 {
+        o.set_timer((), model_timeout());
+        o.choose_random("jump", vec![10]);
+        0
+    }
+
+    fn on_timeout(&self, _: Id, state: &mut Cow<u8>, _: &(), _: &mut Out<Self>) {
+        *state.to_mut() += 1;
+    }
+
+    fn on_random(&self, _: Id, state: &mut Cow<u8>, random: &u8, _: &mut Out<Self>) {
+        *state.to_mut() += random;
+    }
+}
+
+/// The original loses the state that an actor has after its own timer, and has no choices.
+fn keeps_the_state_of_a_timeout() {
+    let model = ActorModel::<ActorWrapper<Ticker>>::new((), ())
+        .actor(ActorWrapper::with_default_timeout(Ticker));
+    let jump = ActorModelAction::SelectRandom { actor: Id(0), key: "jump".to_string(), random: 10 };
+    let end = follow(
+        &model,
+        vec![ActorModelAction::Timeout(Id(0), TimerWrapper::User(())), jump],
+    );
+    assert!(end.actor_states[0].wrapped_state == 11);
+}
