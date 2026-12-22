@@ -2,7 +2,7 @@
 //! An interface for actors that serve a write-once register, and clients that exercise it.
 
 use crate::client::{ClientState, Request};
-use crate::{Actor, Envelope, Id, Out, react};
+use crate::{Actor, Envelope, Id, Out, nest, react};
 use sr_checker::{Rewrite, RewritePlan};
 use sr_semantics::ConsistencyTester;
 use sr_semantics::write_once_register::{WORegister, WORegisterOp, WORegisterRet};
@@ -100,7 +100,7 @@ where
                 WORegisterActorState::Client(state)
             }
             WORegisterActor::Server(server) => {
-                WORegisterActorState::Server(o.nest(|o| server.on_start(id, storage, o)))
+                WORegisterActorState::Server(nest(&mut o.commands, |o| server.on_start(id, storage, o)))
             }
         }
     }
@@ -129,7 +129,7 @@ where
                 *state = Cow::Owned(WORegisterActorState::Client(c));
             }
             (WORegisterActor::Server(server), WORegisterActorState::Server(s)) => {
-                let next = react(s, |s| o.nest(|o| server.on_msg(id, s, src, msg, o)));
+                let next = react(s, |s| nest(&mut o.commands, |o| server.on_msg(id, s, src, msg, o)));
                 if let Some(s) = next {
                     *state = Cow::Owned(WORegisterActorState::Server(s));
                 }
@@ -146,7 +146,7 @@ where
         o: &mut Out<Self>,
     ) {
         if let (WORegisterActor::Server(server), WORegisterActorState::Server(s)) = (self, &**state) {
-            if let Some(s) = react(s, |s| o.nest(|o| server.on_timeout(id, s, timer, o))) {
+            if let Some(s) = react(s, |s| nest(&mut o.commands, |o| server.on_timeout(id, s, timer, o))) {
                 *state = Cow::Owned(WORegisterActorState::Server(s));
             }
         }
@@ -160,7 +160,7 @@ where
         o: &mut Out<Self>,
     ) {
         if let (WORegisterActor::Server(server), WORegisterActorState::Server(s)) = (self, &**state) {
-            if let Some(s) = react(s, |s| o.nest(|o| server.on_random(id, s, random, o))) {
+            if let Some(s) = react(s, |s| nest(&mut o.commands, |o| server.on_random(id, s, random, o))) {
                 *state = Cow::Owned(WORegisterActorState::Server(s));
             }
         }

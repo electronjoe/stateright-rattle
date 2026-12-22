@@ -62,7 +62,12 @@ where
     H: Clone,
 {
     /// A model with no actors yet, and an [`Network::UnorderedDuplicating`] network.
-    pub fn new(cfg: C, init_history: H) -> Self {
+    pub fn new(cfg: C, init_history: H) -> Self
+    where
+        A: 'static,
+        C: 'static,
+        H: 'static,
+    {
         ActorModel {
             actors: Vec::new(),
             cfg,
