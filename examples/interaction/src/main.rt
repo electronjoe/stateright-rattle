@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use interaction_model::model;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(interaction);
+}
+
+fn interaction(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => model()
+            .checker()
+            .threads(example_cli::threads())
+            .target_max_depth(30)
+            .spawn_bfs()
+            .report(&mut WriteReporter::new(&mut std::io::stdout()))
+            .assert_properties(),
+        _ => {
+            println!("USAGE:");
+            println!("  interaction check");
+        }
+    }
+    Ok(())
+}

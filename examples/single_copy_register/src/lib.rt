@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+//! Servers that each hold their own copy of a register, with no consensus. So it is linearizable
+//! only if there is one server. Ported from Stateright's `examples/single-copy-register.rs`.
+
+use sr_actors::register::{RegisterActor, RegisterMsg};
+use sr_actors::{Actor, ActorModel, Id, Network, Out};
+use sr_semantics::LinearizabilityTester;
+use sr_semantics::register::Register;
+use stateright::Expectation;
+use std::borrow::Cow;
+
+pub type Msg = RegisterMsg<u64, char, ()>;
+
+pub struct SingleCopyActor;
+
+impl Actor for SingleCopyActor {
+    type Msg = Msg;
+    type Timer = ();
+    type State = char;
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> char {
+        '\0'
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<char>, src: Id, msg: Msg, o: &mut Out<Self>) {
+        match msg {
+            RegisterMsg::Put(request, value) => {
+                *state.to_mut() = value;
+                o.send(src, RegisterMsg::PutOk(request));
+            }
+            RegisterMsg::Get(request) => o.send(src, RegisterMsg::GetOk(request, **state)),
+            _ => (),
+        }
+    }
+}
+
+pub type SingleCopyModel =
+    ActorModel<RegisterActor<SingleCopyActor>, (), LinearizabilityTester<Id, Register<char>>>;
+
+pub fn model(client_count: usize, server_count: usize, network: Network<Msg>) -> SingleCopyModel {
+    let mut model = ActorModel::new((), LinearizabilityTester::new(Register('\0')));
+    for _ in 0..server_count {
+        model = model.actor(RegisterActor::Server(SingleCopyActor));
+    }
+    for _ in 0..client_count {
+        model = model.actor(RegisterActor::Client { put_count: 1, server_count });
+    }
+    model
+        .init_network(network)
+        .property(Expectation::Always, "linearizable", |_, state| {
+            state.history.serialized_history().is_some()
+        })
+        .property(Expectation::Sometimes, "value chosen", |_, state| {
+            state.network.deliverable().iter().any(|e| match e.msg {
+                RegisterMsg::GetOk(_, value) => *value != '\0',
+                _ => false,
+            })
+        })
+        .record_msg_in(RegisterMsg::record_returns)
+        .record_msg_out(RegisterMsg::record_invocations)
+}

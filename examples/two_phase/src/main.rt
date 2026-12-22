@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+use two_phase_model::TwoPhaseSys;
+
+fn main() {
+    example_cli::run(two_phase);
+}
+
+fn two_phase(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let rms = args.next_or(2)?;
+            println!("Checking two phase commit with {} resource managers.", rms);
+            TwoPhaseSys { rms }
+                .checker()
+                .threads(example_cli::threads())
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        "check-sym" => {
+            let rms = args.next_or(2)?;
+            println!(
+                "Checking two phase commit with {} resource managers using symmetry reduction.",
+                rms
+            );
+            TwoPhaseSys { rms }
+                .checker()
+                .threads(example_cli::threads())
+                .symmetry()
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  two-phase check [RESOURCE_MANAGER_COUNT]");
+            println!("  two-phase check-sym [RESOURCE_MANAGER_COUNT]");
+        }
+    }
+    Ok(())
+}

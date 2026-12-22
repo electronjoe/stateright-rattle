@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "example_cli",
+    deps = ["@rattle//library/std"],
+)

@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+//! Actors that ping their peers on two timers, and renew a third that does nothing. Ported from
+//! Stateright's `examples/timers.rs`.
+
+use sr_actors::{Actor, ActorModel, Id, Network, Out, model_peers, model_timeout};
+use stateright::Expectation;
+use std::borrow::Cow;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PingerMsg {
+    Ping,
+    Pong,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PingerTimer {
+    /// Pings the peers with an even position.
+    Even,
+    Odd,
+    NoOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PingerState {
+    pub sent: usize,
+    pub received: usize,
+}
+
+pub struct PingerActor {
+    pub peer_ids: Vec<Id>,
+}
+
+impl Actor for PingerActor {
+    type Msg = PingerMsg;
+    type Timer = PingerTimer;
+    type State = PingerState;
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> PingerState {
+        o.set_timer(PingerTimer::Even, model_timeout());
+        o.set_timer(PingerTimer::Odd, model_timeout());
+        o.set_timer(PingerTimer::NoOp, model_timeout());
+        PingerState { sent: 0, received: 0 }
+    }
+
+    fn on_msg(
+        &self,
+        _: Id,
+        state: &mut Cow<PingerState>,
+        src: Id,
+        msg: PingerMsg,
+        o: &mut Out<Self>,
+    ) {
+        match msg {
+            PingerMsg::Ping => o.send(src, PingerMsg::Pong),
+            PingerMsg::Pong => state.to_mut().received += 1,
+        }
+    }
+
+    fn on_timeout(
+        &self,
+        _: Id,
+        state: &mut Cow<PingerState>,
+        timer: &PingerTimer,
+        o: &mut Out<Self>,
+    ) {
+        o.set_timer(timer.clone(), model_timeout());
+        let parity = match timer {
+            PingerTimer::Even => 0,
+            PingerTimer::Odd => 1,
+            PingerTimer::NoOp => return,
+        };
+        for &dst in &self.peer_ids {
+            if dst.0 % 2 == parity {
+                state.to_mut().sent += 1;
+                o.send(dst, PingerMsg::Ping);
+            }
+        }
+    }
+}
+
+/// The counts have no bound, so nor has the model. Limit the depth.
+pub fn model(server_count: usize, network: Network<PingerMsg>) -> ActorModel<PingerActor> {
+    let mut model = ActorModel::new((), ()).init_network(network);
+    for i in 0..server_count {
+        model = model.actor(PingerActor { peer_ids: model_peers(i, server_count) });
+    }
+    model.property(Expectation::Always, "true", |_, _| true)
+}

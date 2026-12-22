@@ -1,0 +1,355 @@
+#![dialect(Rust)]
+//! The Raft consensus algorithm, with crashes. Ported from Stateright's `examples/raft.rs`.
+
+use sr_actors::{Actor, ActorModel, Id, Network, Out, model_timeout};
+use stateright::Expectation;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogEntry {
+    pub term: usize,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NodeState {
+    pub id: usize,
+    pub current_term: usize,
+    pub voted_for: Option<usize>,
+    pub log: Vec<LogEntry>,
+    pub commit_length: usize,
+    pub current_role: Role,
+    pub current_leader: Option<usize>,
+    pub votes_received: BTreeSet<usize>,
+    /// As a leader, how much of the log each node was sent, and how much it has.
+    pub sent_length: Vec<usize>,
+    pub acked_length: Vec<usize>,
+    pub delivered_messages: Vec<Vec<u8>>,
+    /// Payloads that wait for a leader.
+    pub buffer: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RaftMessage {
+    VoteRequest { cid: usize, cterm: usize, clog_length: usize, clog_term: usize },
+    VoteResponse { voter_id: usize, term: usize, granted: bool },
+    LogRequest {
+        leader_id: usize,
+        term: usize,
+        prefix_len: usize,
+        prefix_term: usize,
+        leader_commit: usize,
+        suffix: Vec<LogEntry>,
+    },
+    LogResponse { follower: usize, term: usize, ack: usize, success: bool },
+    Broadcast(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RaftTimer {
+    ElectionTimeout,
+    ReplicationTimeout,
+}
+
+pub struct RaftActor {
+    /// How many nodes there are, including this one.
+    pub nodes: usize,
+}
+
+impl NodeState {
+    fn new(id: usize, nodes: usize) -> Self {
+        NodeState {
+            id,
+            current_term: 0,
+            voted_for: None,
+            log: Vec::new(),
+            commit_length: 0,
+            current_role: Role::Follower,
+            current_leader: None,
+            votes_received: BTreeSet::new(),
+            sent_length: vec![0; nodes],
+            acked_length: vec![0; nodes],
+            delivered_messages: Vec::new(),
+            buffer: Vec::new(),
+        }
+    }
+
+    fn last_term(&self) -> usize {
+        match self.log.last() {
+            Some(entry) => entry.term,
+            None => 0,
+        }
+    }
+
+    /// Another node is in a later term.
+    fn follow_term(&mut self, term: usize) {
+        self.current_term = term;
+        self.current_role = Role::Follower;
+        self.voted_for = None;
+    }
+
+    /// Applies the log up to `length`.
+    fn commit(&mut self, length: usize) {
+        for i in self.commit_length..length {
+            self.delivered_messages.push(self.log[i].payload.clone());
+        }
+        self.commit_length = length;
+    }
+
+    fn append_entries(&mut self, prefix_len: usize, leader_commit: usize, suffix: Vec<LogEntry>) {
+        if !suffix.is_empty() && self.log.len() > prefix_len {
+            let last = self.log.len().min(prefix_len + suffix.len()) - 1;
+            if self.log[last].term != suffix[last - prefix_len].term {
+                self.log.truncate(prefix_len);
+            }
+        }
+        for i in self.log.len()..prefix_len + suffix.len() {
+            self.log.push(suffix[i - prefix_len].clone());
+        }
+        if leader_commit > self.commit_length {
+            self.commit(leader_commit);
+        }
+    }
+
+    /// Commits as much as a majority has, if its end is of this term.
+    fn commit_log_entries(&mut self) {
+        let min_acks = (self.acked_length.len() + 1).div_ceil(2);
+        let mut ready = 0;
+        for length in self.commit_length + 1..self.log.len() + 1 {
+            if self.acked_length.iter().filter(|n| **n >= length).count() >= min_acks {
+                ready = length;
+            }
+        }
+        if ready > 0 && self.log[ready - 1].term == self.current_term {
+            self.commit(ready);
+        }
+    }
+
+    /// Sends a node what it lacks of the log.
+    fn replicate_to(&self, follower: usize, o: &mut Out<RaftActor>) {
+        let prefix_len = self.sent_length[follower];
+        let request = RaftMessage::LogRequest {
+            leader_id: self.id,
+            term: self.current_term,
+            prefix_len,
+            prefix_term: if prefix_len > 0 { self.log[prefix_len - 1].term } else { 0 },
+            leader_commit: self.commit_length,
+            suffix: self.log[prefix_len..].to_vec(),
+        };
+        o.send(Id::from(follower), request);
+    }
+
+    /// Sends every other node what it lacks, if this is the leader.
+    fn replicate(&self, o: &mut Out<RaftActor>) {
+        if self.current_role == Role::Leader {
+            for i in 0..self.sent_length.len() {
+                if i != self.id {
+                    self.replicate_to(i, o);
+                }
+            }
+        }
+    }
+}
+
+impl Actor for RaftActor {
+    type Msg = RaftMessage;
+    type Timer = RaftTimer;
+    type State = NodeState;
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, id: Id, _: &Option<()>, o: &mut Out<Self>) -> NodeState {
+        o.set_timer(RaftTimer::ElectionTimeout, model_timeout());
+        o.set_timer(RaftTimer::ReplicationTimeout, model_timeout());
+        // Each node has one message for all, its own number.
+        o.send(id, RaftMessage::Broadcast(id.0.to_string().into_bytes()));
+        NodeState::new(id.into(), self.nodes)
+    }
+
+    fn on_msg(
+        &self,
+        _: Id,
+        state: &mut Cow<NodeState>,
+        _: Id,
+        msg: RaftMessage,
+        o: &mut Out<Self>,
+    ) {
+        // As in the original, even an ignored message counts as a step.
+        let state = state.to_mut();
+        match msg {
+            RaftMessage::VoteRequest { cid, cterm, clog_length, clog_term } => {
+                if cterm > state.current_term {
+                    state.follow_term(cterm);
+                }
+                let last_term = state.last_term();
+                let log_ok = clog_term > last_term
+                    || (clog_term == last_term && clog_length >= state.log.len());
+                let free = state.voted_for.is_none() || state.voted_for == Some(cid);
+                let granted = cterm == state.current_term && log_ok && free;
+                if granted {
+                    state.voted_for = Some(cid);
+                }
+                let (voter_id, term) = (state.id, state.current_term);
+                o.send(Id::from(cid), RaftMessage::VoteResponse { voter_id, term, granted });
+            }
+            RaftMessage::VoteResponse { voter_id, term, granted } => {
+                if state.current_role == Role::Candidate && term == state.current_term && granted {
+                    state.votes_received.insert(voter_id);
+                    if state.votes_received.len() >= (self.nodes + 1).div_ceil(2) {
+                        state.current_role = Role::Leader;
+                        state.current_leader = Some(state.id);
+                        for payload in state.buffer.drain(..) {
+                            o.send(Id::from(state.id), RaftMessage::Broadcast(payload));
+                        }
+                        for i in 0..self.nodes {
+                            if i != state.id {
+                                state.sent_length[i] = state.log.len();
+                                state.acked_length[i] = 0;
+                            }
+                        }
+                        state.replicate(o);
+                    }
+                } else if term > state.current_term {
+                    state.follow_term(term);
+                    o.set_timer(RaftTimer::ElectionTimeout, model_timeout());
+                }
+            }
+            RaftMessage::LogRequest {
+                leader_id,
+                term,
+                prefix_len,
+                prefix_term,
+                leader_commit,
+                suffix,
+            } => {
+                if term > state.current_term {
+                    state.current_term = term;
+                    state.voted_for = None;
+                }
+                if term == state.current_term {
+                    state.current_role = Role::Follower;
+                    state.current_leader = Some(leader_id);
+                    o.set_timer(RaftTimer::ElectionTimeout, model_timeout());
+                }
+                let log_ok = state.log.len() >= prefix_len
+                    && (prefix_len == 0 || state.log[prefix_len - 1].term == prefix_term);
+                let success = term == state.current_term && log_ok;
+                let mut ack = 0;
+                if success {
+                    ack = prefix_len + suffix.len();
+                    state.append_entries(prefix_len, leader_commit, suffix);
+                }
+                let (follower, term) = (state.id, state.current_term);
+                let response = RaftMessage::LogResponse { follower, term, ack, success };
+                o.send(Id::from(leader_id), response);
+            }
+            RaftMessage::LogResponse { follower, term, ack, success } => {
+                if term == state.current_term && state.current_role == Role::Leader {
+                    if success && ack >= state.acked_length[follower] {
+                        state.sent_length[follower] = ack;
+                        state.acked_length[follower] = ack;
+                        state.commit_log_entries();
+                    } else if state.sent_length[follower] > 0 {
+                        state.sent_length[follower] -= 1;
+                        state.replicate_to(follower, o);
+                    }
+                } else if term > state.current_term {
+                    state.follow_term(term);
+                    o.set_timer(RaftTimer::ElectionTimeout, model_timeout());
+                }
+            }
+            RaftMessage::Broadcast(payload) => {
+                if state.current_role == Role::Leader {
+                    state.log.push(LogEntry { term: state.current_term, payload });
+                    state.acked_length[state.id] = state.log.len();
+                    state.replicate(o);
+                } else if let Some(leader) = state.current_leader {
+                    o.send(Id::from(leader), RaftMessage::Broadcast(payload));
+                } else {
+                    state.buffer.push(payload);
+                }
+            }
+        }
+    }
+
+    fn on_timeout(
+        &self,
+        _: Id,
+        state: &mut Cow<NodeState>,
+        timer: &RaftTimer,
+        o: &mut Out<Self>,
+    ) {
+        let state = state.to_mut();
+        match timer {
+            RaftTimer::ElectionTimeout => {
+                if state.current_role == Role::Leader {
+                    return;
+                }
+                let id = state.id;
+                state.current_term += 1;
+                state.voted_for = Some(id);
+                state.current_role = Role::Candidate;
+                state.votes_received.clear();
+                state.votes_received.insert(id);
+                let request = RaftMessage::VoteRequest {
+                    cid: id,
+                    cterm: state.current_term,
+                    clog_length: state.log.len(),
+                    clog_term: state.last_term(),
+                };
+                for i in 0..self.nodes {
+                    if i != id {
+                        o.send(Id::from(i), request.clone());
+                    }
+                }
+            }
+            RaftTimer::ReplicationTimeout => state.replicate(o),
+        }
+    }
+}
+
+/// The terms have no bound, so nor has the model. Limit the depth.
+pub fn model(server_count: usize, network: Network<RaftMessage>) -> ActorModel<RaftActor> {
+    let mut model = ActorModel::new((), ()).max_crashes(server_count.saturating_sub(1) / 2);
+    for _ in 0..server_count {
+        model = model.actor(RaftActor { nodes: server_count });
+    }
+    model
+        .init_network(network)
+        .property(Expectation::Sometimes, "Election Liveness", |_, state| {
+            state.actor_states.iter().any(|s| s.current_role == Role::Leader)
+        })
+        .property(Expectation::Sometimes, "Log Liveness", |_, state| {
+            state.actor_states.iter().any(|s| s.commit_length > 0)
+        })
+        // A term has at most one leader.
+        .property(Expectation::Always, "Election Safety", |_, state| {
+            let mut terms = BTreeSet::new();
+            for s in &state.actor_states {
+                if s.current_role == Role::Leader && !terms.insert(s.current_term) {
+                    return false;
+                }
+            }
+            true
+        })
+        // No two servers apply different entries at the same position.
+        .property(Expectation::Always, "State Machine Safety", |_, state| {
+            for a in &state.actor_states {
+                for b in &state.actor_states {
+                    let common = a.delivered_messages.len().min(b.delivered_messages.len());
+                    if a.delivered_messages[..common] != b.delivered_messages[..common] {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+}
