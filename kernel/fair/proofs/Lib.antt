@@ -1,0 +1,82 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.sr_kernel_fair.crate.needs use
+    edges_fall-returns-clause-sound-goal, goes_on-returns-goal, leads_to-returns-clause-sound-goal, no_fair_run-returns-clause-sound-goal,
+    rest-loop-next-preserved-goal, unfair-returns-clause-sound-goal
+from Rattle.sr_kernel_fair.specs use Goes_on, In, Peeled, blamed, component_of
+from Rattle.sr_kernel_fair.specs.Lemmas.Peeling use inside, leads, none_fair, peeled, same_class
+from Rattle.sr_kernel_word.specs.Lemmas.Words use length_more, one_more
+from RattleGenerated.Prelude use Bool, List, Some, false, inl, inr, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+from std.List use append-nil, append_assoc
+from std.Path use subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc)
+
+pub unfair-returns-clause-sound {𝓁} : unfair-returns-clause-sound-goal {𝓁}
+unfair-returns-clause-sound known is =
+    let all : Peeled known.args.out.now known.args.classes.now known.args.levels.now known.args.live.now
+          = grind_qf in
+    peeled known.args.out.now known.args.classes.now known.args.levels.now known.args.live.now all
+
+pub no_fair_run-returns-clause-sound {𝓁} : no_fair_run-returns-clause-sound-goal {𝓁}
+no_fair_run-returns-clause-sound known is = elim known.after-if-closed.branch [
+  | inl way ↦ none_fair known.args.out.now known.args.roots.now known.args.inside.now known.args.classes.now
+      (known.closed.ensures.sound way.if-closed.is) (way.unfair.ensures.sound way.if-unfair.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub leads_to-returns-clause-sound {𝓁} : leads_to-returns-clause-sound-goal {𝓁}
+leads_to-returns-clause-sound known is = elim known.after-if-closed.branch [
+  | inl way ↦ leads known.args.out.now known.args.roots.now known.args.inside.now known.args.trigger.now
+      known.args.goal.now known.args.pending.now known.args.classes.now
+      (known.closed.ensures.sound way.if-closed.is) (way.awaits.ensures.sound way.if-awaits.is)
+      (way.unfair.ensures.sound way.if-unfair.is)
+  | inr way ↦ absurd (grind_qf only (is, way.value-is))
+]
+
+pub rest-loop-next-preserved {𝓁} : rest-loop-next-preserved-goal {𝓁}
+rest-loop-next-preserved known =
+    subst (λ all. (length all ≤ length known.args.live.now)
+          × ((k : ℕ) → k < length all → In known.args.live.now k
+              → Goes_on known.args.classes.now known.args.level.now k → In all k))
+      (sym known.push.ensures.value)
+      (omega (length_more known.loop-next.next known.after-if-has.value, known.loop-next-test.is,
+          known.len.ensures.value, known.len-2.ensures.value),
+        one_more
+          (λ k b. In known.args.live.now k → Goes_on known.args.classes.now known.args.level.now k → b ≡ true)
+          known.loop-next.next known.after-if-has.value false known.loop-next.invariant.1 last)
+  where
+    last : In known.args.live.now (length known.loop-next.next)
+        → Goes_on known.args.classes.now known.args.level.now (length known.loop-next.next)
+        → known.after-if-has.value ≡ true
+    last lives on =
+        let same : known.len-s.result ≡ length known.loop-next.next = known.len-s.ensures.value in
+        let further : known.goes_on-further.result ≡ true = known.goes_on-further.ensures.value
+              (subst (Goes_on known.args.classes.now known.args.level.now) (sym same) on) in
+        grind_qf
+
+pub edges_fall-returns-clause-sound {𝓁} : edges_fall-returns-clause-sound-goal {𝓁}
+edges_fall-returns-clause-sound known _ slot t at lives =
+    known.loop-slot.invariant slot t
+      (omega (inside known.args.targets.now slot t at, known.loop-slot-test.is, known.len.ensures.value)) at lives
+
+pub goes_on-returns {𝓁} : goes_on-returns-goal {𝓁}
+goes_on-returns known (class, is, strong, off) = elim known.after-if-blamed-len.branch [
+  | inl way ↦ way.value-is
+  | inr way ↦ absurd (elim way.not-then-blamed-len.branch [
+      | inl how ↦ omega (inside known.args.classes.now known.number-blamed.result class at, how.if-blamed-len.is,
+          known.len.ensures.value)
+      | inr (inl how) ↦ (let same = same_class how.element-classes.value class (sym how.element-classes.is ∙ at) in
+          grind_qf only (same, how.if-strong.is, strong))
+      | inr (inr how) ↦ (let same = same_class how.element-classes.value class (sym how.element-classes.is ∙ at) in
+          grind_qf)
+    ])
+]
+  where
+    here : known.number-blamed.result ≡ blamed known.args.level.now (component_of known.args.level.now known.args.s)
+    here = grind_qf
+    at : get_elem? known.args.classes.now known.number-blamed.result ≡ Some class
+    at = subst (λ n. get_elem? known.args.classes.now n ≡ Some class) (sym here) is

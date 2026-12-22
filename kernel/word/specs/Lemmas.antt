@@ -1,3 +1,4 @@
 -- Lemmas that other crates may import.
 
+pub mod Rows
 pub mod Words

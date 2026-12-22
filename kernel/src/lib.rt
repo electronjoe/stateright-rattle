@@ -19,6 +19,23 @@ pub fn invariant(out: &[Vec<usize>], roots: &[usize], inside: &[bool], holds: &[
     closed(out, roots, inside) && subset(inside, holds)
 }
 
+/// `inside` has the roots, and no edge leaves it.
+pub fn closed(out: &[Vec<usize>], roots: &[usize], inside: &[bool]) -> bool
+    ensures sound { result ≡ true → specs.Closed out.now roots.now inside.now }
+{
+    if !all_in(inside, roots) {
+        return false;
+    }
+    let mut s = 0;
+    while s < inside.len() {
+        if inside[s] && !all_in(inside, row(out, s)) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
 /// The hops are edges that lead from the root `start` to `end`.
 pub fn reaches(
     out: &[Vec<usize>],
@@ -140,22 +157,6 @@ pub fn trapped(
 }
 
 // The parts. Their clauses use `specs/Parts.antt`, which nobody has to read to trust the above.
-
-fn closed(out: &[Vec<usize>], roots: &[usize], inside: &[bool]) -> bool
-    ensures sound { result ≡ true → specs.Closed out.now roots.now inside.now }
-{
-    if !all_in(inside, roots) {
-        return false;
-    }
-    let mut s = 0;
-    while s < inside.len() {
-        if inside[s] && !all_in(inside, row(out, s)) {
-            return false;
-        }
-        s += 1;
-    }
-    true
-}
 
 fn goes_on(out: &[Vec<usize>], s: usize) -> bool
     ensures sound { result ≡ true → specs.Goes_on out.now s }

@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+//! Checks what the search for fair cycles finds in random graphs: its certificates prove that there is no
+//! fair path, its lassos are fair, and no certificate passes for a graph that has one.
+
+use sr_kernel::lasso;
+use sr_kernel_fair::{Class, Level, no_fair_run, unfair};
+use sr_kernel_word::{strongly_fair, weakly_fair};
+use stateright::temporal::streett::{Certificate, Missing, Streett};
+use stateright::temporal::{Limits, Rows};
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Up to 7 nodes with 2 classes. Taking a class requires that it is enabled.
+fn random(r: &mut Random) -> Streett {
+    let n = 1 + r.below(7) as u32;
+    let mut rows = Rows::new();
+    let mut enabled = Vec::new();
+    let mut taken = Vec::new();
+    for v in 0..n {
+        let mut any = 0;
+        let mut targets = if v + 1 < n { vec![v + 1] } else { vec![] };
+        for _ in 0..r.below(3) {
+            targets.push(r.below(n as u64) as u32);
+        }
+        for w in targets {
+            rows.target.push(w);
+            taken.push(r.below(4) & r.below(4));
+            any |= taken[taken.len() - 1];
+        }
+        enabled.push(any | (r.below(4) & r.below(4)));
+        rows.close();
+    }
+    let strong = vec![r.below(2) == 0, r.below(2) == 0];
+    Streett { roots: vec![0], rows, strong, words: 1, enabled, taken, hidden: Vec::new() }
+}
+
+/// The graph as the kernel wants it.
+fn graph(g: &Streett) -> Vec<Vec<usize>> {
+    (0..g.nodes()).map(|v| g.rows.row(v).iter().map(|&w| w as usize).collect()).collect()
+}
+
+fn classes(g: &Streett) -> Vec<Class> {
+    let bit = |bits: &[u64], j: usize| bits[j / 64] >> (j % 64) & 1 == 1;
+    (0..g.strong.len())
+        .map(|j| Class {
+            strong: g.strong[j],
+            enabled: (0..g.nodes()).map(|v| bit(g.enabled(v), j)).collect(),
+            taken: (0..g.nodes())
+                .map(|v| (g.rows.start[v]..g.rows.start[v + 1]).map(|e| bit(g.taken(e), j)).collect())
+                .collect(),
+        })
+        .collect()
+}
+
+fn levels(c: &Certificate) -> Vec<Level> {
+    let blame = |m: &Missing| match m {
+        Missing::Cycle => usize::MAX,
+        Missing::Class(j) => *j as usize,
+    };
+    c.rounds
+        .iter()
+        .map(|round| Level {
+            component: round.rank.iter().map(|&r| r as usize).collect(),
+            blames: round.missing.iter().map(blame).collect(),
+        })
+        .collect()
+}
+
+fn fair_lasso(g: &Streett, out: &[Vec<usize>], classes: &[Class]) {
+    let found = g.find(&Limits::none()).unwrap().unwrap();
+    let hops = |steps: &[(u32, usize)]| {
+        steps.iter().map(|&(v, e)| (v as usize, e - g.rows.start[v as usize])).collect::<Vec<_>>()
+    };
+    let (prefix, cycle) = (hops(&found.prefix), hops(&found.cycle));
+    assert!(lasso(out, &[0], 0, &prefix, &cycle));
+    let word = [prefix.clone(), cycle].concat();
+    for class in classes {
+        let enabled: Vec<bool> = word.iter().map(|&(s, _)| class.enabled[s]).collect();
+        let taken: Vec<bool> = word.iter().map(|&(s, k)| class.taken[s][k]).collect();
+        let fair = if class.strong { strongly_fair } else { weakly_fair };
+        assert_eq!(fair(&enabled, &taken, prefix.len()), Some(true));
+    }
+}
+
+pub fn search_agrees() {
+    let mut r = Random(1);
+    let (mut proved, mut found, mut several) = (0, 0, 0);
+    for _ in 0..4000 {
+        let g = random(&mut r);
+        let (out, classes) = (graph(&g), classes(&g));
+        let inside = vec![true; g.nodes()];
+        match g.certificate(&Limits::none()).unwrap() {
+            Some(c) => {
+                let mut levels = levels(&c);
+                assert!(no_fair_run(&out, &[0], &inside, &classes, &levels));
+                levels.pop();
+                assert!(!unfair(&out, &inside, &classes, &levels));
+                proved += 1;
+                several += (c.rounds.len() > 1) as usize;
+            }
+            None => {
+                fair_lasso(&g, &out, &classes);
+                for _ in 0..20 {
+                    let mut numbers = |below: u64| (0..g.nodes()).map(|_| r.below(below) as usize).collect();
+                    let two = [
+                        Level { component: numbers(4), blames: numbers(3) },
+                        Level { component: numbers(4), blames: numbers(3) },
+                    ];
+                    assert!(!unfair(&out, &inside, &classes, &two));
+                }
+                found += 1;
+            }
+        }
+    }
+    assert!(proved > 400 && found > 400 && several > 20, "{} {} {}", proved, found, several);
+}

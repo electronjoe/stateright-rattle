@@ -1,0 +1,299 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel.specs.Claims use place
+from Rattle.sr_kernel_word.crate.needs use
+    and_column-loop-column-preserved-goal, any_from-returns-then-column-goal,
+    atom_column-loop-column-preserved-goal, column_of-and_column-requires-goal,
+    column_of-next_column-requires-goal, column_of-or_column-requires-goal,
+    column_of-release_column-requires-goal, column_of-returns-goal, column_of-until_column-requires-goal,
+    constant_column-loop-column-preserved-goal, next_column-loop-column-preserved-goal,
+    not_column-loop-column-preserved-goal, or_column-loop-column-preserved-goal,
+    release_column-returns-clause-each-goal, satisfies-loop-columns-preserved-goal,
+    satisfies-returns-clause-sound-goal, satisfies-returns-clause-spells-goal,
+    strongly_fair-returns-clause-sound-goal, until_column-fill-init-goal, until_column-fill-preserved-goal,
+    weakly_fair-returns-clause-sound-goal, weakly_fair-returns-then-taken-clause-sound-goal
+from Rattle.sr_kernel_word.specs use All_told, Holds, Told, after, bit, entry
+from Rattle.sr_kernel_word.specs.Lemmas.Rows use
+    and_told, atom_told, const_told, is_row, next_told, not_told, operand_long, or_told, release_told, until_told
+from Rattle.sr_kernel_word.specs.Lemmas.Words use
+    Later, Within, chain, equal_bits, filled, found, lap_enough, later_step, length_more, one_more, place_small,
+    pushed, release_bits, strong_told, weak_if, weak_only_if
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, inl, inr, length, not, refl, true, ℕ, ◌&&◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_elements)
+
+same_some : (a b : List Bool) → Some a ≡ Some b → a ≡ b
+same_some a b is = cc
+
+pub constant_column-loop-column-preserved {𝓁} : constant_column-loop-column-preserved-goal {𝓁}
+constant_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new known.args.size (λ _. known.args.value)
+      known.args.value known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub atom_column-loop-column-preserved {𝓁} : atom_column-loop-column-preserved-goal {𝓁}
+atom_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new known.args.size (entry known.args.atoms.now known.args.a)
+      known.bit.result known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub not_column-loop-column-preserved {𝓁} : not_column-loop-column-preserved-goal {𝓁}
+not_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new (length known.args.f.now) (λ i. not (bit known.args.f.now i))
+      (not known.bit.result) known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub and_column-loop-column-preserved {𝓁} : and_column-loop-column-preserved-goal {𝓁}
+and_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new (length known.args.f.now) (λ i. bit known.args.f.now i && bit known.args.g.now i)
+      known.after-if-bit.value known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub or_column-loop-column-preserved {𝓁} : or_column-loop-column-preserved-goal {𝓁}
+or_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new (length known.args.f.now) (λ i. bit known.args.f.now i || bit known.args.g.now i)
+      known.after-if-bit.value known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub next_column-loop-column-preserved {𝓁} : next_column-loop-column-preserved-goal {𝓁}
+next_column-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new (length known.args.f.now) (λ i. bit known.args.f.now (after (length known.args.f.now) known.args.knot i))
+      known.bit.result known.push.ensures.value grind_qf grind_qf known.loop-column.invariant
+
+pub column_of-next_column-requires {𝓁} : column_of-next_column-requires-goal {𝓁}
+column_of-next_column-requires known =
+    let long = operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Next.field-0 known.row-then-table-known.result.now known.requires.told (omega (known.if-table-known-in-Next.is, known.len-known.ensures.value))
+        known.row-then-table-known.ensures.value in
+    omega (known.requires.some, long)
+
+pub column_of-and_column-requires {𝓁} : column_of-and_column-requires-goal {𝓁}
+column_of-and_column-requires known =
+    (operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-And.field-0 known.row-then-table-known-2.result.now known.requires.told (omega (known.if-table-known-in-And.is, known.len-known.ensures.value))
+        known.row-then-table-known-2.ensures.value)
+    ∙ sym (operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-And.field-1 known.row-then-table-known-3.result.now known.requires.told (omega (known.if-table-known-then-table-known.is, known.len-known.ensures.value))
+        known.row-then-table-known-3.ensures.value)
+
+pub column_of-or_column-requires {𝓁} : column_of-or_column-requires-goal {𝓁}
+column_of-or_column-requires known =
+    (operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Or.field-0 known.row-then-table-known-4.result.now known.requires.told (omega (known.if-table-known-in-Or.is, known.len-known.ensures.value))
+        known.row-then-table-known-4.ensures.value)
+    ∙ sym (operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Or.field-1 known.row-then-table-known-5.result.now known.requires.told (omega (known.if-table-known-then-table-known-2.is, known.len-known.ensures.value))
+        known.row-then-table-known-5.ensures.value)
+
+pub column_of-until_column-requires {𝓁} : column_of-until_column-requires-goal {𝓁}
+column_of-until_column-requires known =
+    let one = operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Until.field-0 known.row-then-table-known-6.result.now known.requires.told (omega (known.if-table-known-in-Until.is, known.len-known.ensures.value))
+        known.row-then-table-known-6.ensures.value in
+    let two = operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Until.field-1 known.row-then-table-known-7.result.now known.requires.told (omega (known.if-table-known-then-table-known-3.is, known.len-known.ensures.value))
+        known.row-then-table-known-7.ensures.value in
+    (omega (known.requires.some, one), one ∙ sym two)
+
+pub column_of-release_column-requires {𝓁} : column_of-release_column-requires-goal {𝓁}
+column_of-release_column-requires known =
+    let one = operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Release.field-0 known.row-then-table-known-8.result.now known.requires.told (omega (known.if-table-known-in-Release.is, known.len-known.ensures.value))
+        known.row-then-table-known-8.ensures.value in
+    let two = operand_long known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now
+        known.in-Release.field-1 known.row-then-table-known-9.result.now known.requires.told (omega (known.if-table-known-then-table-known-4.is, known.len-known.ensures.value))
+        known.row-then-table-known-9.ensures.value in
+    (omega (known.requires.some, one), one ∙ sym two)
+
+pub column_of-returns {𝓁} : column_of-returns-goal {𝓁}
+column_of-returns known column is = elim known.after-match-table.branch [
+  | inl way ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (const_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Const.field-0 way.constant_column.result known.requires.some
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Const way.in-Const.field-0) known.element-table.is way.in-Const.is known.len-known.ensures.value)
+        way.constant_column.ensures.long way.constant_column.ensures.each)
+  | inr (inl way) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (atom_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Atom.field-0 way.atom_column.result known.requires.some
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Atom way.in-Atom.field-0) known.element-table.is way.in-Atom.is known.len-known.ensures.value)
+        way.atom_column.ensures.long way.atom_column.ensures.each)
+  | inr (inr (inl way)) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (not_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Not.field-0 way.row.result.now way.not_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Not way.in-Not.field-0) known.element-table.is way.in-Not.is known.len-known.ensures.value)
+        (omega (way.if-table-known.is, known.len-known.ensures.value)) way.row.ensures.value
+        way.not_column.ensures.long way.not_column.ensures.each)
+  | inr (inr (inr (inl way))) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (next_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Next.field-0 way.row-then-table-known.result.now way.next_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Next way.in-Next.field-0) known.element-table.is way.in-Next.is known.len-known.ensures.value)
+        (omega (way.if-table-known-in-Next.is, known.len-known.ensures.value)) way.row-then-table-known.ensures.value
+        way.next_column.ensures.long way.next_column.ensures.each)
+  | inr (inr (inr (inr (inl way)))) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (and_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-And.field-0 way.in-And.field-1
+        way.row-then-table-known-2.result.now way.row-then-table-known-3.result.now way.and_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.And way.in-And.field-0 way.in-And.field-1) known.element-table.is way.in-And.is known.len-known.ensures.value)
+        (omega (way.if-table-known-in-And.is, known.len-known.ensures.value)) way.row-then-table-known-2.ensures.value
+        (omega (way.if-table-known-then-table-known.is, known.len-known.ensures.value)) way.row-then-table-known-3.ensures.value
+        way.and_column.ensures.long way.and_column.ensures.each)
+  | inr (inr (inr (inr (inr (inl way))))) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (or_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Or.field-0 way.in-Or.field-1
+        way.row-then-table-known-4.result.now way.row-then-table-known-5.result.now way.or_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Or way.in-Or.field-0 way.in-Or.field-1) known.element-table.is way.in-Or.is known.len-known.ensures.value)
+        (omega (way.if-table-known-in-Or.is, known.len-known.ensures.value)) way.row-then-table-known-4.ensures.value
+        (omega (way.if-table-known-then-table-known-2.is, known.len-known.ensures.value)) way.row-then-table-known-5.ensures.value
+        way.or_column.ensures.long way.or_column.ensures.each)
+  | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (until_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Until.field-0 way.in-Until.field-1
+        way.row-then-table-known-6.result.now way.row-then-table-known-7.result.now way.until_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Until way.in-Until.field-0 way.in-Until.field-1) known.element-table.is way.in-Until.is known.len-known.ensures.value)
+        (omega (way.if-table-known-in-Until.is, known.len-known.ensures.value)) way.row-then-table-known-6.ensures.value
+        (omega (way.if-table-known-then-table-known-3.is, known.len-known.ensures.value)) way.row-then-table-known-7.ensures.value
+        way.until_column.ensures.long way.until_column.ensures.each)
+  | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ subst (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot (length known.args.columns.now))
+      (same_some _ column (sym way.value-is ∙ is))
+      (release_told known.args.table.now known.args.atoms.now known.args.size known.args.knot known.args.columns.now way.in-Release.field-0 way.in-Release.field-1
+        way.row-then-table-known-8.result.now way.row-then-table-known-9.result.now way.release_column.result
+        known.requires.some known.requires.told
+        (is_row known.args.table.now known.len-known.result (length known.args.columns.now) known.element-table.value
+          (Op.Release way.in-Release.field-0 way.in-Release.field-1) known.element-table.is way.in-Release.is known.len-known.ensures.value)
+        (omega (way.if-table-known-in-Release.is, known.len-known.ensures.value)) way.row-then-table-known-8.ensures.value
+        (omega (way.if-table-known-then-table-known-4.is, known.len-known.ensures.value)) way.row-then-table-known-9.ensures.value
+        way.release_column.ensures.long way.release_column.ensures.each)
+  | inr (inr (inr (inr (inr (inr (inr (inr way))))))) ↦ absurd (cc only (way.value-is, is))
+]
+
+pub release_column-returns-clause-each {𝓁} : release_column-returns-clause-each-goal {𝓁}
+release_column-returns-clause-each known =
+    let is_f = known.deref.ensures.value in
+    let is_g = known.deref-2.ensures.value in
+    let is_u = known.deref-3.ensures.value in
+    release_bits known.args.knot known.args.f.now known.args.g.now known.deref.result.now known.deref-2.result.now
+      known.deref-3.result.now known.not_column.result
+      known.requires.0 known.requires.1 grind_qf grind_qf grind_qf grind_qf grind_qf grind_qf grind_qf
+
+pub until_column-fill-init {𝓁} : until_column-fill-init-goal {𝓁}
+until_column-fill-init known =
+    let size : known.len-i-2.result ≡ length known.args.f.now = known.len-i-2.ensures.value in
+    let at : known.lap.i ≡ known.args.knot = omega (known.lap.invariant.0, known.lap-test.is) in
+    (omega only (size), known.constant_column-column.ensures.long ∙ known.len.ensures.value,
+      chain
+        (subst (λ i. (known.lap.later ≡ true) ↔ Within known.args.f.now known.args.g.now (length known.args.f.now) i) at
+          known.lap.invariant.2)
+        (subst (λ n. Within known.args.f.now known.args.g.now (length known.args.f.now) known.args.knot
+              ↔ Later known.args.f.now known.args.g.now known.args.knot n)
+          (sym size)
+          (lap_enough known.args.f.now known.args.g.now known.args.knot known.requires.0 known.requires.1)),
+      λ k from before.
+        absurd (omega only (from, before, size, known.constant_column-column.ensures.long, known.len.ensures.value)))
+
+pub until_column-fill-preserved {𝓁} : until_column-fill-preserved-goal {𝓁}
+until_column-fill-preserved known =
+    let f = known.args.f.now in
+    let g = known.args.g.now in
+    let knot = known.args.knot in
+    let next : suc known.i.result ≡ known.fill.i = omega (known.i.is, known.fill-test.is) in
+    let small : known.i.result < length f = omega only (next, known.fill.invariant.0) in
+    let written : known.borrow-deref_mut.new ≡ set known.fill.column known.i.result known.unroll-later-2.result
+          = grind_qf in
+    let keeps = length-set known.fill.column known.i.result known.unroll-later-2.result in
+    let told = subst (λ b. (b ≡ true) ↔ Later f g knot known.i.result) (sym known.unroll-later-2.ensures.value)
+          (later_step f g knot known.i.result known.fill.later small known.requires.1
+            (subst (λ i. (known.fill.later ≡ true) ↔ Later f g knot i) (sym next) known.fill.invariant.2)) in
+    subst (λ c. (known.i.result ≤ length f) × (length c ≡ length f)
+          × ((known.unroll-later-2.result ≡ true) ↔ Later f g knot known.i.result)
+          × ((k : ℕ) → known.i.result ≤ k → k < length c → Holds c k ↔ Later f g knot k))
+      (sym written)
+      (omega only (small), keeps ∙ known.fill.invariant.1, told,
+        λ k from before.
+          filled f g known.fill.column knot known.i.result known.unroll-later-2.result
+            (omega only (small, known.fill.invariant.1)) told
+            (λ k from small. known.fill.invariant.3 k (omega only (from, next)) small) k from
+            (subst (λ n. k < n) keeps before))
+
+pub any_from-returns-then-column {𝓁} : any_from-returns-then-column-goal {𝓁}
+any_from-returns-then-column known =
+    (λ _. (known.loop-i.i, known.loop-i.invariant.0,
+        found known.args.column.now known.loop-i.i known.element-column.value known.element-column.is
+          ∙ known.if-column.is),
+      λ _. refl)
+
+same_answer : (a b : Bool) → Some a ≡ Some b → a ≡ b
+same_answer a b is = cc
+
+pub strongly_fair-returns-clause-sound {𝓁} : strongly_fair-returns-clause-sound-goal {𝓁}
+strongly_fair-returns-clause-sound known answer is =
+    strong_told known.args.enabled.now known.args.taken.now known.args.knot known.any_from-asked.result
+      known.any_from-met.result answer (omega (known.if-knot-len.is, known.len.ensures.value)) grind_qf
+      known.any_from-asked.ensures.value known.any_from-met.ensures.value
+      (sym (same_answer _ answer is) ∙ grind_qf)
+
+pub weakly_fair-returns-then-taken-clause-sound {𝓁} : weakly_fair-returns-then-taken-clause-sound-goal {𝓁}
+weakly_fair-returns-then-taken-clause-sound known answer is =
+    (λ _. weak_if known.args.enabled.now known.args.taken.now known.args.knot known.loop-i.i
+        (omega (known.if-knot-len.is, known.len.ensures.value)) grind_qf known.loop-i.invariant.0
+        (omega (known.loop-i-test.is, known.len-2.ensures.value)) here,
+      λ _. sym (same_answer true answer is))
+  where
+    here : (bit known.args.enabled.now known.loop-i.i ≡ false) ⊎ Holds known.args.taken.now known.loop-i.i
+    here = elim known.after-if-not-enabled-2.branch [
+      | inl way ↦ inl (found known.args.enabled.now known.loop-i.i known.element-enabled.value
+          known.element-enabled.is ∙ way.if-not-enabled.is)
+      | inr way ↦ inr (found known.args.taken.now known.loop-i.i way.element-taken.value way.element-taken.is
+          ∙ way.if-taken.is)
+    ]
+
+pub weakly_fair-returns-clause-sound {𝓁} : weakly_fair-returns-clause-sound-goal {𝓁}
+weakly_fair-returns-clause-sound known answer is =
+    (λ it. absurd (cc only (is, it)),
+      λ fair. absurd (weak_only_if known.args.enabled.now known.args.taken.now known.args.knot
+          (omega (known.if-knot-len.is, known.len.ensures.value)) grind_qf
+          (λ i after small. known.loop-i.invariant.1 i after
+            (omega (small, known.loop-i-test.is, known.len-2.ensures.value)))
+          fair))
+
+pub satisfies-loop-columns-preserved {𝓁} : satisfies-loop-columns-preserved-goal {𝓁}
+satisfies-loop-columns-preserved known =
+    subst (λ all. (length all ≤ length known.args.table.now)
+          × All_told known.args.table.now known.args.atoms.now known.args.size known.args.knot all)
+      (sym known.push.ensures.value)
+      (omega (length_more known.loop-columns.columns known.in-Some.field-0, known.loop-columns-test.is,
+          known.len.ensures.value, known.len-2.ensures.value),
+        one_more (Told known.args.table.now known.args.atoms.now known.args.size known.args.knot)
+          known.loop-columns.columns known.in-Some.field-0 [] known.loop-columns.invariant.1
+          (subst
+            (λ n. Told known.args.table.now known.args.atoms.now known.args.size known.args.knot n known.in-Some.field-0)
+            (let same : length known.deref.result.now ≡ length known.loop-columns.columns = grind_qf in same)
+            (known.column_of.ensures.value known.in-Some.field-0 known.in-Some.is)))
+
+pub satisfies-returns-clause-spells {𝓁} : satisfies-returns-clause-spells-goal {𝓁}
+satisfies-returns-clause-spells known answer is =
+    (known.loop-columns.invariant.1 known.args.root (omega (known.if-root-len.is, known.len-3.ensures.value))).0
+
+pub satisfies-returns-clause-sound {𝓁} : satisfies-returns-clause-sound-goal {𝓁}
+satisfies-returns-clause-sound known answer is formula spelled =
+    let told = (known.loop-columns.invariant.1 known.args.root
+            (omega (known.if-root-len.is, known.len-3.ensures.value))).1 formula spelled in
+    let column = get_or known.loop-columns.columns known.args.root [] in
+    let start : place known.args.knot known.args.size 0 ≡ 0 =
+          place_small known.args.knot known.args.size 0 (omega (known.if-knot-size.is)) in
+    let read : known.bit.result ≡ bit column 0 = grind_qf in
+    chain (equal_bits (sym (same_answer known.bit.result answer is) ∙ read ∙ ap (bit column) (sym start)))
+      (told.1 0)
