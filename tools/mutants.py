@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plants one bug at a time in the kernel and checks that its proofs then fail, so no claim is vacuous.
 
-    tools/mutants.py [WORD]    only the bugs whose crate or name has WORD
+    tools/mutants.py [WORD]    only the bugs of that crate, or whose name has WORD
 
 Each bug takes one `bazel build` of its crate. The sources are restored at the end.
 """
@@ -40,8 +40,29 @@ GRAPH = [
     ("trapped skips the closed set", "&& closed(out, &[end], inside) && disjoint(inside, goal)", "&& disjoint(inside, goal)"),
 ]
 
+WORD = [
+    ("the answer is another position's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, root), knot))"),
+    ("the answer is another row's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, 0), 0))"),
+    ("the knot may be past the end", "if knot >= size || !all_long(atoms, size) {", "if !all_long(atoms, size) {"),
+    ("a row may refer to itself", "Op::Not(f) if f < known =>", "Op::Not(f) if f <= known =>"),
+    ("and is or", "Some(and_column(row(columns, f), row(columns, g)))", "Some(or_column(row(columns, f), row(columns, g)))"),
+    ("until swaps its operands", "Some(until_column(row(columns, f), row(columns, g), knot))",
+     "Some(until_column(row(columns, g), row(columns, f), knot))"),
+    ("next stops at the last position", "{ i + 1 } else { knot }", "{ i + 1 } else { i }"),
+    ("until lacks the first sweep", "    'lap: while i > knot {\n        i -= 1;\n        later = unroll(f, g, i, later);",
+     "    'lap: while i > knot {\n        i -= 1;"),
+    ("until starts from true", "let mut later = false;", "let mut later = true;"),
+    ("until ignores its first operand", "bit(g, i) || (bit(f, i) && later)", "bit(g, i) || later"),
+    ("release forgets a negation", "let g = not_column(g);", "let g = and_column(g, g);"),
+    ("weak fairness needs a step", "if !enabled[i] || taken[i] {", "if taken[i] {"),
+    ("weak fairness looks at the prefix", "let mut i = knot;", "let mut i = 0;"),
+    ("strong fairness looks at the prefix", "let met = any_from(taken, knot);", "let met = any_from(taken, 0);"),
+    ("strong fairness always needs a step", "Some(!asked || met)", "Some(met)"),
+]
+
 CRATES = {
     "kernel": ("//kernel:sr_kernel", GRAPH),
+    "kernel/word": ("//kernel/word:sr_kernel_word", WORD),
 }
 
 
@@ -62,7 +83,7 @@ def main():
         sound = file.read_text()
         try:
             for name, old, new in bugs:
-                if word not in folder and word not in name:
+                if word != folder and word not in name:
                     continue
                 if sound.count(old) != 1:
                     sys.exit(f"{name}: its text occurs {sound.count(old)} times in {file}")

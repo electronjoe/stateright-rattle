@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sr_kernel.specs.Claims use Among, In
+from Rattle.sr_kernel_fair.crate.given use
+    all_in_either-given, awaits-given, copy-given, edges_fall-given, is_empty-given, peels-given, rest-given,
+    unfair-given
+from Rattle.sr_kernel_fair.specs use Awaits_at, Falls, Goes_on, Peeled, Peels
+from RattleGenerated.Prelude use Bool, Some, length, ⊤, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+
+abbrev pub unfair {𝓁} : unfair-given {𝓁, _}
+unfair = record {
+  loop-level = λ now. Peeled now.out.now now.classes.now now.level-iterator now.live
+      → Peeled now.out.now now.classes.now now.levels.now now.args.live.now;
+}
+
+abbrev pub awaits {𝓁} : awaits-given {𝓁, _}
+awaits = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → In now.inside.now k
+      → Awaits_at now.out.now now.trigger.now now.goal.now now.pending.now k;
+  loop-s-measure = λ now. length now.inside - now.s;
+}
+
+abbrev pub all_in_either {𝓁} : all_in_either-given {𝓁, _}
+all_in_either = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → In now.one.now s ⊎ In now.other.now s)
+      → (s : ℕ) → Among now.states.now s → In now.one.now s ⊎ In now.other.now s;
+}
+
+abbrev pub peels {𝓁} : peels-given {𝓁, _}
+peels = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → In now.live.now k
+      → Peels now.out.now now.live.now now.classes.now now.level.now k;
+  loop-s-measure = λ now. length now.live - now.s;
+}
+
+abbrev pub edges_fall {𝓁} : edges_fall-given {𝓁, _}
+edges_fall = record {
+  loop-slot = λ now. (k t : ℕ) → k < now.slot → get_elem? now.targets.now k ≡ Some t → In now.live.now t
+      → Falls now.component.now now.own now.taken.now now.may_stay k t;
+  loop-slot-measure = λ now. length now.targets - now.slot;
+}
+
+abbrev pub rest {𝓁} : rest-given {𝓁, _}
+rest = record {
+  loop-next = λ now. (length now.next ≤ length now.live.now)
+      × ((k : ℕ) → k < length now.next → In now.live.now k → Goes_on now.classes.now now.level.now k
+          → In now.next k);
+  loop-next-measure = λ now. length now.live - length now.next;
+}
+
+abbrev pub is_empty {𝓁} : is_empty-given {𝓁, _}
+is_empty = record {
+  loop-here = λ now. ((s : ℕ) → ¬ In now.here-iterator s) → (s : ℕ) → ¬ In now.set.now s;
+}
+
+abbrev pub copy {𝓁} : copy-given {𝓁, _}
+copy = record { loop-here = λ now. now.copied ++ now.here-iterator ≡ now.set.now }

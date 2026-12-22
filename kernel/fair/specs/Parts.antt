@@ -1,0 +1,51 @@
+-- What the parts of the checkers promise each other. No public clause uses these.
+
+from Rattle.sr_kernel.specs.Claims use Edge, Graph, In, Step
+from Rattle.sr_kernel_fair.types use Class, Level
+from RattleGenerated.Prelude use Bool, List, Some, [], false, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, get_or
+
+-- An edge to a live state falls to a lower component, or it stays without taking the class.
+abbrev pub Falls : (component : List ℕ) → (own : ℕ) → (taken : List Bool) → (may_stay : Bool)
+    → (slot t : ℕ) → Type 0
+Falls component own taken may_stay slot t =
+    (get_or component t 0 < own)
+    ⊎ ((get_or component t 0 ≡ own) × (may_stay ≡ true) × (get_or taken slot false ≡ false))
+
+abbrev pub blamed : Level → (component : ℕ) → ℕ
+blamed level c = get_or level.blames c 0
+
+abbrev pub component_of : Level → (s : ℕ) → ℕ
+component_of level s = get_or level.component s 0
+
+-- The class that is blamed for state `s`, if there is one, is strong or enabled there.
+abbrev pub Goes_on : (classes : List Class) → Level → ℕ → Type 0
+Goes_on classes level s = (class : Class)
+    × (get_elem? classes (blamed level (component_of level s)) ≡ Some class)
+    × (class.strong ≡ true) × (get_or class.enabled s false ≡ false)
+
+abbrev pub Stays : Graph → (live : List Bool) → (component : List ℕ) → Class → ℕ → Type 0
+Stays out live component class s =
+    ((class.strong ≡ true) ⊎ In class.enabled s)
+    × ((slot t : ℕ) → Edge out s slot t → In live t
+        → Falls component (get_or component s 0) (get_or class.taken s []) true slot t)
+
+-- Every edge falls, or there is a class for its component that no edge within it takes.
+abbrev pub Peels : Graph → (live : List Bool) → (classes : List Class) → Level → ℕ → Type 0
+Peels out live classes level s =
+    ((slot t : ℕ) → Edge out s slot t → In live t → component_of level t < component_of level s)
+    ⊎ ((class : Class) × (get_elem? classes (blamed level (component_of level s)) ≡ Some class)
+        × Stays out live level.component class s)
+
+-- The levels peel off every state of `live`.
+abbrev pub Peeled : Graph → (classes : List Class) → (levels : List Level) → (live : List Bool) → Type 0
+Peeled out classes [] live = (s : ℕ) → ¬ In live s
+Peeled out classes (level ∷ levels) live = (next : List Bool)
+    × ((s : ℕ) → In live s → Peels out live classes level s)
+    × ((s : ℕ) → In live s → Goes_on classes level s → In next s)
+    × Peeled out classes levels next
+
+abbrev pub Awaits_at : Graph → (trigger goal pending : List Bool) → ℕ → Type 0
+Awaits_at out trigger goal pending s = In goal s
+    ⊎ ((In trigger s → In pending s)
+        × (In pending s → (t : ℕ) → Step out s t → In goal t ⊎ In pending t))

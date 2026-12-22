@@ -1,0 +1,46 @@
+-- What the answers claim. To audit them, read this file, what it imports from the `Claims` of `sr_kernel`
+-- and `sr_kernel_word`, and the `ensures` clauses of the public functions in src/lib.rt.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel.specs.Claims use Among, Edge, Graph, In
+from Rattle.sr_kernel_fair.types use Class
+from Rattle.sr_kernel_word.specs.Claims use StronglyFair, WeaklyFair
+from RattleGenerated.Prelude use Bool, List, [], cond, false, Some, true, ℕ, ◌≡◌, ◌≤◌
+from native.List use get_elem?, get_or
+
+-- An infinite path is a state `walk i` for each `i` and the slot by which it goes on.
+abbrev pub Follows : Graph → (walk slot : ℕ → ℕ) → Type 0
+Follows out walk slot = (i : ℕ) → Edge out (walk i) (slot i) (walk (suc i))
+
+abbrev pub Route : Graph → (roots : List ℕ) → (walk slot : ℕ → ℕ) → Type 0
+Route out roots walk slot = Among roots (walk 0) × Follows out walk slot
+
+-- Whether the class is enabled at each point of the path, and whether it is taken there.
+abbrev pub enabled_at : Class → (walk : ℕ → ℕ) → ℕ → Bool
+enabled_at class walk i = get_or class.enabled (walk i) false
+
+abbrev pub taken_at : Class → (walk slot : ℕ → ℕ) → ℕ → Bool
+taken_at class walk slot i = get_or (get_or class.taken (walk i) []) (slot i) false
+
+-- `WeaklyFair` is FG enabled → GF taken, and `StronglyFair` is GF enabled → GF taken.
+abbrev pub FairTo : Class → (walk slot : ℕ → ℕ) → Type 0
+FairTo class walk slot =
+    ((class.strong ≡ false) → WeaklyFair (enabled_at class walk) (taken_at class walk slot))
+    × ((class.strong ≡ true) → StronglyFair (enabled_at class walk) (taken_at class walk slot))
+
+abbrev pub Fair : (classes : List Class) → (walk slot : ℕ → ℕ) → Type 0
+Fair classes walk slot =
+    (k : ℕ) (class : Class) → get_elem? classes k ≡ Some class → FairTo class walk slot
+
+-- No fair infinite path, wherever it starts, is in the set from some point on.
+abbrev pub Doomed : Graph → (classes : List Class) → (live : List Bool) → Type 0
+Doomed out classes live = (walk slot : ℕ → ℕ)
+    → Follows out walk slot → Fair classes walk slot
+    → (i : ℕ) → ¬ ((j : ℕ) → i ≤ j → In live (walk j))
+
+-- On a fair path from a root, no state in `trigger` has only states outside `goal` from then on. (To
+-- compute when the goal comes would take a classical axiom.)
+abbrev pub LeadsTo : Graph → (roots : List ℕ) → (classes : List Class) → (trigger goal : List Bool) → Type 0
+LeadsTo out roots classes trigger goal = (walk slot : ℕ → ℕ)
+    → Route out roots walk slot → Fair classes walk slot
+    → (i : ℕ) → In trigger (walk i) → ¬ ((j : ℕ) → i ≤ j → ¬ In goal (walk j))

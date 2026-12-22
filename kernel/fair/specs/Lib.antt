@@ -1,0 +1,8 @@
+-- What clauses can name. `Claims` is what to read to trust an answer, and `Parts` is internal.
+
+pub mod Claims
+pub mod Lemmas
+pub mod Parts
+pub from Claims use *
+pub from Parts use *
+pub from Rattle.sr_kernel.specs.Claims use Among, In

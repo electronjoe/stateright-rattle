@@ -1,0 +1,265 @@
+-- Why the decomposition suffices. Nothing here speaks of code.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel.specs.Claims use Among, Closed, Edge, Graph, In, Step
+from Rattle.sr_kernel_fair.specs.Claims use Doomed, Fair, FairTo, Follows, LeadsTo, Route, enabled_at, taken_at
+from Rattle.sr_kernel_fair.specs.Parts use Awaits_at, Goes_on, Peeled, Peels, Stays, blamed, component_of
+from Rattle.sr_kernel_fair.types use Class, Level
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, subst, subst₃, sym, ◌∙◌
+
+no_longer : (b : Bool) → b ≡ false → b ≡ true → ⊥
+no_longer b off is = grind_qf only (off, is)
+
+is_or_not : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+is_or_not true = inl refl
+is_or_not false = inr refl
+
+not_true : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+not_true true nay = absurd (nay refl)
+not_true false nay = refl
+
+same_class : (a b : Class) → Some a ≡ Some b → a ≡ b
+same_class a b is = cc
+
+same_unless : (a b : ℕ) → ¬ (¬ (a ≡ b)) → a ≡ b
+same_unless a b nay = split omega
+  where
+    split : (a ≡ b) ⊎ (a ≢ b) → a ≡ b
+    split (inl is) = is
+    split (inr other) = absurd (nay other)
+
+-- A sketch of an infinite path says of each position which state and slot it has, without a way to compute
+-- them. A path is one, and so is the run of an automaton on a word whose future nobody can compute.
+abbrev pub Sketch : Type 1
+Sketch = (position state slot : ℕ) → Type 0
+
+abbrev pub Sketches : Graph → Sketch → Type 0
+Sketches out at =
+    ((j : ℕ) → ¬ (¬ ((s k : ℕ) × at j s k)))
+    × ((j s k s' k' : ℕ) → at j s k → at j s' k' → s ≡ s')
+    × ((j s k s' k' : ℕ) → at j s k → at (suc j) s' k' → Edge out s k s')
+
+abbrev pub taken_by : Class → (s k : ℕ) → Bool
+taken_by class s k = get_or (get_or class.taken s []) k false
+
+-- Beyond each position there is one where the class is taken.
+abbrev pub TakenOften : Class → Sketch → Type 0
+TakenOften class at = (i : ℕ) → ¬ ((j s k : ℕ) → i ≤ j → at j s k → taken_by class s k ≡ false)
+
+abbrev pub FairSketch : Class → Sketch → Type 0
+FairSketch class at =
+    ((class.strong ≡ false)
+      → (i : ℕ) → ((j s k : ℕ) → i ≤ j → at j s k → In class.enabled s) → TakenOften class at)
+    × ((class.strong ≡ true)
+      → ((i : ℕ) → ¬ ((j s k : ℕ) → i ≤ j → at j s k → get_or class.enabled s false ≡ false))
+      → TakenOften class at)
+
+abbrev pub FairSketches : List Class → Sketch → Type 0
+FairSketches classes at =
+    (k : ℕ) (class : Class) → get_elem? classes k ≡ Some class → FairSketch class at
+
+abbrev pub Stays_in : (live : List Bool) → Sketch → ℕ → Type 0
+Stays_in live at i = (j s k : ℕ) → i ≤ j → at j s k → In live s
+
+abbrev Held : Class → (s k : ℕ) → Type 0
+Held class s k = ((class.strong ≡ true) ⊎ In class.enabled s) × (taken_by class s k ≡ false)
+
+-- A class that is held forever isn't fair, once the states that go on are dealt with.
+unfair_to : (class : Class) (at : Sketch) (i : ℕ)
+    → ((j s k : ℕ) → i ≤ j → at j s k → Held class s k)
+    → ((from : ℕ) → i ≤ from → (class.strong ≡ true)
+        → ¬ ((j s k : ℕ) → from ≤ j → at j s k → get_or class.enabled s false ≡ false))
+    → ¬ FairSketch class at
+unfair_to class at i held sinks fair = by_strength (is_or_not class.strong)
+  where
+    never : (j s k : ℕ) → i ≤ j → at j s k → taken_by class s k ≡ false
+    never j s k from here = (held j s k from here).1
+    always : (class.strong ≡ false) → (s : ℕ) → (class.strong ≡ true) ⊎ In class.enabled s → In class.enabled s
+    always weak s (inl strong) = absurd (no_longer class.strong weak strong)
+    always weak s (inr on) = on
+    by_strength : (class.strong ≡ true) ⊎ (class.strong ≡ false) → ⊥
+    by_strength (inr weak) =
+        fair.0 weak i (λ j s k from here. always weak s (held j s k from here).0) i never
+    by_strength (inl strong) = fair.1 strong
+        (λ from off. sinks (from + i) omega strong (λ j s k later here. off j s k omega here)) i never
+
+-- One level: if the states that go on doom every fair path that stays in them, then so do the live ones.
+peel : (out : Graph) (classes : List Class) (level : Level) (live next : List Bool) (at : Sketch)
+    → ((s : ℕ) → In live s → Peels out live classes level s)
+    → ((s : ℕ) → In live s → Goes_on classes level s → In next s)
+    → Sketches out at → FairSketches classes at
+    → ((i : ℕ) → ¬ Stays_in next at i)
+    → (i : ℕ) → ¬ Stays_in live at i
+peel out classes level live next at peels goes (some, one, edges) fair doomed i₀ stays₀ =
+    some i₀ (λ first. sink (suc (comp first.0)) i₀ first.0 first.1 first.2 omega stays₀)
+  where
+    comp : ℕ → ℕ
+    comp s = component_of level s
+    -- From `i` on, the path is in component `c`.
+    settled : (i s k : ℕ) → at i s k → Stays_in live at i
+        → ((j s' k' : ℕ) → i ≤ j → at j s' k' → comp s' ≡ comp s) → ⊥
+    settled i s k here stays same = blame (peels s (stays i s k omega here))
+      where
+        held : (class : Class) → get_elem? classes (blamed level (comp s)) ≡ Some class
+            → (j t l : ℕ) → i ≤ j → at j t l
+            → (u m : ℕ) → at (suc j) u m
+            → Peels out live classes level t → Held class t l
+        held class is j t l from there u m then (inl falls) =
+            let lower = falls l u (edges j t l u m there then) (stays (suc j) u m omega then) in
+            absurd (omega only (lower, same j t l from there, same (suc j) u m omega then))
+        held class is j t l from there u m then (inr (other, other_is, (enabled, falls))) =
+            subst (λ c. Held c t l) same_one
+              (enabled, not_taken (falls l u (edges j t l u m there then) (stays (suc j) u m omega then)))
+          where
+            same_one : other ≡ class
+            same_one = same_class other class (sym other_is
+                ∙ ap (λ c. get_elem? classes (blamed level c)) (same j t l from there) ∙ is)
+            not_taken : (comp u < comp t)
+                ⊎ ((comp u ≡ comp t) × (true ≡ true) × (taken_by other t l ≡ false))
+                → taken_by other t l ≡ false
+            not_taken (inl lower) =
+                absurd (omega only (lower, same j t l from there, same (suc j) u m omega then))
+            not_taken (inr (_, _, free)) = free
+        -- What a next state shows of this one holds, since both parts of it are decidable.
+        sure : (class : Class) → (t l : ℕ) → ¬ (¬ Held class t l) → Held class t l
+        sure class t l nay = split (is_or_not class.strong) (is_or_not (get_or class.enabled t false))
+            (is_or_not (taken_by class t l))
+          where
+            split : (class.strong ≡ true) ⊎ (class.strong ≡ false)
+                → In class.enabled t ⊎ (get_or class.enabled t false ≡ false)
+                → (taken_by class t l ≡ true) ⊎ (taken_by class t l ≡ false) → Held class t l
+            split _ _ (inl took) = absurd (nay (λ it. no_longer (taken_by class t l) it.1 took))
+            split (inl strong) _ (inr free) = (inl strong, free)
+            split (inr weak) (inl on) (inr free) = (inr on, free)
+            split (inr weak) (inr off) (inr free) = absurd (nay (λ it. neither it.0))
+              where
+                neither : (class.strong ≡ true) ⊎ In class.enabled t → ⊥
+                neither (inl strong) = no_longer class.strong weak strong
+                neither (inr on) = no_longer (get_or class.enabled t false) off on
+        blame : Peels out live classes level s → ⊥
+        blame (inl falls) = some (suc i) (λ next.
+              let lower = falls k next.0 (edges i s k next.0 next.1 here next.2)
+                  (stays (suc i) next.0 next.1 omega next.2) in
+              omega only (lower, same (suc i) next.0 next.1 omega next.2))
+        blame (inr (class, is, _)) =
+            unfair_to class at i
+              (λ j t l from there. sure class t l (λ no. some (suc j) (λ next.
+                    no (held class is j t l from there next.0 next.1 next.2 (peels t (stays j t l from there))))))
+              (λ from after strong off. doomed from (λ j t l later there.
+                  goes t (stays j t l omega there)
+                    (class, ap (λ c. get_elem? classes (blamed level c)) (same j t l omega there) ∙ is, strong,
+                      off j t l later there)))
+              (fair (blamed level (comp s)) class is)
+    -- The component never increases, so by induction on it, it is constant from some point on.
+    sink : (fuel i s k : ℕ) → at i s k → comp s < fuel → Stays_in live at i → ⊥
+    sink zero i s k here small stays = omega
+    sink (suc fuel) i s k here small stays = settled i s k here stays (λ j t l from there.
+          constant (sink fuel) (j - i) t l (subst (λ n. at n t l) (let is : j ≡ i + (j - i) = omega in is) there))
+      where
+        step : (t u : ℕ) → Peels out live classes level t → (l : ℕ) → Edge out t l u → In live u
+            → (comp u < comp t) ⊎ (comp u ≡ comp t)
+        step t u (inl falls) l edge lives = inl (falls l u edge lives)
+        step t u (inr (class, _, (_, falls))) l edge lives = weaken (falls l u edge lives)
+          where
+            weaken : (comp u < comp t) ⊎ ((comp u ≡ comp t) × (true ≡ true) × (taken_by class t l ≡ false))
+                → (comp u < comp t) ⊎ (comp u ≡ comp t)
+            weaken (inl lower) = inl lower
+            weaken (inr (is, _)) = inr is
+        constant : ((n t l : ℕ) → at n t l → comp t < fuel → Stays_in live at n → ⊥)
+            → (m t l : ℕ) → at (i + m) t l → comp t ≡ comp s
+        constant below zero t l there =
+            ap comp (one i t l s k (subst (λ n. at n t l) (let none : i + 0 ≡ i = omega in none) there) here)
+        constant below (suc m) t l there = same_unless (comp t) (comp s) (λ no.
+              some (i + m) (λ last. no (either last.0 (constant below m last.0 last.1 last.2)
+                    (step last.0 t (peels last.0 (stays (i + m) last.0 last.1 omega last.2)) last.1
+                      (edges (i + m) last.0 last.1 t l last.2 now) (stays (suc (i + m)) t l omega now)))))
+          where
+            now : at (suc (i + m)) t l
+            now = subst (λ n. at n t l) (let next : i + suc m ≡ suc (i + m) = omega in next) there
+            either : (t' : ℕ) → comp t' ≡ comp s → (comp t < comp t') ⊎ (comp t ≡ comp t') → comp t ≡ comp s
+            either t' before (inl lower) =
+                absurd (below (suc (i + m)) t l now omega (λ j u n from. stays j u n omega))
+            either t' before (inr is) = is ∙ before
+
+pub peeled_dooms : (out : Graph) (classes : List Class) (levels : List Level) (live : List Bool) (at : Sketch)
+    → Peeled out classes levels live → Sketches out at → FairSketches classes at
+    → (i : ℕ) → ¬ Stays_in live at i
+peeled_dooms out classes [] live at empty sketches fair i stays =
+    sketches.0 i (λ it. empty it.0 (stays i it.0 it.1 omega it.2))
+peeled_dooms out classes (level ∷ levels) live at (next, peels, goes, rest) sketches fair =
+    peel out classes level live next at peels goes sketches fair
+      (peeled_dooms out classes levels next at rest sketches fair)
+
+-- A path is a sketch.
+abbrev Drawn : (walk slot : ℕ → ℕ) → Sketch
+Drawn walk slot j s k = (walk j ≡ s) × (slot j ≡ k)
+
+drawn : (out : Graph) (walk slot : ℕ → ℕ) → Follows out walk slot → Sketches out (Drawn walk slot)
+drawn out walk slot follows =
+    (λ j no. no (walk j, slot j, refl, refl), λ j s k s' k' one two. sym one.0 ∙ two.0,
+      λ j s k s' k' one two. subst₃ (Edge out) one.0 one.1 two.0 (follows j))
+
+drawn_fair : (class : Class) (walk slot : ℕ → ℕ) → FairTo class walk slot → FairSketch class (Drawn walk slot)
+drawn_fair class walk slot fair =
+    (λ weak i on. often (fair.0 weak (i, λ j from. on j (walk j) (slot j) from (refl, refl))),
+      λ strong on. often (fair.1 strong (λ i never. on i (λ j s k from here.
+            subst (λ t. get_or class.enabled t false ≡ false) here.0
+              (not_true (get_or class.enabled (walk j) false) (never j from))))))
+  where
+    often : ((i : ℕ) → ¬ ((j : ℕ) → i ≤ j → ¬ (taken_at class walk slot j ≡ true)))
+        → TakenOften class (Drawn walk slot)
+    often taken i never = taken i (λ j from.
+          no_longer (taken_at class walk slot j) (never j (walk j) (slot j) from (refl, refl)))
+
+pub peeled : (out : Graph) (classes : List Class) (levels : List Level) (live : List Bool)
+    → Peeled out classes levels live → Doomed out classes live
+peeled out classes levels live all walk slot follows fair i stays =
+    peeled_dooms out classes levels live (Drawn walk slot) all (drawn out walk slot follows)
+      (λ k class is. drawn_fair class walk slot (fair k class is)) i
+      (λ j s k from here. subst (In live) here.0 (stays j from))
+
+-- Uses of it
+
+pub route_inside : (out : Graph) (roots : List ℕ) (inside : List Bool) (walk slot : ℕ → ℕ)
+    → Closed out roots inside → Route out roots walk slot → (i : ℕ) → In inside (walk i)
+route_inside out roots inside walk slot closed route zero = closed.0 (walk 0) route.0
+route_inside out roots inside walk slot closed route (suc i) =
+    closed.1 (walk i) (walk (suc i)) (route_inside out roots inside walk slot closed route i)
+      (slot i, route.1 i)
+
+pub none_fair : (out : Graph) (roots : List ℕ) (inside : List Bool) (classes : List Class)
+    → Closed out roots inside → Doomed out classes inside
+    → (walk slot : ℕ → ℕ) → Route out roots walk slot → ¬ Fair classes walk slot
+none_fair out roots inside classes closed doomed walk slot route fair =
+    doomed walk slot route.1 fair 0 (λ j _. route_inside out roots inside walk slot closed route j)
+
+pub leads : (out : Graph) (roots : List ℕ) (inside trigger goal pending : List Bool) (classes : List Class)
+    → Closed out roots inside
+    → ((s : ℕ) → In inside s → Awaits_at out trigger goal pending s)
+    → Doomed out classes pending
+    → LeadsTo out roots classes trigger goal
+leads out roots inside trigger goal pending classes closed awaits doomed walk slot route fair i triggered never =
+    doomed walk slot route.1 fair i (λ j from.
+      subst (λ n. In pending (walk n)) (let is : i + (j - i) ≡ j = omega in is) (waits (j - i)))
+  where
+    here : (j : ℕ) → Awaits_at out trigger goal pending (walk j)
+    here j = awaits (walk j) (route_inside out roots inside walk slot closed route j)
+    first : Awaits_at out trigger goal pending (walk i) → In pending (walk i)
+    first (inl there) = absurd (never i omega there)
+    first (inr (starts, _)) = starts triggered
+    onward : (j : ℕ) → i ≤ j → In pending (walk j) → Awaits_at out trigger goal pending (walk j)
+        → In pending (walk (suc j))
+    onward j from waiting (inl there) = absurd (never j from there)
+    onward j from waiting (inr (_, goes)) = arrive (goes waiting (walk (suc j)) (slot j, route.1 j))
+      where
+        arrive : In goal (walk (suc j)) ⊎ In pending (walk (suc j)) → In pending (walk (suc j))
+        arrive (inl there) = absurd (never (suc j) omega there)
+        arrive (inr waiting) = waiting
+    waits : (m : ℕ) → In pending (walk (i + m))
+    waits zero = subst (λ n. In pending (walk n)) (let none : i ≡ i + 0 = omega in none) (first (here i))
+    waits (suc m) = subst (λ n. In pending (walk n)) (let next : suc (i + m) ≡ i + suc m = omega in next)
+        (onward (i + m) omega (waits m) (here (i + m)))

@@ -24,8 +24,13 @@ pub enum Op {
 }
 
 /// Whether the endless word satisfies the formula of row `root` at its start. `atoms[a][i]` is the truth
-/// of atom `a` at position `i`. `None` means that the table or the word is malformed.
+/// of atom `a` at position `i`. `None` means that the table or the word is malformed: the word is empty, a
+/// column has another length, or a row refers to a missing atom or to a row that isn't before it.
 pub fn satisfies(table: &[Op], root: usize, atoms: &[Vec<bool>], size: usize, knot: usize) -> Option<bool>
+    ensures shape {
+        (answer : Bool) → result ≡ Some answer
+        → knot < size × ((a : ℕ) → a < length atoms.now → specs.long atoms.now a ≡ size)
+    }
     ensures spells {
         (answer : Bool) → result ≡ Some answer
         → (formula : specs.Formula) × specs.Spells table.now root formula
