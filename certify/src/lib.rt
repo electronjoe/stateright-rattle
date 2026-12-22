@@ -35,6 +35,7 @@ pub fn run<P: Peer>(
 ) -> Result<Value, String> {
     let mut table = Table::new(request);
     let report = backend(request, Recorded(Recorder { peer, table: &mut table }))?;
+    table.finish();
     certify(request, &table, report)
 }
 

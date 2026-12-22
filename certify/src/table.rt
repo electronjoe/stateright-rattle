@@ -2,13 +2,17 @@
 use crate::search;
 use sr_json::Value;
 use sr_protocol::{Request, Row};
+use std::collections::HashMap;
 
 /// The client's graph as the kernel sees it: the targets of each state's slots, where a stutter is one
-/// more slot at the end.
+/// more slot at the end. States are numbered in the order in which their rows arrived. That is the order
+/// of the client's IDs if they are dense, as the protocol asks, but the TL engine takes any.
 pub struct Table {
     out: Vec<Vec<usize>>,
     roots: Vec<usize>,
     truth: Vec<Vec<usize>>,
+    /// The number of each ID, once one differs from its number.
+    numbers: Option<HashMap<usize, usize>>,
     /// Whether the last slot is a stutter.
     stutters: Vec<bool>,
     tlc: bool,
@@ -27,17 +31,46 @@ impl Table {
             out: Vec::new(),
             roots: request.initial.clone(),
             truth: Vec::new(),
+            numbers: None,
             stutters: Vec::new(),
             tlc: request.tlc,
         }
     }
 
-    /// Keeps a state's first row. A backend asks for more when it replays a trace.
+    /// The number of an ID. One without a row gets a number that no state has, which the kernel refuses.
+    fn number(&self, id: usize) -> usize {
+        match &self.numbers {
+            Some(map) => match map.get(&id) {
+                Some(n) => *n,
+                None => usize::MAX,
+            },
+            None => id,
+        }
+    }
+
+    /// Keeps a state's first row, whose targets stay IDs until `finish`. A backend asks for more when it
+    /// replays a trace.
     pub fn record(&mut self, id: usize, row: &Row) {
-        // Backends ask in the order of the IDs. After a jump the table stays incomplete, and the kernel
-        // refuses it.
-        if id != self.out.len() {
-            return;
+        let n = self.out.len();
+        if self.numbers.is_none() && id > n {
+            let mut map = HashMap::new();
+            for k in 0..n {
+                map.insert(k, k);
+            }
+            self.numbers = Some(map);
+        }
+        match &mut self.numbers {
+            Some(map) => {
+                if map.contains_key(&id) {
+                    return;
+                }
+                map.insert(id, n);
+            }
+            None => {
+                if id < n {
+                    return;
+                }
+            }
         }
         let mut targets = Vec::with_capacity(row.actions.len() + 1);
         for a in &row.actions {
@@ -50,6 +83,21 @@ impl Table {
         self.out.push(targets);
         self.truth.push(row.truth.clone());
         self.stutters.push(stutters);
+    }
+
+    /// Turns the IDs into numbers, once all rows are here.
+    pub fn finish(&mut self) {
+        if self.numbers.is_none() {
+            return;
+        }
+        for i in 0..self.roots.len() {
+            self.roots[i] = self.number(self.roots[i]);
+        }
+        for s in 0..self.out.len() {
+            for k in 0..self.out[s].len() {
+                self.out[s][k] = self.number(self.out[s][k]);
+            }
+        }
     }
 
     /// Whether every root and target has a row of its own.
@@ -73,7 +121,7 @@ impl Table {
     pub fn path(&self, result: &Value) -> Result<Path, String> {
         let bad = "the backend sent a malformed trace";
         let trace = result.get("trace").ok_or(bad)?;
-        let start = trace.get("start").and_then(|v| v.as_usize()).ok_or(bad)?;
+        let start = self.number(trace.get("start").and_then(|v| v.as_usize()).ok_or(bad)?);
         let (hops, end) = self.hops(trace.get("prefix"), start).ok_or(bad)?;
         Ok(Path { start, hops, end })
     }
@@ -91,7 +139,7 @@ impl Table {
                 return None;
             }
             hops.push((at, if real { slot as usize } else { slots - 1 }));
-            at = h.get("to")?.as_usize()?;
+            at = self.number(h.get("to")?.as_usize()?);
         }
         Some((hops, at))
     }

@@ -29,6 +29,9 @@ jobs:
       - run: tools/test.py
       - run: tests/reference.sh
       - run: tests/clients.py
+      - run: tests/differential.py --reference .reference/frontends/engine/target/release/stateright-engine --count 2000
+      - run: tests/differential_upstream.py --oracle .reference/frontends/engine-upstream/target/release/stateright-upstream --cases 2000
+      - run: tests/differential_history.py .reference/frontends/engine/target/release/stateright-history
 
   # The proofs take long and need most of the runner's memory, so they run on request.
   prove:
