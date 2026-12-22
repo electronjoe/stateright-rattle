@@ -14,6 +14,22 @@ Check them with `tools/prove.sh //kernel:sr_kernel //kernel/word:sr_kernel_word 
 The claims themselves are short. Read `specs/Claims.antt` of a crate and the `ensures` clauses in its
 `src/lib.rt`. `specs/Parts.antt`, `lemmas/` and `proofs/` can be skipped, since the compiler checks them.
 
+## Which verdicts are certified
+
+`certify/` wraps the engines and `frontend/`. It rebuilds the graph from the client's rows, asks the kernel about each
+verdict of the final report, and turns a refusal into an error. The report's `certified` says how many verdicts the
+kernel confirmed.
+
+| Query | `Verified`, `Unreachable` | `Violated`, `Witness` |
+|---|---|---|
+| `invariant`, `reach` | certified | certified |
+| `recover` | certified | certified |
+| `ltl`, with or without fairness | certified for G p, F p, G F p, F G p, G (p → F q) and "p leads to q", where p and q have no temporal operators | certified for every formula |
+| `ctlstar` | not certified | not certified |
+
+Verdicts of `bin/stateright-both` that only one checker reaches are `Inconclusive`, so they aren't certified either. The
+library crates `stateright/` and `checker/` return their verdicts without this check, and history reports have none.
+
 ## Terms
 
 A graph is `out`, where `out[s]` lists the target states of the slots of state `s`, and `roots`. A state
@@ -91,12 +107,13 @@ product automaton has no accepting run.
   `.toolchain/` is a community build, pinned by hash in `tools/setup.sh`.
 - `specs/Claims.antt` of each crate, which has to say what we mean.
 - The caller. A checker can't know whether `out`, the roots and the sets describe the user's model.
-  `certify/` builds them from the client's rows, in unproved code.
-- "Verified" for a temporal formula with nested operators or fairness. The kernel can show that the product
-  automaton has no accepting run, but nobody has proved that the tableau accepts every word that violates
-  the formula. "Violated" doesn't depend on the tableau: `lasso`, `satisfies` and the two fairness checks
-  confirm the counterexample itself.
-- Everything outside `kernel/`. The compiler proves only that this code is memory-safe.
+  `certify/` builds them from the client's rows, adds the stutters, translates the protocol's operators to
+  the kernel's and matches the shapes above. That code isn't proved to be right.
+- The search itself, for verdicts that aren't certified. For "Verified" of any other linear formula, the kernel could
+  show that the product automaton has no accepting run, but nobody has proved that the tableau accepts every word
+  that violates the formula.
+- Everything outside `kernel/`. The compiler proves only that this code is memory-safe. It could still panic, run
+  forever or give a wrong answer.
 
 ## Planted bugs
 
