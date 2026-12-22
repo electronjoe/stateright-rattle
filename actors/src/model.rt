@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+use crate::{Actor, ActorModelState, Command, Envelope, Id, Network, Out, react};
+use stateright::{Expectation, Fairness, Model, Property};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Actors that communicate over a network. `C` is a configuration for the predicates. `H` is a
+/// history of messages, kept as an [auxiliary
+/// variable](https://lamport.azurewebsites.net/tla/auxiliary/auxiliary.html).
+pub struct ActorModel<A: Actor, C = (), H: Clone = ()> {
+    pub actors: Vec<A>,
+    pub cfg: C,
+    pub init_history: H,
+    pub init_network: Network<A::Msg>,
+    /// Whether messages can be lost. A predicate that doesn't look at the network can't tell a
+    /// lost message from a late one, so `false` often saves states.
+    pub lossy: bool,
+    /// How many actors can be down at the same time.
+    pub max_crashes: usize,
+    pub properties: Vec<Property<ActorModel<A, C, H>>>,
+    pub fairness: Vec<Fairness<ActorModel<A, C, H>>>,
+    pub record_msg_in: fn(&C, &H, Envelope<&A::Msg>) -> Option<H>,
+    pub record_msg_out: fn(&C, &H, Envelope<&A::Msg>) -> Option<H>,
+    pub within_boundary: fn(&C, &ActorModelState<A, H>) -> bool,
+}
+
+/// A step of the system. The order of the variants is the order in which a state lists them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActorModelAction<Msg, Timer, Random> {
+    /// The network loses a message.
+    Drop(Envelope<Msg>),
+    Deliver { src: Id, dst: Id, msg: Msg },
+    Timeout(Id, Timer),
+    /// An actor stops, and forgets all that it hasn't saved.
+    Crash(Id),
+    /// An actor starts again from its storage.
+    Recover(Id),
+    SelectRandom { actor: Id, key: String, random: Random },
+}
+
+/// Models ignore how long a timer runs, so any duration does.
+pub fn model_timeout() -> Range<Duration> {
+    Duration::from_micros(0)..Duration::from_micros(0)
+}
+
+/// The identifiers of `count` actors other than `self_index`.
+pub fn model_peers(self_index: usize, count: usize) -> Vec<Id> {
+    let mut peers = Vec::new();
+    for i in 0..count {
+        if i != self_index {
+            peers.push(Id::from(i));
+        }
+    }
+    peers
+}
+
+impl<A: Actor, C, H> ActorModel<A, C, H>
+where
+    H: Clone,
+{
+    /// A model with no actors yet, and an [`Network::UnorderedDuplicating`] network.
+    pub fn new(cfg: C, init_history: H) -> Self {
+        ActorModel {
+            actors: Vec::new(),
+            cfg,
+            init_history,
+            init_network: Network::unordered_duplicating(),
+            lossy: false,
+            max_crashes: 0,
+            properties: Vec::new(),
+            fairness: Vec::new(),
+            record_msg_in: |_, _, _| None,
+            record_msg_out: |_, _, _| None,
+            within_boundary: |_, _| true,
+        }
+    }
+
+    pub fn actor(mut self, actor: A) -> Self {
+        self.actors.push(actor);
+        self
+    }
+
+    pub fn actors(mut self, actors: impl IntoIterator<Item = A>) -> Self {
+        for a in actors {
+            self.actors.push(a);
+        }
+        self
+    }
+
+    pub fn init_network(mut self, network: Network<A::Msg>) -> Self {
+        self.init_network = network;
+        self
+    }
+
+    pub fn lossy(mut self, lossy: bool) -> Self {
+        self.lossy = lossy;
+        self
+    }
+
+    pub fn max_crashes(mut self, max_crashes: usize) -> Self {
+        self.max_crashes = max_crashes;
+        self
+    }
+
+    /// Panics if there is a property of that name.
+    pub fn property(
+        mut self,
+        expectation: Expectation,
+        name: &'static str,
+        condition: fn(&ActorModel<A, C, H>, &ActorModelState<A, H>) -> bool,
+    ) -> Self {
+        for p in &self.properties {
+            assert!(p.name != name, "Property with name '{}' already exists", name);
+        }
+        self.properties.push(Property { expectation, name, condition, trigger: None });
+        self
+    }
+
+    /// An assumption for the model's `Eventually` properties.
+    pub fn fairness(mut self, fairness: Fairness<ActorModel<A, C, H>>) -> Self {
+        self.fairness.push(fairness);
+        self
+    }
+
+    /// How a delivery changes the history, or `None` if it doesn't.
+    pub fn record_msg_in(mut self, record: fn(&C, &H, Envelope<&A::Msg>) -> Option<H>) -> Self {
+        self.record_msg_in = record;
+        self
+    }
+
+    /// How a sent message changes the history, or `None` if it doesn't.
+    pub fn record_msg_out(mut self, record: fn(&C, &H, Envelope<&A::Msg>) -> Option<H>) -> Self {
+        self.record_msg_out = record;
+        self
+    }
+
+    pub fn within_boundary(mut self, within: fn(&C, &ActorModelState<A, H>) -> bool) -> Self {
+        self.within_boundary = within;
+        self
+    }
+
+    /// Runs an actor's commands.
+    fn run(&self, index: usize, out: Out<A>, state: &mut ActorModelState<A, H>) {
+        let src = Id::from(index);
+        for command in out.commands {
+            match command {
+                Command::Send(dst, msg) => {
+                    let sent = Envelope { src, dst, msg: &msg };
+                    if let Some(history) = (self.record_msg_out)(&self.cfg, &state.history, sent) {
+                        state.history = history;
+                    }
+                    state.network.send(Envelope { src, dst, msg });
+                }
+                Command::SetTimer(timer, _) => {
+                    state.timers_set[index].insert(timer);
+                }
+                Command::CancelTimer(timer) => {
+                    state.timers_set[index].remove(&timer);
+                }
+                Command::ChooseRandom(key, choices) => {
+                    if choices.is_empty() {
+                        state.random_choices[index].remove(&key);
+                    } else {
+                        state.random_choices[index].insert(key, choices);
+                    }
+                }
+                Command::Save(storage) => state.actor_storages[index] = Some(storage),
+            }
+        }
+    }
+
+    /// Stores an actor's reaction, and runs its commands.
+    fn finish(
+        &self,
+        index: usize,
+        actor_state: Option<A::State>,
+        out: Out<A>,
+        mut state: ActorModelState<A, H>,
+    ) -> Option<ActorModelState<A, H>> {
+        if let Some(s) = actor_state {
+            state.actor_states[index] = Arc::new(s);
+        }
+        self.run(index, out, &mut state);
+        Some(state)
+    }
+}
+
+impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
+    type State = ActorModelState<A, H>;
+    type Action = ActorModelAction<A::Msg, A::Timer, A::Random>;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let n = self.actors.len();
+        let mut state = ActorModelState {
+            actor_states: Vec::with_capacity(n),
+            network: self.init_network.clone(),
+            timers_set: vec![BTreeSet::new(); n],
+            random_choices: vec![BTreeMap::new(); n],
+            crashed: vec![false; n],
+            history: self.init_history.clone(),
+            actor_storages: vec![None; n],
+        };
+        for i in 0..n {
+            let mut out = Out::new();
+            let actor_state = self.actors[i].on_start(Id::from(i), &None, &mut out);
+            state.actor_states.push(Arc::new(actor_state));
+            self.run(i, out, &mut state);
+        }
+        vec![state]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        let deliverable = state.network.deliverable();
+        if self.lossy {
+            for e in &deliverable {
+                actions.push(ActorModelAction::Drop(e.to_cloned_msg()));
+            }
+        }
+        for e in deliverable {
+            if usize::from(e.dst) < self.actors.len() {
+                let msg = e.msg.clone();
+                actions.push(ActorModelAction::Deliver { src: e.src, dst: e.dst, msg });
+            }
+        }
+        for i in 0..state.timers_set.len() {
+            for timer in &state.timers_set[i] {
+                actions.push(ActorModelAction::Timeout(Id::from(i), timer.clone()));
+            }
+        }
+        let mut down = 0;
+        for &crashed in &state.crashed {
+            if crashed {
+                down += 1;
+            }
+        }
+        for i in 0..state.crashed.len() {
+            if !state.crashed[i] && down < self.max_crashes {
+                actions.push(ActorModelAction::Crash(Id::from(i)));
+            }
+        }
+        for i in 0..state.crashed.len() {
+            if state.crashed[i] {
+                actions.push(ActorModelAction::Recover(Id::from(i)));
+            }
+        }
+        for i in 0..state.random_choices.len() {
+            for (key, choices) in &state.random_choices[i] {
+                let mut choices = choices.clone();
+                choices.sort();
+                for random in choices {
+                    let actor = Id::from(i);
+                    actions.push(ActorModelAction::SelectRandom { actor, key: key.clone(), random });
+                }
+            }
+        }
+    }
+
+    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut out = Out::new();
+        match action {
+            ActorModelAction::Drop(e) => {
+                let mut state = last.clone();
+                state.network.lose(e)?;
+                Some(state)
+            }
+            ActorModelAction::Deliver { src, dst, msg } => {
+                let i = usize::from(dst);
+                let actor = self.actors.get(i)?;
+                if last.crashed[i] {
+                    return None;
+                }
+                let next = react(&*last.actor_states[i], |s| {
+                    actor.on_msg(dst, s, src, msg.clone(), &mut out)
+                });
+                // An ordered network has to get rid of the message, since others wait behind it.
+                // On the others, it stays in the network. So a property that looks at the network
+                // can miss the state without it.
+                let ordered = matches!(last.network, Network::Ordered(_));
+                if next.is_none() && out.commands.is_empty() && !ordered {
+                    return None;
+                }
+                let mut state = last.clone();
+                let received = Envelope { src, dst, msg: &msg };
+                if let Some(history) = (self.record_msg_in)(&self.cfg, &last.history, received) {
+                    state.history = history;
+                }
+                state.network.deliver(Envelope { src, dst, msg })?;
+                self.finish(i, next, out, state)
+            }
+            ActorModelAction::Timeout(id, timer) => {
+                let i = usize::from(id);
+                let actor = self.actors.get(i)?;
+                let next =
+                    react(&*last.actor_states[i], |s| actor.on_timeout(id, s, &timer, &mut out));
+                if next.is_none() && out.only_renews(&timer) {
+                    return None;
+                }
+                let mut state = last.clone();
+                state.timers_set[i].remove(&timer);
+                self.finish(i, next, out, state)
+            }
+            ActorModelAction::Crash(id) => {
+                let i = usize::from(id);
+                let mut state = last.clone();
+                *state.crashed.get_mut(i)? = true;
+                state.timers_set[i].clear();
+                state.random_choices[i].clear();
+                Some(state)
+            }
+            ActorModelAction::Recover(id) => {
+                let i = usize::from(id);
+                let actor = self.actors.get(i)?;
+                if !last.crashed[i] {
+                    return None;
+                }
+                let next = actor.on_start(id, &last.actor_storages[i], &mut out);
+                let mut state = last.clone();
+                state.crashed[i] = false;
+                self.finish(i, Some(next), out, state)
+            }
+            ActorModelAction::SelectRandom { actor: id, key, random } => {
+                let i = usize::from(id);
+                let actor = self.actors.get(i)?;
+                let next =
+                    react(&*last.actor_states[i], |s| actor.on_random(id, s, &random, &mut out));
+                let mut state = last.clone();
+                state.random_choices[i].remove(&key);
+                self.finish(i, next, out, state)
+            }
+        }
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        self.properties.clone()
+    }
+
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        self.fairness.clone()
+    }
+
+    fn within_boundary(&self, state: &Self::State) -> bool {
+        (self.within_boundary)(&self.cfg, state)
+    }
+
+    fn format_action(&self, action: &Self::Action) -> String {
+        match action {
+            ActorModelAction::Deliver { src, dst, msg } => {
+                format!("{:?} → {:?} → {:?}", src, msg, dst)
+            }
+            ActorModelAction::SelectRandom { actor, random, .. } => {
+                format!("{:?} select random {:?}", actor, random)
+            }
+            _ => format!("{:?}", action),
+        }
+    }
+}

@@ -1,0 +1,29 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use lww_register_model::model;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(lww_register);
+}
+
+fn lww_register(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let clients = args.next_or(2)?;
+            let depth = args.next_or(8)?;
+            model(clients)
+                .checker()
+                .target_max_depth(depth)
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  lww-register check [CLIENT_COUNT] [DEPTH]");
+        }
+    }
+    Ok(())
+}

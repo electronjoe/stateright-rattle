@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use linearizable_register_model::{Msg, model};
+use sr_actors::Network;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(linearizable_register);
+}
+
+fn linearizable_register(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let clients = args.next_or(2)?;
+            let network = args.next_or(Network::unordered_nonduplicating())?;
+            println!("Model checking a linearizable register with {} clients.", clients);
+            model(clients, 3, network)
+                .checker()
+                .threads(example_cli::threads())
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  linearizable-register check [CLIENT_COUNT] [NETWORK]");
+            println!("NETWORK: {}", Network::<Msg>::names().join(" | "));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+//! An actor that stands for a user, or for another outside input to a system that does nothing on
+//! its own. Ported from Stateright's `examples/interaction.rs`. It also shows a system of two kinds
+//! of actors.
+
+use sr_actors::{Actor, ActorModel, ActorModelState, Id, Out, any_actor, model_timeout};
+use stateright::Expectation;
+use std::borrow::Cow;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Msg {
+    IncrementRequest(u32),
+    ReportRequest,
+    ReplyCount(u32),
+}
+
+/// A model's timers can run out at any time, so to order two events, let the first set the timer of
+/// the second.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputTimer {
+    ClientInput,
+    ClientQuery,
+}
+
+pub struct Counter;
+
+impl Actor for Counter {
+    type Msg = Msg;
+    type Timer = InputTimer;
+    /// The count. The original also stores its own address.
+    type State = u32;
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> u32 {
+        0
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<u32>, src: Id, msg: Msg, o: &mut Out<Self>) {
+        match msg {
+            Msg::IncrementRequest(n) => *state.to_mut() += n,
+            Msg::ReportRequest => o.send(src, Msg::ReplyCount(**state)),
+            Msg::ReplyCount(_) => (),
+        }
+    }
+}
+
+pub struct Client {
+    /// The count that it wants to hear.
+    pub threshold: u32,
+    pub counter: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClientState {
+    /// Only there to be seen in a trace.
+    pub wait_cycles: u32,
+    pub success: bool,
+}
+
+impl Actor for Client {
+    type Msg = Msg;
+    type Timer = InputTimer;
+    type State = ClientState;
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> ClientState {
+        o.set_timer(InputTimer::ClientInput, model_timeout());
+        ClientState { wait_cycles: 0, success: false }
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<ClientState>, _: Id, msg: Msg, _: &mut Out<Self>) {
+        match msg {
+            Msg::ReplyCount(n) if n >= self.threshold => state.to_mut().success = true,
+            _ => (),
+        }
+    }
+
+    fn on_timeout(
+        &self,
+        _: Id,
+        state: &mut Cow<ClientState>,
+        timer: &InputTimer,
+        o: &mut Out<Self>,
+    ) {
+        match timer {
+            InputTimer::ClientInput => {
+                // So that it asks for the count after it has asked for the increment.
+                o.set_timer(InputTimer::ClientQuery, model_timeout());
+                o.send(self.counter, Msg::IncrementRequest(3));
+            }
+            InputTimer::ClientQuery => o.send(self.counter, Msg::ReportRequest),
+        }
+        state.to_mut().wait_cycles += 1;
+    }
+}
+
+any_actor! {
+    pub enum Node;
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub enum NodeState;
+    Client(Client),
+    Counter(Counter),
+}
+
+fn success(state: &ActorModelState<Node>) -> bool {
+    state.actor_states.iter().any(|s| match &**s {
+        NodeState::Client(c) => c.success,
+        NodeState::Counter(_) => false,
+    })
+}
+
+/// A message can arrive again and again, so the count has no bound. Limit the depth.
+pub fn model() -> ActorModel<Node> {
+    ActorModel::new((), ())
+        .actor(Node::Client(Client { threshold: 3, counter: Id(1) }))
+        .actor(Node::Counter(Counter))
+        .property(Expectation::Eventually, "success", |_, state| success(state))
+}

@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+use crate::Id;
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Envelope<Msg> {
+    pub src: Id,
+    pub dst: Id,
+    pub msg: Msg,
+}
+
+impl<Msg: Clone> Envelope<&Msg> {
+    pub fn to_cloned_msg(&self) -> Envelope<Msg> {
+        Envelope { src: self.src, dst: self.dst, msg: self.msg.clone() }
+    }
+}
+
+/// The messages in flight, and how they may be delivered. The collections are ordered, so equal
+/// networks list their messages in the same order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Network<Msg> {
+    /// Messages race, and stay deliverable until they are lost. The last delivery is part of the
+    /// state, so that one that changes nothing else still leads to a new state.
+    UnorderedDuplicating(BTreeSet<Envelope<Msg>>, Option<Envelope<Msg>>),
+    /// Messages race, and each copy is delivered once.
+    UnorderedNonDuplicating(BTreeMap<Envelope<Msg>, usize>),
+    /// The messages from one actor to another arrive in order. A flow here is never empty.
+    Ordered(BTreeMap<(Id, Id), Vec<Msg>>),
+}
+
+impl<Msg: Ord> Network<Msg> {
+    pub fn ordered() -> Self {
+        Network::Ordered(BTreeMap::new())
+    }
+
+    pub fn unordered_duplicating() -> Self {
+        Network::UnorderedDuplicating(BTreeSet::new(), None)
+    }
+
+    pub fn unordered_nonduplicating() -> Self {
+        Network::UnorderedNonDuplicating(BTreeMap::new())
+    }
+
+    /// The names that [`FromStr`] accepts.
+    pub fn names() -> [&'static str; 3] {
+        ["ordered", "unordered_duplicating", "unordered_nonduplicating"]
+    }
+
+    /// Adds messages to the network, as if they had been sent.
+    pub fn with(mut self, envelopes: impl IntoIterator<Item = Envelope<Msg>>) -> Self {
+        for e in envelopes {
+            self.send(e);
+        }
+        self
+    }
+
+    /// Every distinct message that can arrive next, in order.
+    pub fn deliverable(&self) -> Vec<Envelope<&Msg>> {
+        let mut list = Vec::new();
+        match self {
+            Network::UnorderedDuplicating(set, _) => {
+                for e in set {
+                    list.push(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
+                }
+            }
+            Network::UnorderedNonDuplicating(counts) => {
+                for (e, _) in counts {
+                    list.push(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
+                }
+            }
+            Network::Ordered(flows) => {
+                for (&(src, dst), flow) in flows {
+                    if let Some(msg) = flow.first() {
+                        list.push(Envelope { src, dst, msg });
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    /// Every message, with a copy for each time that it is in flight.
+    pub fn all(&self) -> Vec<Envelope<&Msg>> {
+        let mut list = Vec::new();
+        match self {
+            Network::UnorderedDuplicating(..) => return self.deliverable(),
+            Network::UnorderedNonDuplicating(counts) => {
+                for (e, n) in counts {
+                    for _ in 0..*n {
+                        list.push(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
+                    }
+                }
+            }
+            Network::Ordered(flows) => {
+                for (&(src, dst), flow) in flows {
+                    for msg in flow {
+                        list.push(Envelope { src, dst, msg });
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    /// The number of messages, counting copies.
+    pub fn len(&self) -> usize {
+        match self {
+            Network::UnorderedDuplicating(set, _) => set.len(),
+            Network::UnorderedNonDuplicating(counts) => {
+                let mut n = 0;
+                for (_, k) in counts {
+                    n += *k;
+                }
+                n
+            }
+            Network::Ordered(flows) => {
+                let mut n = 0;
+                for (_, flow) in flows {
+                    n += flow.len();
+                }
+                n
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn send(&mut self, e: Envelope<Msg>) {
+        match self {
+            Network::UnorderedDuplicating(set, _) => {
+                set.insert(e);
+            }
+            Network::UnorderedNonDuplicating(counts) => *counts.entry(e).or_insert(0) += 1,
+            Network::Ordered(flows) => {
+                flows.entry((e.src, e.dst)).or_insert_with(Vec::new).push(e.msg)
+            }
+        }
+    }
+
+    /// `None` if the message isn't in flight.
+    pub(crate) fn deliver(&mut self, e: Envelope<Msg>) -> Option<()> {
+        if let Network::UnorderedDuplicating(set, last) = self {
+            if !set.contains(&e) {
+                return None;
+            }
+            *last = Some(e);
+            return Some(());
+        }
+        self.lose(e)
+    }
+
+    /// Removes one copy, so on a duplicating network the message never arrives again.
+    /// `None` if the message isn't in flight.
+    pub(crate) fn lose(&mut self, e: Envelope<Msg>) -> Option<()> {
+        match self {
+            Network::UnorderedDuplicating(set, _) => {
+                if !set.remove(&e) {
+                    return None;
+                }
+            }
+            Network::UnorderedNonDuplicating(counts) => {
+                let n = counts.get_mut(&e)?;
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(&e);
+                }
+            }
+            Network::Ordered(flows) => {
+                let key = (e.src, e.dst);
+                let flow = flows.get_mut(&key)?;
+                let at = flow.iter().position(|m| *m == e.msg)?;
+                flow.remove(at);
+                if flow.is_empty() {
+                    flows.remove(&key);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+impl<Msg: Ord> FromStr for Network<Msg> {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "ordered" => Ok(Network::ordered()),
+            "unordered_duplicating" => Ok(Network::unordered_duplicating()),
+            "unordered_nonduplicating" => Ok(Network::unordered_nonduplicating()),
+            _ => Err(format!("unable to parse network name: {}", s)),
+        }
+    }
+}

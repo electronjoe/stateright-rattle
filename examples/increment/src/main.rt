@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+use increment_model::Increment;
+use example_cli::Args;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(increment);
+}
+
+fn increment(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let threads = args.next_or(3)?;
+            println!("Model checking increment with {} threads.", threads);
+            Increment(threads)
+                .checker()
+                .threads(example_cli::threads())
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        "check-sym" => {
+            let threads = args.next_or(3)?;
+            println!("Model checking increment with {} threads using symmetry reduction.", threads);
+            Increment(threads)
+                .checker()
+                .threads(example_cli::threads())
+                .symmetry()
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  increment check [THREAD_COUNT]");
+            println!("  increment check-sym [THREAD_COUNT]");
+        }
+    }
+    Ok(())
+}

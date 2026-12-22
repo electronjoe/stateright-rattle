@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+//! The command lines of the examples.
+
+use std::fmt::Display;
+use std::str::FromStr;
+
+/// The words that weren't taken yet.
+pub struct Args {
+    words: std::vec::IntoIter<String>,
+}
+
+impl Args {
+    /// The next word, if there is one.
+    pub fn subcommand(&mut self) -> Option<String> {
+        self.words.next()
+    }
+
+    /// The next word as a value, or `default` if there is none.
+    pub fn next_or<T: FromStr<Err: Display>>(&mut self, default: T) -> Result<T, String> {
+        match self.words.next() {
+            None => Ok(default),
+            Some(word) => word.parse::<T>().map_err(|e| format!("failed to parse '{}': {}", word, e)),
+        }
+    }
+}
+
+/// Runs an example on the program's arguments. An error ends the program with status 1.
+pub fn run(example: fn(&mut Args) -> Result<(), String>) {
+    let mut words = Vec::new();
+    for word in std::env::args().skip(1) {
+        words.push(word);
+    }
+    if let Err(e) = example(&mut Args { words: words.into_iter() }) {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+/// A checker thread for each processor.
+pub fn threads() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}

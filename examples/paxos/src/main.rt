@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use paxos_model::{Msg, model};
+use sr_actors::Network;
+use sr_checker::report::WriteReporter;
+use sr_checker::{Check, UniformChooser};
+use std::time::Duration;
+
+fn main() {
+    example_cli::run(paxos);
+}
+
+fn paxos(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    if !["check", "check-bfs", "check-dfs", "check-simulation"].contains(&command.as_str()) {
+        println!("USAGE:");
+        println!("  paxos check-dfs [CLIENT_COUNT] [NETWORK]");
+        println!("  paxos check-bfs [CLIENT_COUNT] [NETWORK]");
+        println!("  paxos check-simulation [CLIENT_COUNT] [NETWORK]");
+        println!("NETWORK: {}", Network::<Msg>::names().join(" | "));
+        return Ok(());
+    }
+    let clients = args.next_or(2)?;
+    let network = args.next_or(Network::unordered_nonduplicating())?;
+    println!("Model checking Single Decree Paxos with {} clients.", clients);
+    let builder = model(clients, 3, network).checker().threads(example_cli::threads());
+    let checker = match command.as_str() {
+        "check-dfs" => builder.spawn_dfs(),
+        "check-simulation" => {
+            builder.timeout(Duration::from_secs(10)).spawn_simulation(0, UniformChooser)
+        }
+        _ => builder.spawn_bfs(),
+    };
+    checker.report(&mut WriteReporter::new(&mut std::io::stdout()));
+    Ok(())
+}

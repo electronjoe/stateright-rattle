@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "linearizable_register_model",
+    deps = [
+        "//actors:sr_actors",
+        "//semantics:sr_semantics",
+        "//stateright",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "linearizable_register",
+    deps = [
+        ":linearizable_register_model",
+        "//actors:sr_actors",
+        "//checker:sr_checker",
+        "//examples/cli:example_cli",
+        "@rattle//library/std",
+    ],
+)

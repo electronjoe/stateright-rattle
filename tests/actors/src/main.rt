@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+//! The unit tests of the original's `actor` module, with its counts.
+
+mod any;
+mod clock;
+mod link;
+mod model;
+mod network;
+mod ping_pong;
+mod registers;
+mod symmetry;
+
+fn main() {
+    network::test();
+    ping_pong::test();
+    model::test();
+    any::test();
+    clock::test();
+    link::test();
+    registers::test();
+    symmetry::test();
+}

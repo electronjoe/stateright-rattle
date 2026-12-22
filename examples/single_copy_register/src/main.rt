@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use single_copy_register_model::{Msg, model};
+use sr_actors::Network;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(single_copy_register);
+}
+
+fn single_copy_register(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let clients = args.next_or(2)?;
+            let network = args.next_or(Network::unordered_nonduplicating())?;
+            println!("Model checking a single-copy register with {} clients.", clients);
+            model(clients, 1, network)
+                .checker()
+                .threads(example_cli::threads())
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  single-copy-register check [CLIENT_COUNT] [NETWORK]");
+            println!("NETWORK: {}", Network::<Msg>::names().join(" | "));
+        }
+    }
+    Ok(())
+}

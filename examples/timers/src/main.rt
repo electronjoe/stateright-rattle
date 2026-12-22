@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use sr_actors::Network;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+use timers_model::{PingerMsg, model};
+
+fn main() {
+    example_cli::run(timers);
+}
+
+fn timers(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let network = args.next_or(Network::unordered_nonduplicating())?;
+            // The original has no limit, and so no end.
+            let depth = args.next_or(0)?;
+            println!("Model checking Pingers");
+            model(3, network)
+                .checker()
+                .target_max_depth(depth)
+                .threads(example_cli::threads())
+                .spawn_dfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  timers check [NETWORK] [DEPTH]");
+            println!("NETWORK: {}", Network::<PingerMsg>::names().join(" | "));
+            println!("Without DEPTH it runs until you stop it or it is out of memory.");
+        }
+    }
+    Ok(())
+}

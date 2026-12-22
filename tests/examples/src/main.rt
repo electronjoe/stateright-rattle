@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+//! The examples' tests, with the original's counts. Where it has none for an example, they come
+//! from running the original with one thread, and a comment says so.
+
+use sr_actors::register::RegisterMsg::*;
+use sr_actors::{ActorModelAction, Id, Network};
+use sr_checker::{Check, Checker, HasDiscoveries};
+use stateright::Model;
+use test_support::{assert_safety, follow, graph};
+
+fn main() {
+    two_phase();
+    increment();
+    increment_lock();
+    single_copy_register();
+    linearizable_register();
+    paxos();
+    raft();
+    timers();
+    lww_register();
+    interaction();
+}
+
+/// All states generated, and the unique ones.
+fn counts<M: Model>(checker: &Checker<M>) -> (usize, usize) {
+    (checker.state_count(), checker.unique_state_count())
+}
+
+fn deliver<Msg>(src: u64, dst: u64, msg: Msg) -> ActorModelAction<Msg, (), ()> {
+    ActorModelAction::Deliver { src: Id(src), dst: Id(dst), msg }
+}
+
+fn two_phase() {
+    use two_phase_model::TwoPhaseSys;
+
+    let checker = TwoPhaseSys { rms: 3 }.checker().spawn_bfs().join();
+    assert!(checker.unique_state_count() == 288);
+    checker.assert_properties();
+    let checker = TwoPhaseSys { rms: 5 }.checker().spawn_dfs().join();
+    assert!(checker.unique_state_count() == 8_832);
+    checker.assert_properties();
+    let checker = TwoPhaseSys { rms: 5 }.checker().symmetry().spawn_dfs().join();
+    assert!(checker.unique_state_count() == 665);
+    checker.assert_properties();
+
+    // Exactly the same number, so no two states share a fingerprint.
+    for (rms, states) in [(3, 288), (5, 8_832)] {
+        let model = TwoPhaseSys { rms };
+        let g = graph(&model);
+        assert!(g.stats().states == states);
+        assert_safety(&g, &model);
+    }
+}
+
+/// The original has these numbers in a comment.
+fn increment() {
+    use increment_model::{Action, Increment};
+
+    assert!(graph(&Increment(2)).stats().states == 13);
+    // Keeps going after it has found the counterexample.
+    let all = || HasDiscoveries::AllOf(["fin", "none"].into_iter().collect());
+    let checker = Increment(2).checker().finish_when(all()).spawn_dfs().join();
+    assert!(checker.unique_state_count() == 13);
+    let race = [Action::Read(1), Action::Read(0), Action::Write(1), Action::Write(0)];
+    checker.assert_discovery("fin", &race);
+    let checker = Increment(2).checker().finish_when(all()).symmetry().spawn_dfs().join();
+    assert!(checker.unique_state_count() == 8);
+}
+
+/// Counts from running the original.
+fn increment_lock() {
+    use increment_lock_model::IncrementLock;
+
+    let checker = IncrementLock(3).checker().spawn_dfs().join();
+    assert!(counts(&checker) == (61, 61));
+    checker.assert_properties();
+    let checker = IncrementLock(3).checker().symmetry().spawn_dfs().join();
+    assert!(counts(&checker) == (16, 13));
+    checker.assert_properties();
+    let model = IncrementLock(3);
+    let g = graph(&model);
+    assert!(g.stats().states == 61);
+    assert_safety(&g, &model);
+}
+
+fn single_copy_register() {
+    use single_copy_register_model::model;
+
+    // Linearizable with one server.
+    let one = || model(2, 1, Network::unordered_nonduplicating());
+    let checker = one().checker().spawn_dfs().join();
+    checker.assert_properties();
+    checker.assert_discovery(
+        "value chosen",
+        &[deliver(2, 0, Put(2, 'B')), deliver(0, 2, PutOk(2)), deliver(2, 0, Get(4))],
+    );
+    assert!(checker.unique_state_count() == 93);
+    let exact = one();
+    let g = graph(&exact);
+    assert!(g.stats().states == 93);
+    assert_safety(&g, &exact);
+
+    // Not with two. This search stops early, once it has found both.
+    let two = model(2, 2, Network::unordered_nonduplicating());
+    let checker = two.checker().spawn_bfs().join();
+    checker.assert_discovery(
+        "linearizable",
+        &[
+            deliver(3, 1, Put(3, 'B')),
+            deliver(1, 3, PutOk(3)),
+            deliver(3, 0, Get(6)),
+            deliver(0, 3, GetOk(6, '\0')),
+        ],
+    );
+    checker.assert_discovery(
+        "value chosen",
+        &[
+            deliver(3, 1, Put(3, 'B')),
+            deliver(1, 3, PutOk(3)),
+            deliver(2, 0, Put(2, 'A')),
+            deliver(3, 0, Get(6)),
+        ],
+    );
+    assert!(checker.unique_state_count() == 54);
+
+    // From running the original.
+    let checker = model(2, 1, Network::unordered_duplicating()).checker().spawn_dfs().join();
+    assert!(counts(&checker) == (392, 114));
+}
+
+fn linearizable_register() {
+    use linearizable_register_model::AbdMsg::*;
+    use linearizable_register_model::model;
+
+    let two = || model(2, 2, Network::unordered_nonduplicating());
+    let path = [
+        deliver(3, 1, Put(3, 'B')),
+        deliver(1, 0, Internal(Query(3))),
+        deliver(0, 1, Internal(AckQuery(3, (0, Id(0)), '\0'))),
+        deliver(1, 0, Internal(Record(3, (1, Id(1)), 'B'))),
+        deliver(0, 1, Internal(AckRecord(3))),
+        deliver(1, 3, PutOk(3)),
+        deliver(3, 0, Get(6)),
+        deliver(0, 1, Internal(Query(6))),
+        deliver(1, 0, Internal(AckQuery(6, (1, Id(1)), 'B'))),
+        deliver(0, 1, Internal(Record(6, (1, Id(1)), 'B'))),
+        deliver(1, 0, Internal(AckRecord(6))),
+    ];
+    for checker in [two().checker().spawn_bfs().join(), two().checker().spawn_dfs().join()] {
+        checker.assert_properties();
+        checker.assert_discovery("value chosen", &path);
+        assert!(checker.unique_state_count() == 544);
+    }
+    let exact = two();
+    let g = graph(&exact);
+    assert!(g.stats().states == 544);
+    assert_safety(&g, &exact);
+
+    // From running the original.
+    let checker = model(1, 3, Network::unordered_nonduplicating()).checker().spawn_dfs().join();
+    assert!(counts(&checker) == (3_728, 1_449));
+    let checker = model(1, 3, Network::ordered()).checker().spawn_dfs().join();
+    assert!(counts(&checker) == (1_486, 559));
+}
+
+fn paxos() {
+    use paxos_model::PaxosMsg::*;
+    use paxos_model::model;
+
+    let two = || model(2, 3, Network::unordered_nonduplicating());
+    let ballot = (1, Id(1));
+    let proposal = (4, Id(4), 'B');
+    let path = [
+        deliver(4, 1, Put(4, 'B')),
+        deliver(1, 0, Internal(Prepare { ballot })),
+        deliver(0, 1, Internal(Prepared { ballot, last_accepted: None })),
+        deliver(1, 2, Internal(Accept { ballot, proposal })),
+        deliver(2, 1, Internal(Accepted { ballot })),
+        deliver(1, 4, PutOk(4)),
+        deliver(1, 2, Internal(Decided { ballot, proposal })),
+        deliver(4, 2, Get(8)),
+    ];
+    for checker in [two().checker().spawn_bfs().join(), two().checker().spawn_dfs().join()] {
+        checker.assert_properties();
+        checker.assert_discovery("value chosen", &path);
+        assert!(counts(&checker) == (32_971, 16_668));
+    }
+    let exact = two();
+    let g = graph(&exact);
+    assert!(g.stats().states == 16_668);
+    assert_safety(&g, &exact);
+
+    // From running the original. An ordered network reports a violation here, which is the history's
+    // fault. Two leaders can each send the client a `PutOk` for one request. The client ignores the
+    // second. The other networks skip such a delivery, but this one records it as a return that
+    // fits no pending call.
+    let checker = model(2, 3, Network::ordered()).checker().spawn_bfs().join();
+    assert!(counts(&checker) == (16_749, 6_714));
+    assert!(checker.discovery("linearizable").is_some());
+    let checker = model(1, 3, Network::unordered_duplicating()).checker().spawn_bfs().join();
+    assert!(counts(&checker) == (1_783, 634));
+}
+
+fn raft() {
+    use raft_model::model;
+
+    let check = |servers, network, depth| {
+        let checker = model(servers, network).checker().target_max_depth(depth).spawn_bfs().join();
+        assert!(checker.discovery("Election Safety").is_none());
+        assert!(checker.discovery("State Machine Safety").is_none());
+        checker
+    };
+    let checker = check(2, Network::unordered_duplicating(), 7);
+    assert!(checker.unique_state_count() == 1_360);
+
+    // From running the original.
+    let checker = check(2, Network::unordered_duplicating(), 10);
+    assert!(counts(&checker) == (67_803, 19_596));
+    checker.assert_any_discovery("Log Liveness");
+    let checker = check(3, Network::unordered_nonduplicating(), 7);
+    assert!(counts(&checker) == (55_345, 19_699));
+}
+
+/// Counts from running the original, whose command has no limit on the depth.
+fn timers() {
+    use timers_model::model;
+
+    for (network, expected) in [
+        (Network::ordered(), (2_621, 1_096)),
+        (Network::unordered_duplicating(), (2_543, 1_022)),
+        (Network::unordered_nonduplicating(), (2_327, 854)),
+    ] {
+        let checker = model(3, network).checker().target_max_depth(6).spawn_dfs().join();
+        assert!(counts(&checker) == expected);
+    }
+}
+
+/// Counts from running the original.
+fn lww_register() {
+    use lww_register_model::model;
+
+    let checker = model(2).checker().target_max_depth(5).spawn_dfs().join();
+    assert!(counts(&checker) == (6_814, 3_808));
+    checker.assert_no_discovery("eventually consistent");
+    let checker = model(3).checker().target_max_depth(5).spawn_dfs().join();
+    assert!(counts(&checker) == (21_301, 10_946));
+}
+
+fn interaction() {
+    use interaction_model::InputTimer::*;
+    use interaction_model::Msg::*;
+    use interaction_model::{NodeState, model};
+
+    // It reaches its goal if the counter gets the increment first.
+    let state = follow(
+        &model(),
+        vec![
+            ActorModelAction::Timeout(Id(0), ClientInput),
+            ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: IncrementRequest(3) },
+            ActorModelAction::Timeout(Id(0), ClientQuery),
+            ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: ReportRequest },
+            ActorModelAction::Deliver { src: Id(1), dst: Id(0), msg: ReplyCount(3) },
+        ],
+    );
+    assert!(matches!(&*state.actor_states[0], NodeState::Client(c) if c.success));
+    // But a message can also be late forever, so the original's command fails as well.
+    let checker = model().checker().target_max_depth(30).spawn_bfs().join();
+    assert!(checker.verify_properties().is_err());
+    checker.assert_any_discovery("success");
+}
