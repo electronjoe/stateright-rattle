@@ -14,7 +14,7 @@ mod product;
 mod ranking;
 mod refinement;
 mod replay;
-mod rows;
+pub mod rows;
 pub mod streett;
 mod symmetry;
 

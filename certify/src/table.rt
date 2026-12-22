@@ -1,5 +1,6 @@
 #![dialect(Rust)]
-use crate::search;
+use crate::{fair, search};
+use sr_kernel_fair::Class;
 use sr_json::Value;
 use sr_protocol::{Request, Row};
 use std::collections::HashMap;
@@ -141,6 +142,49 @@ impl Table {
         false
     }
 
+    pub fn size(&self) -> usize {
+        self.out.len()
+    }
+
+    /// The set of the initial states.
+    pub fn initial(&self) -> Vec<bool> {
+        let mut out = vec![false; self.out.len()];
+        for &s in &self.roots {
+            if s < out.len() {
+                out[s] = true;
+            }
+        }
+        out
+    }
+
+    /// A fairness assumption as the kernel has it.
+    pub fn class(&self, atom: usize, strong: bool) -> Class {
+        let mut enabled = Vec::with_capacity(self.out.len());
+        let mut taken = Vec::with_capacity(self.out.len());
+        for s in 0..self.out.len() {
+            let on = self.enabled(s, atom);
+            let mut slots = Vec::new();
+            if on {
+                for slot in 0..self.out[s].len() {
+                    slots.push(self.taken(s, slot, atom));
+                }
+            }
+            enabled.push(on);
+            taken.push(slots);
+        }
+        Class { strong, enabled, taken }
+    }
+
+    /// The class of the steps from a set of states, which is always enabled. A run is fair to it if it
+    /// visits the set again and again.
+    pub fn visits(&self, set: &[bool]) -> Class {
+        let mut taken = Vec::with_capacity(self.out.len());
+        for s in 0..self.out.len() {
+            taken.push(vec![set[s]; self.out[s].len()]);
+        }
+        Class { strong: false, enabled: vec![true; self.out.len()], taken }
+    }
+
     /// The states where an atom has the value `value`.
     pub fn set(&self, atom: usize, value: bool) -> Vec<bool> {
         let mut out = Vec::with_capacity(self.truth.len());
@@ -192,6 +236,34 @@ impl Table {
     pub fn eventually(&self, goal: &[bool]) -> bool {
         self.whole()
             && sr_kernel::eventually(&self.out, &self.roots, goal, &search::falling(&self.out, goal))
+    }
+
+    /// On every fair run, each state in `trigger` is followed by one in `goal`.
+    pub fn leads_to(&self, trigger: &[bool], goal: &[bool], classes: &[Class]) -> bool {
+        let pending = search::pending(&self.out, trigger, goal);
+        let Some(levels) = fair::levels(&self.out, &pending, classes) else {
+            return false;
+        };
+        self.whole()
+            && sr_kernel_fair::leads_to(
+                &self.out,
+                &self.roots,
+                &vec![true; self.out.len()],
+                trigger,
+                goal,
+                &pending,
+                classes,
+                &levels,
+            )
+    }
+
+    /// No run is fair to all classes.
+    pub fn no_fair_run(&self, classes: &[Class]) -> bool {
+        let all = vec![true; self.out.len()];
+        let Some(levels) = fair::levels(&self.out, &all, classes) else {
+            return false;
+        };
+        self.whole() && sr_kernel_fair::no_fair_run(&self.out, &self.roots, &all, classes, &levels)
     }
 
     pub fn recovers(&self, goal: &[bool]) -> bool {

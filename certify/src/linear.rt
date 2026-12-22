@@ -109,3 +109,101 @@ pub fn violated(request: &Request, table: &Table, q: &Query, p: &Path) -> bool {
     let t = Translation::new(&request.nodes);
     sr_kernel_word::satisfies(&t.rows, t.of[q.root], &columns, hops.len(), knot) == Some(false)
 }
+
+/// A larger Boolean combination of atoms isn't evaluated, since each part takes a set of states.
+const PARTS: usize = 64;
+
+/// The states where a formula without temporal operators holds.
+fn predicate(nodes: &[Node], table: &Table, root: usize) -> Option<Vec<bool>> {
+    let mut wanted = vec![root];
+    let mut i = 0;
+    while i < wanted.len() {
+        let n = &nodes[wanted[i]];
+        i += 1;
+        let arity = match n.op {
+            Op::State => 0,
+            Op::Not => 1,
+            Op::And | Op::Or | Op::Implies => 2,
+            _ => return None,
+        };
+        if arity > 0 && !wanted.contains(&n.left) {
+            wanted.push(n.left);
+        }
+        if arity > 1 && !wanted.contains(&n.right) {
+            wanted.push(n.right);
+        }
+        if wanted.len() > PARTS {
+            return None;
+        }
+    }
+    // Operands have lower numbers, so this order evaluates them first.
+    wanted.sort_unstable();
+    let mut sets: Vec<Vec<bool>> = Vec::new();
+    for &i in &wanted {
+        let n = &nodes[i];
+        if n.op == Op::State {
+            sets.push(table.set(i, true));
+            continue;
+        }
+        let a = &sets[wanted.binary_search(&n.left).ok()?];
+        let b = if n.op == Op::Not { a } else { &sets[wanted.binary_search(&n.right).ok()?] };
+        let mut set = Vec::with_capacity(a.len());
+        for s in 0..a.len() {
+            set.push(match n.op {
+                Op::Not => !a[s],
+                Op::And => a[s] && b[s],
+                Op::Or => a[s] || b[s],
+                _ => !a[s] || b[s],
+            });
+        }
+        sets.push(set);
+    }
+    sets.pop()
+}
+
+/// Checks that every fair run satisfies the query's formula, if it has one of these shapes, where p and q
+/// have no temporal operators: G p, F p, G F p, F G p, G (p -> F q) and "p leads to q".
+pub fn verified(request: &Request, table: &Table, q: &Query) -> Option<bool> {
+    let nodes = &request.nodes;
+    let of = |i: usize| predicate(nodes, table, i);
+    let mut classes = Vec::new();
+    for f in &q.fair {
+        classes.push(table.class(f.id, f.strong));
+    }
+    let root = &nodes[q.root];
+    if root.op == Op::LeadsTo {
+        return Some(table.leads_to(&of(root.left)?, &of(root.right)?, &classes));
+    }
+    if root.op != Op::Always && root.op != Op::Eventually {
+        return None;
+    }
+    if let Some(p) = of(root.left) {
+        return Some(if root.op == Op::Always {
+            // In a finite graph some fair run passes through each reachable state, so this isn't too strict.
+            table.invariant(&p)
+        } else if classes.is_empty() {
+            table.eventually(&p)
+        } else {
+            table.leads_to(&table.initial(), &p, &classes)
+        });
+    }
+    let inner = &nodes[root.left];
+    match (root.op, inner.op) {
+        (Op::Always, Op::Eventually) => {
+            Some(table.leads_to(&vec![true; table.size()], &of(inner.left)?, &classes))
+        }
+        (Op::Always, Op::Implies) if nodes[inner.right].op == Op::Eventually => {
+            Some(table.leads_to(&of(inner.left)?, &of(nodes[inner.right].left)?, &classes))
+        }
+        (Op::Eventually, Op::Always) => {
+            // No fair run leaves p again and again.
+            let mut outside = of(inner.left)?;
+            for s in 0..outside.len() {
+                outside[s] = !outside[s];
+            }
+            classes.push(table.visits(&outside));
+            Some(table.no_fair_run(&classes))
+        }
+        _ => None,
+    }
+}
