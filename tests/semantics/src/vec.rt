@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+use sr_semantics::SequentialSpec;
+use sr_semantics::vec::*;
+
+pub fn models_expected_semantics() {
+    let mut v = vec!['A'];
+    assert_eq!(v.invoke(&VecOp::Len), VecRet::LenOk(1));
+    assert_eq!(v.invoke(&VecOp::Push('B')), VecRet::PushOk);
+    assert_eq!(v.invoke(&VecOp::Len), VecRet::LenOk(2));
+    assert_eq!(v.invoke(&VecOp::Pop), VecRet::PopOk(Some('B')));
+    assert_eq!(v.invoke(&VecOp::Len), VecRet::LenOk(1));
+    assert_eq!(v.invoke(&VecOp::Pop), VecRet::PopOk(Some('A')));
+    assert_eq!(v.invoke(&VecOp::Len), VecRet::LenOk(0));
+    assert_eq!(v.invoke(&VecOp::Pop), VecRet::PopOk(None));
+    assert_eq!(v.invoke(&VecOp::Len), VecRet::LenOk(0));
+}
+
+pub fn accepts_valid_histories() {
+    assert!(Vec::<isize>::new().is_valid_history(vec![]));
+    assert!(Vec::new().is_valid_history(vec![
+        (VecOp::Push(10), VecRet::PushOk),
+        (VecOp::Push(20), VecRet::PushOk),
+        (VecOp::Len, VecRet::LenOk(2)),
+        (VecOp::Pop, VecRet::PopOk(Some(20))),
+        (VecOp::Len, VecRet::LenOk(1)),
+        (VecOp::Pop, VecRet::PopOk(Some(10))),
+        (VecOp::Len, VecRet::LenOk(0)),
+        (VecOp::Pop, VecRet::PopOk(None)),
+    ]));
+}
+
+pub fn rejects_invalid_histories() {
+    assert!(!Vec::new().is_valid_history(vec![
+        (VecOp::Push(10), VecRet::PushOk),
+        (VecOp::Push(20), VecRet::PushOk),
+        (VecOp::Len, VecRet::LenOk(1)),
+        (VecOp::Push(30), VecRet::PushOk),
+    ]));
+    assert!(!Vec::new().is_valid_history(vec![
+        (VecOp::Push(10), VecRet::PushOk),
+        (VecOp::Push(20), VecRet::PushOk),
+        (VecOp::Pop, VecRet::PopOk(Some(10))),
+    ]));
+}

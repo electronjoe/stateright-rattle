@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+//! Port of Stateright's `SequentialConsistencyTester`.
+
+use crate::serialize::{Call, serialize};
+use crate::{ConsistencyTester, SequentialSpec};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Debug;
+
+/// Tests whether one total order explains what every thread observed, while keeping each thread's
+/// own order. Unlike under linearizability, a thread may observe an old state even after another
+/// thread's operation has returned.
+///
+/// It can be a part of a model's state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SequentialConsistencyTester<T, S: SequentialSpec> {
+    init: S,
+    history: BTreeMap<T, VecDeque<(S::Op, S::Ret)>>,
+    in_flight: BTreeMap<T, S::Op>,
+    valid: bool,
+}
+
+impl<T: Ord, S: SequentialSpec> SequentialConsistencyTester<T, S> {
+    pub fn new(init: S) -> Self {
+        SequentialConsistencyTester {
+            init,
+            history: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            valid: true,
+        }
+    }
+
+    /// The number of operations, completed or in flight.
+    pub fn len(&self) -> usize {
+        let mut len = self.in_flight.len();
+        for calls in self.history.values() {
+            len += calls.len();
+        }
+        len
+    }
+}
+
+impl<T: Ord, S: Default + SequentialSpec> Default for SequentialConsistencyTester<T, S> {
+    fn default() -> Self {
+        SequentialConsistencyTester::new(S::default())
+    }
+}
+
+impl<T, S> ConsistencyTester<T, S> for SequentialConsistencyTester<T, S>
+where
+    T: Copy + Debug + Ord,
+    S: Clone + SequentialSpec,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    fn on_invoke(&mut self, thread: T, op: S::Op) -> Result<&mut Self, String> {
+        if !self.valid {
+            return Err("Earlier history was invalid.".to_string());
+        }
+        if let Some(op) = self.in_flight.get(&thread) {
+            self.valid = false;
+            return Err(format!(
+                "Thread already has an operation in flight. thread_id={:?}, op={:?}, history_by_thread={:?}",
+                thread, op, self.history
+            ));
+        }
+        self.in_flight.insert(thread, op);
+        // `serialized_history` finds threads by their entries here.
+        self.history.entry(thread).or_default();
+        Ok(self)
+    }
+
+    fn on_return(&mut self, thread: T, ret: S::Ret) -> Result<&mut Self, String> {
+        if !self.valid {
+            return Err("Earlier history was invalid.".to_string());
+        }
+        let calls = self.history.entry(thread).or_default();
+        let Some(op) = self.in_flight.remove(&thread) else {
+            self.valid = false;
+            return Err(format!(
+                "There is no in-flight invocation for this thread ID. thread_id={:?}, unexpected_return={:?}, history={:?}",
+                thread, ret, calls
+            ));
+        };
+        calls.push_back((op, ret));
+        Ok(self)
+    }
+
+    fn is_consistent(&self) -> bool {
+        self.serialized_history().is_some()
+    }
+}
+
+impl<T, S> SequentialConsistencyTester<T, S>
+where
+    T: Copy + Debug + Ord,
+    S: Clone + SequentialSpec,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    /// A total order that explains the recorded history, with the operations in flight that it needs.
+    pub fn serialized_history(&self) -> Option<Vec<(S::Op, S::Ret)>> {
+        if !self.valid {
+            return None;
+        }
+        let mut threads = Vec::new();
+        for (thread, done) in &self.history {
+            let mut calls = Vec::new();
+            for (op, ret) in done {
+                calls.push(Call { op, ret: Some(ret), after: Vec::new() });
+            }
+            if let Some(op) = self.in_flight.get(thread) {
+                calls.push(Call { op, ret: None, after: Vec::new() });
+            }
+            threads.push(calls);
+        }
+        serialize(&self.init, threads)
+    }
+}

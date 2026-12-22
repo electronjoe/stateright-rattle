@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+//! Correctness of an object by how it responds to concurrent operations. Port of Stateright-TL's
+//! `semantics` and `history` modules.
+//!
+//! A [`SequentialSpec`] says how the object behaves when it is used by one caller at a time, for
+//! example like a [`register::Register`]. A [`ConsistencyTester`] records the calls and returns of
+//! several threads and decides whether some total order of them explains what was returned.
+
+mod linearizability;
+pub mod register;
+mod sequential_consistency;
+mod serialize;
+pub mod vec;
+pub mod write_once_register;
+
+pub use linearizability::LinearizabilityTester;
+pub use sequential_consistency::SequentialConsistencyTester;
+
+/// A sequential reference object.
+pub trait SequentialSpec: Sized {
+    type Op;
+    type Ret: PartialEq;
+
+    /// Applies an operation to this object.
+    fn invoke(&mut self, op: &Self::Op) -> Self::Ret;
+
+    /// Applies an operation and tells whether it may return `ret`. If not, the object may be left
+    /// in any state. Override it to avoid building a result.
+    fn is_valid_step(&mut self, op: &Self::Op, ret: &Self::Ret) -> bool {
+        self.invoke(op) == *ret
+    }
+
+    /// Whether the object can go through these operations and results in this order.
+    fn is_valid_history(&mut self, ops: Vec<(Self::Op, Self::Ret)>) -> bool {
+        for (op, ret) in &ops {
+            if !self.is_valid_step(op, ret) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Records what threads `T` do to an object. A thread has at most one operation in flight.
+pub trait ConsistencyTester<T: Copy, S: SequentialSpec>: Sized {
+    /// A thread starts an operation. It is an error if it already has one in flight.
+    fn on_invoke(&mut self, thread: T, op: S::Op) -> Result<&mut Self, String>;
+
+    /// A thread's operation returns. It is an error if it has none in flight.
+    fn on_return(&mut self, thread: T, ret: S::Ret) -> Result<&mut Self, String>;
+
+    /// Whether what was recorded so far meets the tester's consistency model. It never does after
+    /// an error.
+    fn is_consistent(&self) -> bool;
+
+    /// An operation that starts and returns with nothing in between.
+    fn on_invret(&mut self, thread: T, op: S::Op, ret: S::Ret) -> Result<&mut Self, String> {
+        self.on_invoke(thread, op)?.on_return(thread, ret)
+    }
+}
