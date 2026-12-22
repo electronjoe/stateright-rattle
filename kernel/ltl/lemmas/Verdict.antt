@@ -1,0 +1,230 @@
+-- Why the certificate suffices. Nothing here speaks of code.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel.specs.Claims use Among
+from Rattle.sr_kernel_fair.specs.Claims use Fair, FairTo, Route, enabled_at, taken_at
+from Rattle.sr_kernel_fair.specs.Lemmas.Peeling use inside, same_class
+from Rattle.sr_kernel_fair.types use Class
+from Rattle.sr_kernel_ltl.specs.Claims use AllSatisfy, Eventually, Meets, Unless, letter, reads
+from Rattle.sr_kernel_ltl.specs.Lemmas.Guesses use Right, one_right, same_code, same_truth, some_right
+from Rattle.sr_kernel_ltl.specs.Lemmas.Rows use Named, all_named, found, name, stable, stable_bit, unique, values_right
+from Rattle.sr_kernel_ltl.specs.Lemmas.Settling use settle
+from Rattle.sr_kernel_ltl.specs.Parts use
+    All_go_well, Falls, Fits, Goes_on, Goes_well, Held, In_set, Open, Settles, all_values, code, component, row,
+    source
+from Rattle.sr_kernel_ltl.types use Certificate, Problem, Round
+from Rattle.sr_kernel_word.specs.Claims use Formula, Spells, Word, release, until
+from Rattle.sr_kernel_word.specs.Parts use bit
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌↔◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+decided : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+decided true = inl refl
+decided false = inr refl
+
+off_on : (b : Bool) → b ≡ false → b ≡ true → ⊥
+off_on b off on = cc
+
+is_off : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+is_off true nay = absurd (nay refl)
+is_off false nay = refl
+
+pub verifies : (problem : Problem) (certificate : Certificate) (start : Round) → problem.root < length problem.table
+    → ((r : ℕ) → r < length problem.table → Fits certificate r (row problem.table r))
+    → ((x : ℕ) → x < length certificate.aims → get_or certificate.aims x 0 < length problem.table)
+    → ((s : ℕ) → Among problem.roots s → bit certificate.starts s ≡ true)
+    → All_go_well problem certificate certificate.inside true start
+    → Settles problem certificate certificate.rounds certificate.inside
+    → (formula : Formula) → Spells problem.table problem.root formula → AllSatisfy problem formula
+verifies problem certificate start_round has_root fits aims_fit starts closes settles formula spelled walk slot route fair =
+    stable formula word 0 (refute (all_named table certificate fits (length table) omega))
+  where
+    table : List Op
+    table = problem.table
+    aims : List ℕ
+    aims = certificate.aims
+    word : Word
+    word = reads problem.atoms walk slot
+    refute : (names : List Formula) × (length names ≡ length table) × Named table names → ¬ (¬ Meets formula word 0)
+    refute (names, long, named) violated =
+        never certificate.rounds certificate.inside settles 1 later
+      where
+        T : (r i : ℕ) → Type 0
+        T r i = Meets (name names r) word i
+        -- The guess says which aims are true after position `j`.
+        at : ℕ → List Bool → Type 0
+        at j guess = Right (λ x. T (get_or aims x 0) (suc j)) (length aims) guess
+        vals : ℕ → List Bool → List Bool
+        vals j guess = all_values problem certificate (walk j) (slot j) guess
+        node : ℕ → List Bool → ℕ
+        node j guess = source aims (vals j guess) 0
+        lives : List (List Bool) → ℕ → List Bool → Type 0
+        lives live j guess = In_set live (walk j) (node j guess)
+        some : (j : ℕ) → ¬ (¬ ((guess : List Bool) × at j guess))
+        some j = some_right (λ x. T (get_or aims x 0) (suc j)) (length aims)
+        truth : (j : ℕ) (guess : List Bool) → at j guess
+            → (r : ℕ) → r < length table → (bit (vals j guess) r ≡ true) ↔ T r j
+        truth j guess here r small =
+            let told = values_right problem certificate names word (walk j) (slot j) j guess fits long named
+                  (λ a. refl) here (length table) omega in
+            told.1 r (omega only (small, told.0))
+        -- The guess about the next position leads to the node of that position.
+        leads : (j : ℕ) (guess then_guess : List Bool) → at j guess → at (suc j) then_guess
+            → code guess 0 ≡ node (suc j) then_guess
+        leads j guess then_guess here then =
+            sym (same_code aims (vals (suc j) then_guess) guess here.0 (λ x small.
+                same_truth (bit guess x) (bit (vals (suc j) then_guess) (get_or aims x 0))
+                  (T (get_or aims x 0) (suc j)) (here.1 x (omega only (small, here.0)))
+                  (truth (suc j) then_guess then (get_or aims x 0) (aims_fit x small))) 0)
+        goes : (live : List (List Bool)) (closing : Bool) (round : Round) → All_go_well problem certificate live closing round
+            → (j : ℕ) (guess : List Bool) → at j guess
+            → Goes_well problem certificate live closing round (walk j) (slot j) (walk (suc j)) guess
+        goes live closing round all j guess here =
+            all (walk j) (slot j) (walk (suc j)) (route.1 j) guess here.0
+        root_false : ¬ T problem.root 0
+        root_false it = violated
+            (subst (λ f. Meets f word 0)
+              (unique table (name names problem.root) formula problem.root
+                (named problem.root (omega only (has_root, long))) spelled) it)
+        after : (j : ℕ) (guess : List Bool) → at (suc j) guess
+            → ((last : List Bool) → at j last → In_set certificate.inside (walk (suc j)) (code last 0))
+            → lives certificate.inside (suc j) guess
+        after j guess here to =
+            stable_bit (bit (get_or certificate.inside (walk (suc j)) []) (node (suc j) guess)) (λ nay.
+              some j (λ last. nay
+                  (subst (In_set certificate.inside (walk (suc j))) (leads j last.0 guess last.1 here)
+                    (to last.0 last.1))))
+        all_inside : (j : ℕ) (guess : List Bool) → at (suc j) guess → lives certificate.inside (suc j) guess
+        all_inside zero guess here = after zero guess here (λ last there.
+              ((goes certificate.inside true start_round closes 0 last there).0 refl).0 (starts (walk 0) route.0)
+                (is_off (bit (vals 0 last) problem.root)
+                  (λ is. root_false ((truth 0 last there problem.root has_root).0 is))))
+        all_inside (suc j) guess here = after (suc j) guess here (λ last there.
+              ((goes certificate.inside true start_round closes (suc j) last there).0 refl).1
+                (all_inside j last there))
+        later : (j : ℕ) (guess : List Bool) → 1 ≤ j → at j guess → lives certificate.inside j guess
+        later zero guess past here = absurd omega
+        later (suc j) guess past here = all_inside j guess here
+        never : (rounds : List Round) (live : List (List Bool)) → Settles problem certificate rounds live
+            → (i : ℕ) → ¬ ((j : ℕ) (guess : List Bool) → i ≤ j → at j guess → lives live j guess)
+        never [] live empty = λ i stays. some i (λ it. empty (walk i) (node i it.0) (stays i it.0 omega it.1))
+        never (round ∷ rounds) live (next, all, further, rest) =
+            settle at (lives live) comp Kept some one step (unfair (never rounds next rest))
+          where
+            comp : ℕ → List Bool → ℕ
+            comp j guess = component round (walk j) (node j guess)
+            Kept : ℕ → ℕ → List Bool → Type 0
+            Kept c j guess = Held problem (get_or round.blames c 0) (vals j guess) (walk j) (slot j)
+            one : (j : ℕ) (a b : List Bool) → at j a → at j b → comp j a ≡ comp j b
+            one j a b here there =
+                ap (comp j) (one_right (λ x. T (get_or aims x 0) (suc j)) (length aims) a b here there)
+            step : (j : ℕ) (a b : List Bool) → at j a → at (suc j) b → lives live j a → lives live (suc j) b
+                → (comp (suc j) b < comp j a) ⊎ ((comp (suc j) b ≡ comp j a) × Kept (comp j a) j a)
+            step j a b here then lives_a =
+                subst (λ to. In_set live (walk (suc j)) to
+                      → Falls problem round (vals j a) (walk j) (slot j) (node j a) (walk (suc j)) to)
+                  (leads j a b here then) ((goes live false round all j a here).1 refl lives_a)
+            unfair : ((i : ℕ) → ¬ ((j : ℕ) (guess : List Bool) → i ≤ j → at j guess → lives next j guess))
+                → (i c : ℕ)
+                → ((j : ℕ) (guess : List Bool) → i ≤ j → at j guess
+                    → lives live j guess × (comp j guess ≡ c) × ¬ (¬ Kept c j guess))
+                → ⊥
+            unfair ends i c kept = some i (λ it. (kept i it.0 omega it.1).2 (λ held. by_blame it.0 it.1 held))
+              where
+                blamed : ℕ
+                blamed = get_or round.blames c 0
+                -- A class of the problem
+                by_class : (class : Class) → get_elem? problem.classes blamed ≡ Some class → ⊥
+                by_class class is = by_strength (decided class.strong)
+                  where
+                    idle : (j : ℕ) (guess : List Bool) → at j guess → Kept c j guess
+                        → ((class.strong ≡ true) ⊎ (enabled_at class walk j ≡ true))
+                            × (taken_at class walk slot j ≡ false)
+                    idle j guess here (inl (other, other_is, how)) =
+                        subst (λ c. ((c.strong ≡ true) ⊎ (enabled_at c walk j ≡ true))
+                              × (taken_at c walk slot j ≡ false))
+                          (same_class other class (sym other_is ∙ is)) how
+                    idle j guess here (inr (above, _, _)) =
+                        absurd (omega only (above, inside problem.classes blamed class is))
+                    not_taken : (j : ℕ) → i ≤ j → ¬ (taken_at class walk slot j ≡ true)
+                    not_taken j from on = some j (λ it. (kept j it.0 from it.1).2 (λ held.
+                            off_on (taken_at class walk slot j) (idle j it.0 it.1 held).1 on))
+                    enabled : class.strong ≡ false → (j : ℕ) → i ≤ j → enabled_at class walk j ≡ true
+                    enabled weak j from = stable_bit (enabled_at class walk j) (λ nay.
+                          some j (λ it. (kept j it.0 from it.1).2 (λ held.
+                                either (idle j it.0 it.1 held).0 nay)))
+                      where
+                        either : (class.strong ≡ true) ⊎ (enabled_at class walk j ≡ true)
+                            → ¬ (enabled_at class walk j ≡ true) → ⊥
+                        either (inl strong) nay = off_on class.strong weak strong
+                        either (inr on) nay = nay on
+                    by_strength : (class.strong ≡ true) ⊎ (class.strong ≡ false) → ⊥
+                    by_strength (inr weak) = (fair blamed class is).0 weak (i, enabled weak) i not_taken
+                    by_strength (inl strong) = (fair blamed class is).1 strong
+                        (λ from off. ends (from + i) (λ j guess later here.
+                              further (walk j) (node j guess) (kept j guess omega here).0
+                                (class,
+                                  ap (λ c. get_elem? problem.classes (get_or round.blames c 0))
+                                      (kept j guess omega here).1 ∙ is,
+                                  strong, is_off (enabled_at class walk j) (off j omega))))
+                        i not_taken
+                -- An until or release
+                by_row : length problem.classes ≤ blamed → blamed - length problem.classes < length table
+                    → (guess : List Bool) → at i guess
+                    → (op : Op) → row table (blamed - length problem.classes) ≡ op
+                    → Open op (blamed - length problem.classes) (vals i guess) → ⊥
+                by_row above small guess here = by_op
+                  where
+                    r : ℕ
+                    r = blamed - length problem.classes
+                    spelled_r : Spells table r (name names r)
+                    spelled_r = named r (omega only (small, long))
+                    -- The row waits at every later position too.
+                    waits : (op : Op) → row table r ≡ op → (j : ℕ) → i ≤ j
+                        → ((guess : List Bool) → at j guess → Open op r (vals j guess) → ⊥) → ⊥
+                    waits op is j from clash = some j (λ it. (kept j it.0 from it.1).2 (λ held. clashes it.0 it.1 held))
+                      where
+                        clashes : (guess : List Bool) → at j guess → Kept c j guess → ⊥
+                        clashes guess there (inl (class, class_is, _)) =
+                            absurd (omega only (above, inside problem.classes blamed class class_is))
+                        clashes guess there (inr (_, _, it)) = clash guess there (subst (λ op. Open op r (vals j guess)) is it)
+                    fit : (op : Op) → row table r ≡ op → Fits certificate r op
+                    fit op is = subst (Fits certificate r) is (fits r small)
+                    by_op : (op : Op) → row table r ≡ op → Open op r (vals i guess) → ⊥
+                    by_op (Op.Const _) is it = absurd it
+                    by_op (Op.Atom _) is it = absurd it
+                    by_op (Op.Not _) is it = absurd it
+                    by_op (Op.And _ _) is it = absurd it
+                    by_op (Op.Or _ _) is it = absurd it
+                    by_op (Op.Next _) is it = absurd it
+                    by_op (Op.Until f g) is (on, _) =
+                        holds (λ j from it. waits (Op.Until f g) is j from (λ guess there how.
+                              off_on (bit (vals j guess) g) how.1
+                                ((truth j guess there g (omega only ((fit (Op.Until f g) is).1, small))).1 it.0)))
+                      where
+                        holds : Eventually (λ i. T f i) (λ i. T g i) i
+                        holds = subst (λ x. Meets x word i)
+                            (unique table (name names r) (until (name names f) (name names g)) r spelled_r
+                              (f, g, found table r (Op.Until f g) small is,
+                                named f (omega only ((fit (Op.Until f g) is).0, small, long)),
+                                named g (omega only ((fit (Op.Until f g) is).1, small, long))))
+                            ((truth i guess here r small).0 on)
+                    by_op (Op.Release f g) is (off, _) =
+                        off_on (bit (vals i guess) r) off ((truth i guess here r small).1
+                            (subst (λ x. Meets x word i)
+                              (sym (unique table (name names r) (release (name names f) (name names g)) r spelled_r
+                                    (f, g, found table r (Op.Release f g) small is,
+                                      named f (omega only ((fit (Op.Release f g) is).0, small, long)),
+                                      named g (omega only ((fit (Op.Release f g) is).1, small, long)))))
+                              holds))
+                      where
+                        holds : Unless (λ i. T f i) (λ i. T g i) i
+                        holds j from none = waits (Op.Release f g) is j from (λ guess there how.
+                              none.0 ((truth j guess there g (omega only ((fit (Op.Release f g) is).1, small))).0 how.1))
+                by_blame : (guess : List Bool) → at i guess → Kept c i guess → ⊥
+                by_blame guess here (inl (class, is, _)) = by_class class is
+                by_blame guess here (inr (above, small, how)) =
+                    by_row above small guess here (row table (blamed - length problem.classes)) refl how

@@ -1,0 +1,7 @@
+-- Lemmas that other crates may import.
+
+pub mod Guesses
+pub mod Meaning
+pub mod Rows
+pub mod Settling
+pub mod Verdict

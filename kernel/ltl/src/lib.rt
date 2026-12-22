@@ -1,0 +1,539 @@
+#![targets("x86_64-linux")]
+#![total]
+//! A proved checker of "every fair path satisfies this formula of linear temporal logic". What the answer
+//! means is in `specs/Claims.antt`.
+//!
+//! The kernel builds no automaton, but it checks a certificate about a product that is easy to define. Let
+//! the aims be the rows whose truth at the next position matters now: the operand of each next, and each
+//! until and release itself. A node is a state with a guess, which is a bit for each aim: is it true at the
+//! position of that state? An edge of the graph with a guess for its target determines the truth of all
+//! rows at its source (`values`), so also the guess of the source. A path that violates the formula passes
+//! through nodes that guess right. There each until that is true has its second operand true at some time,
+//! and each release that is false has it false at some time. So these rows are weak classes that are always
+//! enabled, and the certificate shows, as in `sr_kernel_fair`, that no path meets all classes.
+
+use sr_kernel_fair::Class;
+use sr_kernel_word::Op;
+
+ghost { from native.List use get_elem?, get_or };
+
+/// The formula is row `root` of the table. `atoms[a][s][slot]` is the truth of atom `a` when a path leaves
+/// state `s` by that slot.
+#[derive(Drop)]
+#[total]
+pub struct Problem {
+    pub table: Vec<Op>,
+    pub root: usize,
+    pub out: Vec<Vec<usize>>,
+    pub roots: Vec<usize>,
+    pub atoms: Vec<Vec<Vec<bool>>>,
+    pub classes: Vec<Class>,
+}
+
+/// `place[row]` says for each next, until and release which aim it needs. Sets of nodes are indexed by state
+/// and then by the guess's code: the bits as a binary number, with the first aim's bit in front.
+#[derive(Drop)]
+#[total]
+pub struct Certificate {
+    pub aims: Vec<usize>,
+    pub place: Vec<usize>,
+    /// Has the roots.
+    pub starts: Vec<bool>,
+    /// The nodes that a path can reach after its first edge, if it violates the formula.
+    pub inside: Vec<Vec<bool>>,
+    pub rounds: Vec<Round>,
+}
+
+/// As in `sr_kernel_fair`, the component of a node never increases along an edge within the set, and no edge
+/// within component `c` takes the class `blames[c]`. The number of a class above the problem's own means
+/// the until or release in that row of the table.
+#[derive(Drop)]
+#[total]
+pub struct Round {
+    pub component: Vec<Vec<usize>>,
+    pub blames: Vec<usize>,
+}
+
+/// Every infinite path from a root that is fair to every class satisfies the formula.
+pub fn verified(problem: &Problem, certificate: &Certificate) -> bool
+    ensures spells {
+        result ≡ true → (formula : specs.Formula) × specs.Spells problem.now.table problem.now.root formula
+    }
+    ensures sound {
+        result ≡ true
+        → (formula : specs.Formula) → specs.Spells problem.now.table problem.now.root formula
+        → specs.AllSatisfy problem.now formula
+    }
+{
+    if problem.root >= problem.table.len() || !fits(&problem.table, certificate) {
+        return false;
+    }
+    if !has_all(&certificate.starts, &problem.roots) {
+        return false;
+    }
+    let start = Round { component: Vec::new(), blames: Vec::new() };
+    if !all_edges(problem, certificate, &certificate.inside, true, &start) {
+        return false;
+    }
+    settles(problem, certificate, &certificate.inside)
+}
+
+/// No path that meets all classes stays in `live`.
+fn settles(problem: &Problem, certificate: &Certificate, live: &[Vec<bool>]) -> bool
+    ensures { result ≡ true → specs.Settles problem.now certificate.now certificate.now.rounds live.now }
+{
+    let mut live = copy(live);
+    for round in &certificate.rounds {
+        if !all_edges(problem, certificate, &live, false, round) {
+            return false;
+        }
+        live = rest(&live, &problem.classes, round);
+    }
+    is_empty(&live)
+}
+
+// The table
+
+fn fits(table: &[Op], certificate: &Certificate) -> bool
+    ensures rows {
+        result ≡ true → (r : ℕ) → r < length table.now
+        → specs.Fits certificate.now r (specs.row table.now r)
+    }
+    ensures aims {
+        result ≡ true → (x : ℕ) → x < length certificate.now.aims
+        → get_or certificate.now.aims x 0 < length table.now
+    }
+{
+    all_below(&certificate.aims, table.len()) && all_fit(table, certificate)
+}
+
+fn all_below(numbers: &[usize], limit: usize) -> bool
+    ensures { result ≡ true → (x : ℕ) → x < length numbers.now → get_or numbers.now x 0 < limit }
+{
+    let mut x = 0;
+    while x < numbers.len() {
+        if number(numbers, x) >= limit {
+            return false;
+        }
+        x += 1;
+    }
+    true
+}
+
+fn all_fit(table: &[Op], certificate: &Certificate) -> bool
+    ensures {
+        result ≡ true → (r : ℕ) → r < length table.now
+        → specs.Fits certificate.now r (specs.row table.now r)
+    }
+{
+    let mut r = 0;
+    while r < table.len() {
+        if !fits_at(op_at(table, r), r, certificate) {
+            return false;
+        }
+        r += 1;
+    }
+    true
+}
+
+/// Operands come first, and what matters at the next position has its place among the aims.
+fn fits_at(op: Op, r: usize, certificate: &Certificate) -> bool
+    ensures { result ≡ true → specs.Fits certificate.now r op }
+{
+    match op {
+        Op::Const(_) => return true,
+        Op::Atom(_) => return true,
+        Op::Not(f) => return f < r,
+        Op::And(f, g) => return f < r && g < r,
+        Op::Or(f, g) => return f < r && g < r,
+        Op::Next(f) => return f < r && aims_at(certificate, r, f),
+        Op::Until(f, g) => return f < r && g < r && aims_at(certificate, r, r),
+        Op::Release(f, g) => return f < r && g < r && aims_at(certificate, r, r),
+    }
+}
+
+fn aims_at(certificate: &Certificate, r: usize, aim: usize) -> bool
+    ensures { result ≡ true → specs.Aims_at certificate.now r aim }
+{
+    let x = number(&certificate.place, r);
+    x < certificate.aims.len() && number(&certificate.aims, x) == aim
+}
+
+// All edges of the product
+
+/// If `closing`, the edges leave no set that has the starts. Otherwise they fall according to the round.
+fn all_edges(
+    problem: &Problem,
+    certificate: &Certificate,
+    live: &[Vec<bool>],
+    closing: bool,
+    round: &Round,
+) -> bool
+    ensures {
+        result ≡ true → (s k t : ℕ) → specs.Edge problem.now.out s k t → (guess : List Bool)
+        → length guess ≡ length certificate.now.aims
+        → specs.Goes_well problem.now certificate.now live.now closing round.now s k t guess
+    }
+{
+    let mut s = 0;
+    while s < problem.out.len() {
+        if !edges_from(problem, certificate, live, closing, round, s) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn edges_from(
+    problem: &Problem,
+    certificate: &Certificate,
+    live: &[Vec<bool>],
+    closing: bool,
+    round: &Round,
+    s: usize,
+) -> bool
+    ensures {
+        result ≡ true → (k t : ℕ) → specs.Edge problem.now.out s k t → (guess : List Bool)
+        → length guess ≡ length certificate.now.aims
+        → specs.Goes_well problem.now certificate.now live.now closing round.now s k t guess
+    }
+{
+    let targets = targets_of(&problem.out, s);
+    let mut k = 0;
+    while k < targets.len() {
+        let t = targets[k];
+        if !all_guesses(problem, certificate, live, closing, round, s, k, t, &[], certificate.aims.len()) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Tries all guesses that begin with `guess` and have `left` bits more.
+fn all_guesses(
+    problem: &Problem,
+    certificate: &Certificate,
+    live: &[Vec<bool>],
+    closing: bool,
+    round: &Round,
+    s: usize,
+    k: usize,
+    t: usize,
+    guess: &[bool],
+    left: usize,
+) -> bool
+    ensures {
+        result ≡ true → (more : List Bool) → length more ≡ left
+        → specs.Goes_well problem.now certificate.now live.now closing round.now s k t (guess.now ++ more)
+    }
+{
+    if left == 0 {
+        return goes_well(problem, certificate, live, closing, round, s, k, t, guess);
+    }
+    all_guesses(problem, certificate, live, closing, round, s, k, t, &with(guess, false), left - 1)
+        && all_guesses(problem, certificate, live, closing, round, s, k, t, &with(guess, true), left - 1)
+}
+
+fn goes_well(
+    problem: &Problem,
+    certificate: &Certificate,
+    live: &[Vec<bool>],
+    closing: bool,
+    round: &Round,
+    s: usize,
+    k: usize,
+    t: usize,
+    guess: &[bool],
+) -> bool
+    ensures {
+        result ≡ true → specs.Goes_well problem.now certificate.now live.now closing round.now s k t guess.now
+    }
+{
+    let values = values(problem, certificate, s, k, guess);
+    let from = source(&certificate.aims, &values);
+    let to = code(guess);
+    if closing {
+        return closes(problem.root, &certificate.starts, live, &values, s, from, t, to);
+    }
+    !in_set(live, s, from) || !in_set(live, t, to) || falls(problem, round, &values, s, k, from, t, to)
+}
+
+/// What live nodes lead to is live, and so is the second node of a path that violates the formula. The first
+/// one may also have edges by which the formula holds.
+fn closes(
+    root: usize,
+    starts: &[bool],
+    live: &[Vec<bool>],
+    values: &[bool],
+    s: usize,
+    from: usize,
+    t: usize,
+    to: usize,
+) -> bool
+    ensures { result ≡ true → specs.Closes root starts.now live.now values.now s from t to }
+{
+    if in_set(live, s, from) || bit(starts, s) && !bit(values, root) { in_set(live, t, to) } else { true }
+}
+
+fn falls(
+    problem: &Problem,
+    round: &Round,
+    values: &[bool],
+    s: usize,
+    k: usize,
+    from: usize,
+    t: usize,
+    to: usize,
+) -> bool
+    ensures { result ≡ true → specs.Falls problem.now round.now values.now s k from t to }
+{
+    let own = component(round, s, from);
+    let its = component(round, t, to);
+    its < own || its == own && held(problem, number(&round.blames, own), values, s, k)
+}
+
+/// The edge doesn't take the class, although the class is strong or enabled.
+fn held(problem: &Problem, blamed: usize, values: &[bool], s: usize, k: usize) -> bool
+    ensures { result ≡ true → specs.Held problem.now blamed values.now s k }
+{
+    if blamed < problem.classes.len() {
+        let class = &problem.classes[blamed];
+        return (class.strong || bit(&class.enabled, s)) && !bit(row_of(&class.taken, s), k);
+    }
+    let r = blamed - problem.classes.len();
+    r < problem.table.len() && open(op_at(&problem.table, r), r, values)
+}
+
+/// Row `r` waits for its second operand.
+fn open(op: Op, r: usize, values: &[bool]) -> bool
+    ensures { result ≡ true → specs.Open op r values.now }
+{
+    match op {
+        Op::Until(_, g) => return bit(values, r) && !bit(values, g),
+        Op::Release(_, g) => return !bit(values, r) && bit(values, g),
+        _ => return false,
+    }
+}
+
+// The truth of all rows when a path leaves `s` by slot `k`, if `guess` has the truth of the aims after that
+
+fn values(problem: &Problem, certificate: &Certificate, s: usize, k: usize, guess: &[bool]) -> Vec<bool>
+    ensures { result ≡ specs.values problem.now certificate.now s k guess.now (length problem.now.table) }
+{
+    let mut values = Vec::new();
+    while values.len() < problem.table.len() {
+        let r = values.len();
+        let after = bit(guess, number(&certificate.place, r));
+        let value = value_of(op_at(&problem.table, r), &values, after, &problem.atoms, s, k);
+        values.push(value);
+    }
+    values
+}
+
+fn value_of(op: Op, values: &[bool], after: bool, atoms: &[Vec<Vec<bool>>], s: usize, k: usize) -> bool
+    ensures { result ≡ specs.value_of op values.now after (specs.letter atoms.now s k) }
+{
+    match op {
+        Op::Const(value) => return value,
+        Op::Atom(a) => return letter(atoms, s, k, a),
+        Op::Not(f) => return !bit(values, f),
+        Op::And(f, g) => return bit(values, f) && bit(values, g),
+        Op::Or(f, g) => return bit(values, f) || bit(values, g),
+        Op::Next(_) => return after,
+        Op::Until(f, g) => return bit(values, g) || (bit(values, f) && after),
+        Op::Release(f, g) => return bit(values, g) && (bit(values, f) || after),
+    }
+}
+
+fn letter(atoms: &[Vec<Vec<bool>>], s: usize, k: usize, a: usize) -> bool
+    ensures { result ≡ specs.letter atoms.now s k a }
+{
+    if a < atoms.len() { bit(row_of(&atoms[a], s), k) } else { false }
+}
+
+/// The code of the values of the aims.
+fn source(aims: &[usize], values: &[bool]) -> usize
+    ensures { result ≡ specs.source aims.now values.now 0 }
+{
+    let mut code = 0;
+    for &aim in aims {
+        code = shift(code, bit(values, aim));
+    }
+    code
+}
+
+fn code(bits: &[bool]) -> usize
+    ensures { result ≡ specs.code bits.now 0 }
+{
+    let mut code = 0;
+    for &bit in bits {
+        code = shift(code, bit);
+    }
+    code
+}
+
+/// Codes stop growing before they overflow. Then nodes share a code, and no certificate exists.
+#[inline]
+fn shift(code: usize, bit: bool) -> usize
+    ensures { result ≡ specs.shift code bit }
+{
+    if code >= 1048576 {
+        return code;
+    }
+    if bit { code + code + 1 } else { code + code }
+}
+
+// Sets of nodes
+
+/// The live nodes that go on to the next round: those that disable a strong class that is to blame.
+fn rest(live: &[Vec<bool>], classes: &[Class], round: &Round) -> Vec<Vec<bool>>
+    ensures {
+        (s e : ℕ) → specs.In_set live.now s e → specs.Goes_on classes.now round.now s e
+        → specs.In_set result s e
+    }
+{
+    let mut next: Vec<Vec<bool>> = Vec::new();
+    while next.len() < live.len() {
+        let s = next.len();
+        next.push(rest_of(row_of(live, s), classes, round, s));
+    }
+    next
+}
+
+fn rest_of(live: &[bool], classes: &[Class], round: &Round, s: usize) -> Vec<bool>
+    ensures {
+        (e : ℕ) → specs.bit live.now e ≡ true → specs.Goes_on classes.now round.now s e
+        → specs.bit result e ≡ true
+    }
+{
+    let mut next = Vec::new();
+    while next.len() < live.len() {
+        let e = next.len();
+        let further = goes_on(classes, round, s, e);
+        next.push(bit(live, e) && further);
+    }
+    next
+}
+
+fn goes_on(classes: &[Class], round: &Round, s: usize, e: usize) -> bool
+    ensures { specs.Goes_on classes.now round.now s e → result ≡ true }
+{
+    let blamed = number(&round.blames, component(round, s, e));
+    blamed < classes.len() && classes[blamed].strong && !bit(&classes[blamed].enabled, s)
+}
+
+fn is_empty(live: &[Vec<bool>]) -> bool
+    ensures { result ≡ true → (s e : ℕ) → ¬ specs.In_set live.now s e }
+{
+    let mut s = 0;
+    while s < live.len() {
+        if !none(&live[s]) {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+fn none(bits: &[bool]) -> bool
+    ensures { result ≡ true → (e : ℕ) → ¬ (specs.bit bits.now e ≡ true) }
+{
+    for &bit in bits {
+        if bit {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy(live: &[Vec<bool>]) -> Vec<Vec<bool>>
+    ensures { result ≡ live.now }
+{
+    let mut copied: Vec<Vec<bool>> = Vec::new();
+    for bits in live {
+        copied.push(copy_of(bits));
+    }
+    copied
+}
+
+fn copy_of(bits: &[bool]) -> Vec<bool>
+    ensures { result ≡ bits.now }
+{
+    let mut copied = Vec::new();
+    for &bit in bits {
+        copied.push(bit);
+    }
+    copied
+}
+
+fn with(bits: &[bool], bit: bool) -> Vec<bool>
+    ensures { result ≡ bits.now ++ [ bit ] }
+{
+    let mut copied = copy_of(bits);
+    copied.push(bit);
+    copied
+}
+
+// Lists, with a default beyond the end
+
+#[inline]
+fn in_set(live: &[Vec<bool>], s: usize, e: usize) -> bool
+    ensures { result ≡ specs.bit (get_or live.now s []) e }
+{
+    bit(row_of(live, s), e)
+}
+
+#[inline]
+fn component(round: &Round, s: usize, e: usize) -> usize
+    ensures { result ≡ specs.component round.now s e }
+{
+    if s < round.component.len() { number(&round.component[s], e) } else { 0 }
+}
+
+#[inline]
+fn bit(bits: &[bool], i: usize) -> bool
+    ensures { result ≡ specs.bit bits.now i }
+{
+    i < bits.len() && bits[i]
+}
+
+#[inline]
+fn number(numbers: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or numbers.now i 0 }
+{
+    if i < numbers.len() { numbers[i] } else { 0 }
+}
+
+#[inline]
+fn row_of<'a>(rows: &'a [Vec<bool>], s: usize) -> &'a [bool]
+    ensures { result.now ≡ get_or rows.now s [] }
+{
+    if s < rows.len() { &rows[s] } else { &[] }
+}
+
+#[inline]
+fn targets_of<'a>(out: &'a [Vec<usize>], s: usize) -> &'a [usize]
+    ensures { result.now ≡ get_or out.now s [] }
+{
+    if s < out.len() { &out[s] } else { &[] }
+}
+
+#[inline]
+fn op_at(table: &[Op], r: usize) -> Op
+    ensures { result ≡ specs.row table.now r }
+{
+    if r < table.len() { table[r] } else { Op::Const(false) }
+}
+
+fn has_all(set: &[bool], states: &[usize]) -> bool
+    ensures { result ≡ true → (s : ℕ) → specs.Among states.now s → specs.bit set.now s ≡ true }
+{
+    for &s in states {
+        if !bit(set, s) {
+            return false;
+        }
+    }
+    true
+}

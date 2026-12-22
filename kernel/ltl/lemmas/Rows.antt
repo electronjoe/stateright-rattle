@@ -1,0 +1,322 @@
+-- Which formula a row spells, and that the values of rows are its truth.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel_ltl.specs.Claims use Eventually, Meets, Unless, letter
+from Rattle.sr_kernel_ltl.specs.Lemmas.Guesses use Right
+from Rattle.sr_kernel_ltl.specs.Parts use Aims_at, Fits, row, value_of, values
+from Rattle.sr_kernel_ltl.types use Certificate, Problem
+from Rattle.sr_kernel_word.specs.Claims use
+    Formula, Spells, Word, atom, both, constant, either, negation, next, release, until
+from Rattle.sr_kernel_word.specs.Lemmas.Words use
+    and_bit, chain, length_more, neither, not_bit, one_more
+from Rattle.sr_kernel_word.specs.Lemmas.Words use both as both_ways
+from Rattle.sr_kernel_word.specs.Parts use bit
+from Rattle.sr_kernel_word.types use Op
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], false, inl, inr, length, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌<◌, ◌∷◌, ◌||◌, ◌↔◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- A row spells one formula only.
+pub unique : (table : List Op) (x y : Formula) (i : ℕ) → Spells table i x → Spells table i y → x ≡ y
+unique table (constant x) (constant y) i is other = cc
+unique table (constant x) (atom y) i is other = absurd (cc only (is, other))
+unique table (constant x) (negation y) i is (_, other, _) = absurd (cc only (is, other))
+unique table (constant x) (next y) i is (_, other, _) = absurd (cc only (is, other))
+unique table (constant x) (both y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (constant x) (either y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (constant x) (until y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (constant x) (release y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (atom x) (constant y) i is other = absurd (cc only (is, other))
+unique table (atom x) (atom y) i is other = cc
+unique table (atom x) (negation y) i is (_, other, _) = absurd (cc only (is, other))
+unique table (atom x) (next y) i is (_, other, _) = absurd (cc only (is, other))
+unique table (atom x) (both y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (atom x) (either y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (atom x) (until y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (atom x) (release y y₂) i is (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (negation x) (constant y) i (_, is, _) other = absurd (cc only (is, other))
+unique table (negation x) (atom y) i (_, is, _) other = absurd (cc only (is, other))
+unique table (negation x) (negation y) i (j, is, s) (k, other, t) =
+    ap negation (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+unique table (negation x) (next y) i (_, is, _) (_, other, _) = absurd (cc only (is, other))
+unique table (negation x) (both y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (negation x) (either y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (negation x) (until y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (negation x) (release y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (next x) (constant y) i (_, is, _) other = absurd (cc only (is, other))
+unique table (next x) (atom y) i (_, is, _) other = absurd (cc only (is, other))
+unique table (next x) (negation y) i (_, is, _) (_, other, _) = absurd (cc only (is, other))
+unique table (next x) (next y) i (j, is, s) (k, other, t) =
+    ap next (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+unique table (next x) (both y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (next x) (either y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (next x) (until y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (next x) (release y y₂) i (_, is, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (both x x₂) (constant y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (both x x₂) (atom y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (both x x₂) (negation y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (both x x₂) (next y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (both x x₂) (both y y₂) i (j, j₂, is, s, s₂) (k, k₂, other, t, t₂) =
+    ap₂ both (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+      (unique table x₂ y₂ k₂ (subst (λ n. Spells table n x₂) cc s₂) t₂)
+unique table (both x x₂) (either y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (both x x₂) (until y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (both x x₂) (release y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (either x x₂) (constant y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (either x x₂) (atom y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (either x x₂) (negation y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (either x x₂) (next y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (either x x₂) (both y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (either x x₂) (either y y₂) i (j, j₂, is, s, s₂) (k, k₂, other, t, t₂) =
+    ap₂ either (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+      (unique table x₂ y₂ k₂ (subst (λ n. Spells table n x₂) cc s₂) t₂)
+unique table (either x x₂) (until y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (either x x₂) (release y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (until x x₂) (constant y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (until x x₂) (atom y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (until x x₂) (negation y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (until x x₂) (next y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (until x x₂) (both y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (until x x₂) (either y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (until x x₂) (until y y₂) i (j, j₂, is, s, s₂) (k, k₂, other, t, t₂) =
+    ap₂ until (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+      (unique table x₂ y₂ k₂ (subst (λ n. Spells table n x₂) cc s₂) t₂)
+unique table (until x x₂) (release y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (release x x₂) (constant y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (release x x₂) (atom y) i (_, _, is, _, _) other = absurd (cc only (is, other))
+unique table (release x x₂) (negation y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (release x x₂) (next y) i (_, _, is, _, _) (_, other, _) = absurd (cc only (is, other))
+unique table (release x x₂) (both y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (release x x₂) (either y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (release x x₂) (until y y₂) i (_, _, is, _, _) (_, _, other, _, _) = absurd (cc only (is, other))
+unique table (release x x₂) (release y y₂) i (j, j₂, is, s, s₂) (k, k₂, other, t, t₂) =
+    ap₂ release (unique table x y k (subst (λ n. Spells table n x) cc s) t)
+      (unique table x₂ y₂ k₂ (subst (λ n. Spells table n x₂) cc s₂) t₂)
+
+-- The formula of each row
+
+abbrev pub name : List Formula → ℕ → Formula
+name names r = get_or names r (constant false)
+
+abbrev pub Named : List Op → List Formula → Type 0
+Named table names = (r : ℕ) → r < length names → Spells table r (name names r)
+
+pub found : (table : List Op) (r : ℕ) (op : Op) → r < length table → row table r ≡ op → get_elem? table r ≡ Some op
+found [] r op small is = absurd omega
+found (x ∷ table) zero op small is = ap Some is
+found (x ∷ table) (suc r) op small is = found table r op omega is
+
+pub all_named : (table : List Op) (certificate : Certificate)
+    → ((r : ℕ) → r < length table → Fits certificate r (row table r))
+    → (n : ℕ) → n ≤ length table → (names : List Formula) × (length names ≡ n) × Named table names
+all_named table certificate fits zero small = ([], refl, λ r less. absurd omega)
+all_named table certificate fits (suc n) small = go (all_named table certificate fits n omega)
+  where
+    go : (names : List Formula) × (length names ≡ n) × Named table names
+        → (names : List Formula) × (length names ≡ suc n) × Named table names
+    go (names, long, named) = add (last (row table n) (found table n (row table n) omega refl) (fits n omega))
+      where
+        add : (formula : Formula) × Spells table n formula
+            → (names : List Formula) × (length names ≡ suc n) × Named table names
+        add (formula, spelled) =
+            (names ++ [ formula ], length_more names formula ∙ ap suc long,
+              one_more (Spells table) names formula (constant false) named
+                (subst (λ k. Spells table k formula) (sym long) spelled))
+        at : (f : ℕ) → f < n → Spells table f (name names f)
+        at f less = named f omega
+        last : (op : Op) → get_elem? table n ≡ Some op → Fits certificate n op
+            → (formula : Formula) × Spells table n formula
+        last (Op.Const value) is fit = (constant value, is)
+        last (Op.Atom a) is fit = (atom a, is)
+        last (Op.Not f) is fit = (negation (name names f), (f, is, at f fit))
+        last (Op.Next f) is fit = (next (name names f), (f, is, at f fit.0))
+        last (Op.And f g) is fit = (both (name names f) (name names g), (f, g, is, at f fit.0, at g fit.1))
+        last (Op.Or f g) is fit = (either (name names f) (name names g), (f, g, is, at f fit.0, at g fit.1))
+        last (Op.Until f g) is fit = (until (name names f) (name names g), (f, g, is, at f fit.0, at g fit.1))
+        last (Op.Release f g) is fit =
+            (release (name names f) (name names g), (f, g, is, at f fit.0, at g fit.1))
+
+-- Meets is classical
+
+pub stable_bit : (b : Bool) → ¬ (¬ (b ≡ true)) → b ≡ true
+stable_bit true nay = refl
+stable_bit false nay = absurd (nay (λ is. absurd (cc only (is))))
+
+pub stable : (formula : Formula) (word : Word) (i : ℕ)
+    → ¬ (¬ Meets formula word i) → Meets formula word i
+stable (constant value) word i nay = stable_bit value nay
+stable (atom a) word i nay = stable_bit (word a i) nay
+stable (negation f) word i nay = λ it. nay (λ no_f. no_f it)
+stable (both f g) word i nay =
+    (stable f word i (λ none. nay (λ it. none it.0)), stable g word i (λ none. nay (λ it. none it.1)))
+stable (either f g) word i nay = λ none. nay (λ it. it none)
+stable (next f) word i nay = stable f word (suc i) nay
+stable (until f g) word i nay = λ none. nay (λ it. it none)
+stable (release f g) word i nay = λ j from none. nay (λ all. all j from none)
+
+-- What the value of a row says, if the bits for its operands and for the next position are right
+
+or_told : (a b : Bool) (P Q : Type 0) → (a ≡ true) ↔ P → (b ≡ true) ↔ Q
+    → ((a || b) ≡ true) ↔ (¬ ((¬ P) × ¬ Q))
+or_told true b P Q one two = (λ _ none. none.0 (one.0 refl), λ _. refl)
+or_told false true P Q one two = (λ _ none. none.1 (two.0 refl), λ _. refl)
+or_told false false P Q one two =
+    (λ is. absurd (cc only (is)),
+      λ some. absurd (some (λ it. cc only (one.1 it), λ it. cc only (two.1 it))))
+
+until_told : (P Q : ℕ → Type 0) (i : ℕ) (now stay after : Bool)
+    → (now ≡ true) ↔ Q i → (stay ≡ true) ↔ P i → (after ≡ true) ↔ Eventually P Q (suc i)
+    → ((now || (stay && after)) ≡ true) ↔ Eventually P Q i
+until_told P Q i now stay after told_q told_p told = (to now stay after told_q told_p told, back)
+  where
+    onward : P i → (j : ℕ) → ((k : ℕ) → suc i ≤ k → k < j → P k) → (k : ℕ) → k < j → (k ≡ i) ⊎ (suc i ≤ k) → P k
+    onward first j all k before (inl is) = subst P (sym is) first
+    onward first j all k before (inr past) = all k past before
+    to : (now stay after : Bool) → (now ≡ true) ↔ Q i → (stay ≡ true) ↔ P i
+        → (after ≡ true) ↔ Eventually P Q (suc i) → ((now || (stay && after)) ≡ true) → Eventually P Q i
+    to true stay after told_q told_p told _ none = none i omega (told_q.0 refl, λ k from before. absurd omega)
+    to false false after told_q told_p told is none = absurd (cc only (is))
+    to false true after told_q told_p told is none = told.0 is (λ j past it.
+          none j omega (it.0, λ k from before. onward (told_p.0 refl) j it.1 k before omega))
+    back : Eventually P Q i → ((now || (stay && after)) ≡ true)
+    back some = stable_bit (now || (stay && after)) (λ none. some (λ j from it.
+            clash none j it.0 it.1 omega))
+      where
+        or_true : (b : Bool) → (b || (true && true)) ≡ true
+        or_true true = refl
+        or_true false = refl
+        clash : ¬ ((now || (stay && after)) ≡ true) → (j : ℕ) → Q j → ((k : ℕ) → i ≤ k → k < j → P k)
+            → (j ≡ i) ⊎ (suc i ≤ j) → ⊥
+        clash none j here all (inl is) =
+            let on : now ≡ true = told_q.1 (subst Q is here) in
+            none (ap (λ b. b || (stay && after)) on)
+        clash none j here all (inr past) =
+            let on : stay ≡ true = told_p.1 (all i omega omega) in
+            let more : after ≡ true = told.1 (λ never. never j past (here, λ k from before. all k omega before)) in
+            none (ap₂ (λ a b. now || (a && b)) on more ∙ or_true now)
+
+release_told : (P Q : ℕ → Type 0) (i : ℕ) (now stop after : Bool)
+    → (now ≡ true) ↔ Q i → (stop ≡ true) ↔ P i → (after ≡ true) ↔ Unless P Q (suc i)
+    → ((now && (stop || after)) ≡ true) ↔ Unless P Q i
+release_told P Q i now stop after told_q told_p told =
+    (to now stop after told_q told_p told, λ all. back now stop after told_q told_p told all)
+  where
+    to : (now stop after : Bool) → (now ≡ true) ↔ Q i → (stop ≡ true) ↔ P i
+        → (after ≡ true) ↔ Unless P Q (suc i) → ((now && (stop || after)) ≡ true) → Unless P Q i
+    to false stop after told_q told_p told is j from none = absurd (cc only (is))
+    to true true after told_q told_p told is j from none = split omega
+      where
+        split : (j ≡ i) ⊎ (i < j) → ⊥
+        split (inl at) = none.0 (subst Q (sym at) (told_q.0 refl))
+        split (inr past) = none.1 i omega past (told_p.0 refl)
+    to true false after told_q told_p told is j from none = split omega
+      where
+        split : (j ≡ i) ⊎ (suc i ≤ j) → ⊥
+        split (inl at) = none.0 (subst Q (sym at) (told_q.0 refl))
+        split (inr past) = told.0 is j past (none.0, λ k from before. none.1 k omega before)
+    back : (now stop after : Bool) → (now ≡ true) ↔ Q i → (stop ≡ true) ↔ P i
+        → (after ≡ true) ↔ Unless P Q (suc i) → Unless P Q i → (now && (stop || after)) ≡ true
+    back false stop after told_q told_p told all =
+        absurd (all i omega (λ it. absurd (cc only (told_q.1 it)), λ k from before. absurd omega))
+    back true true after told_q told_p told all = refl
+    back true false after told_q told_p told all = told.1 (λ j past none. all j omega (none.0,
+            λ k from before. earlier j none.1 k before omega))
+      where
+        earlier : (j : ℕ) → ((k : ℕ) → suc i ≤ k → k < j → ¬ P k)
+            → (k : ℕ) → k < j → (k ≡ i) ⊎ (suc i ≤ k) → ¬ P k
+        earlier j none k before (inl is) it = absurd (cc only (told_p.1 (subst P is it)))
+        earlier j none k before (inr past) it = none k past before it
+
+-- The values are the truth of the first `n` rows at position `i`, if the guess is right about the aims at
+-- the next position.
+pub values_right : (problem : Problem) (certificate : Certificate) (names : List Formula) (word : Word)
+    (s k i : ℕ) (guess : List Bool)
+    → ((r : ℕ) → r < length problem.table → Fits certificate r (row problem.table r))
+    → length names ≡ length problem.table → Named problem.table names
+    → ((a : ℕ) → word a i ≡ letter problem.atoms s k a)
+    → Right (λ x. Meets (name names (get_or certificate.aims x 0)) word (suc i)) (length certificate.aims) guess
+    → (n : ℕ) → n ≤ length problem.table
+    → (length (values problem certificate s k guess n) ≡ n)
+        × ((r : ℕ) → r < length (values problem certificate s k guess n)
+            → (bit (values problem certificate s k guess n) r ≡ true) ↔ Meets (name names r) word i)
+values_right problem certificate names word s k i guess fits long named reading right zero small =
+    (refl, λ r less. absurd omega)
+values_right problem certificate names word s k i guess fits long named reading right (suc n) small =
+    go (values_right problem certificate names word s k i guess fits long named reading right n omega)
+  where
+    before : List Bool
+    before = values problem certificate s k guess n
+    after : Bool
+    after = bit guess (get_or certificate.place n 0)
+    T : ℕ → ℕ → Type 0
+    T r i = Meets (name names r) word i
+    go : (length before ≡ n) × ((r : ℕ) → r < length before → (bit before r ≡ true) ↔ T r i)
+        → (length (before ++ [ value_of (row problem.table n) before after (letter problem.atoms s k) ]) ≡ suc n)
+            × ((r : ℕ)
+                → r < length (before ++ [ value_of (row problem.table n) before after (letter problem.atoms s k) ])
+                → (bit (before ++ [ value_of (row problem.table n) before after (letter problem.atoms s k) ]) r ≡ true)
+                    ↔ T r i)
+    go (size, each) =
+        (length_more before (value_of (row problem.table n) before after (letter problem.atoms s k)) ∙ ap suc size,
+          one_more (λ r b. (b ≡ true) ↔ T r i) before
+            (value_of (row problem.table n) before after (letter problem.atoms s k)) false each
+            (subst
+              (λ r. (value_of (row problem.table n) before after (letter problem.atoms s k) ≡ true) ↔ T r i)
+              (sym size)
+              (last (row problem.table n) (found problem.table n (row problem.table n) omega refl) (fits n omega))))
+      where
+        at : (f : ℕ) → f < n → (bit before f ≡ true) ↔ T f i
+        at f less = each f omega
+        spelled : (f : ℕ) → f < length problem.table → Spells problem.table f (name names f)
+        spelled f less = named f omega
+        promised : (aim : ℕ) → Aims_at certificate n aim → (after ≡ true) ↔ T aim (suc i)
+        promised aim (less, is) =
+            subst (λ r. (after ≡ true) ↔ T r (suc i)) is
+              (right.1 (get_or certificate.place n 0) (omega only (less, right.0)))
+        -- Row `n` spells what its operands do.
+        means : (formula : Formula) → Spells problem.table n formula → (value : Bool)
+            → (value ≡ true) ↔ Meets formula word i → (value ≡ true) ↔ T n i
+        means formula is value told =
+            subst (λ f. (value ≡ true) ↔ Meets f word i)
+              (unique problem.table formula (name names n) n is (spelled n omega)) told
+        last : (op : Op) → get_elem? problem.table n ≡ Some op → Fits certificate n op
+            → (value_of op before after (letter problem.atoms s k) ≡ true) ↔ T n i
+        last (Op.Const value) is fit = means (constant value) is value (λ it. it, λ it. it)
+        last (Op.Atom a) is fit = means (atom a) is (letter problem.atoms s k a)
+            (λ it. reading a ∙ it, λ it. sym (reading a) ∙ it)
+        last (Op.Not f) is fit = means (negation (name names f)) (f, is, spelled f omega) (not (bit before f))
+            (chain (not_bit (bit before f)) (neither (at f fit)))
+        last (Op.Next f) is fit = means (next (name names f)) (f, is, spelled f (omega only (fit.0, small))) after
+            (promised f fit.1)
+        last (Op.And f g) is fit =
+            means (both (name names f) (name names g))
+              (f, g, is, spelled f (omega only (fit.0, small)), spelled g (omega only (fit.1, small)))
+              (bit before f && bit before g)
+              (chain (and_bit (bit before f) (bit before g)) (both_ways (at f fit.0) (at g fit.1)))
+        last (Op.Or f g) is fit =
+            means (either (name names f) (name names g))
+              (f, g, is, spelled f (omega only (fit.0, small)), spelled g (omega only (fit.1, small)))
+              (bit before f || bit before g)
+              (or_told (bit before f) (bit before g) (T f i) (T g i) (at f fit.0) (at g fit.1))
+        last (Op.Until f g) is fit =
+            means (until (name names f) (name names g)) here (bit before g || (bit before f && after))
+              (until_told (T f) (T g) i (bit before g) (bit before f) after (at g fit.1) (at f fit.0) again)
+          where
+            here : Spells problem.table n (until (name names f) (name names g))
+            here = (f, g, is, spelled f (omega only (fit.0, small)), spelled g (omega only (fit.1, small)))
+            again : (after ≡ true) ↔ Eventually (T f) (T g) (suc i)
+            again = subst (λ x. (after ≡ true) ↔ Meets x word (suc i))
+                (unique problem.table (name names n) (until (name names f) (name names g)) n (spelled n omega) here)
+                (promised n fit.2)
+        last (Op.Release f g) is fit =
+            means (release (name names f) (name names g)) here (bit before g && (bit before f || after))
+              (release_told (T f) (T g) i (bit before g) (bit before f) after (at g fit.1) (at f fit.0) again)
+          where
+            here : Spells problem.table n (release (name names f) (name names g))
+            here = (f, g, is, spelled f (omega only (fit.0, small)), spelled g (omega only (fit.1, small)))
+            again : (after ≡ true) ↔ Unless (T f) (T g) (suc i)
+            again = subst (λ x. (after ≡ true) ↔ Meets x word (suc i))
+                (unique problem.table (name names n) (release (name names f) (name names g)) n (spelled n omega) here)
+                (promised n fit.2)

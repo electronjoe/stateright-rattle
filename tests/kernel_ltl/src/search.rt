@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+//! Builds the certificate that the kernel's `verified` checks, or finds a fair lasso that violates the
+//! formula. Nothing here has to be right: the kernel checks both answers.
+
+use sr_kernel_ltl::{Certificate, Problem, Round};
+use sr_kernel_word::Op;
+use stateright::temporal::streett::{Missing, Streett};
+use stateright::temporal::{Limits, Rows};
+
+/// Steps of the graph, as pairs of a state and a slot.
+pub struct Lasso {
+    pub prefix: Vec<(usize, usize)>,
+    pub cycle: Vec<(usize, usize)>,
+}
+
+/// The rows whose truth at the next position matters, and by row which of them it needs.
+fn aims(table: &[Op]) -> (Vec<usize>, Vec<usize>) {
+    let mut aims: Vec<usize> = Vec::new();
+    let mut place = Vec::new();
+    for (r, op) in table.iter().enumerate() {
+        let aim = match *op {
+            Op::Next(f) => f,
+            Op::Until(..) | Op::Release(..) => r,
+            _ => {
+                place.push(0);
+                continue;
+            }
+        };
+        place.push(aims.iter().position(|&a| a == aim).unwrap_or(aims.len()));
+        if place[r] == aims.len() {
+            aims.push(aim);
+        }
+    }
+    (aims, place)
+}
+
+fn code(bits: impl Iterator<Item = bool>) -> usize {
+    bits.fold(0, |code, bit| 2 * code + bit as usize)
+}
+
+fn values(p: &Problem, place: &[usize], s: usize, k: usize, guess: &[bool]) -> Vec<bool> {
+    let mut v: Vec<bool> = Vec::new();
+    for (r, op) in p.table.iter().enumerate() {
+        v.push(match *op {
+            Op::Const(value) => value,
+            Op::Atom(a) => p.atoms[a][s][k],
+            Op::Not(f) => !v[f],
+            Op::And(f, g) => v[f] && v[g],
+            Op::Or(f, g) => v[f] || v[g],
+            Op::Next(_) => guess[place[r]],
+            Op::Until(f, g) => v[g] || v[f] && guess[place[r]],
+            Op::Release(f, g) => v[g] && (v[f] || guess[place[r]]),
+        });
+    }
+    v
+}
+
+/// An edge of the product.
+#[derive(Clone)]
+struct Edge {
+    slot: usize,
+    to: usize,
+    taken: Vec<u64>,
+}
+
+pub fn decide(p: &Problem) -> Result<Certificate, Lasso> {
+    let (aims, place) = aims(&p.table);
+    let codes = 1usize << aims.len();
+    let waits: Vec<usize> =
+        (0..p.table.len()).filter(|&r| matches!(p.table[r], Op::Until(..) | Op::Release(..))).collect();
+    let words = (p.classes.len() + waits.len()).div_ceil(64);
+    let mut edges: Vec<Vec<Edge>> = vec![Vec::new(); p.out.len() * codes];
+    // The first step of a path that violates the formula, by the node it leads to.
+    let mut first: Vec<Option<(usize, usize)>> = vec![None; edges.len()];
+    for s in 0..p.out.len() {
+        for (k, &t) in p.out[s].iter().enumerate() {
+            for to in 0..codes {
+                let guess: Vec<bool> = (0..aims.len()).map(|x| to >> (aims.len() - 1 - x) & 1 == 1).collect();
+                let v = values(p, &place, s, k, &guess);
+                let from = s * codes + code(aims.iter().map(|&a| v[a]));
+                let mut taken = vec![0; words];
+                let done = waits.iter().map(|&r| match p.table[r] {
+                    Op::Until(_, g) => !v[r] || v[g],
+                    Op::Release(_, g) => v[r] || !v[g],
+                    _ => true,
+                });
+                for (j, yes) in p.classes.iter().map(|c| c.taken[s][k]).chain(done).enumerate() {
+                    taken[j / 64] |= (yes as u64) << (j % 64);
+                }
+                edges[from].push(Edge { slot: k, to: t * codes + to, taken });
+                if p.roots.contains(&s) && !v[p.root] {
+                    first[t * codes + to] = Some((s, k));
+                }
+            }
+        }
+    }
+    let mut seen: Vec<bool> = first.iter().map(|f| f.is_some()).collect();
+    let mut todo: Vec<usize> = (0..seen.len()).filter(|&v| seen[v]).collect();
+    let roots = todo.iter().map(|&v| v as u32).collect();
+    while let Some(v) = todo.pop() {
+        for e in &edges[v] {
+            if !seen[e.to] {
+                seen[e.to] = true;
+                todo.push(e.to);
+            }
+        }
+    }
+
+    let mut g = Streett {
+        roots,
+        rows: Rows::new(),
+        strong: p.classes.iter().map(|c| c.strong).chain(waits.iter().map(|_| false)).collect(),
+        words,
+        enabled: Vec::new(),
+        taken: Vec::new(),
+        hidden: seen.iter().map(|&yes| !yes).collect(),
+    };
+    for v in 0..edges.len() {
+        let mut enabled = vec![0; words];
+        for (j, yes) in p.classes.iter().map(|c| c.enabled[v / codes]).chain(waits.iter().map(|_| true)).enumerate() {
+            enabled[j / 64] |= (yes as u64) << (j % 64);
+        }
+        g.enabled.extend(enabled);
+        for e in &edges[v] {
+            g.rows.target.push(e.to as u32);
+            g.taken.extend(e.taken.iter().copied());
+        }
+        g.rows.close();
+    }
+
+    let split = |v: usize| v / codes;
+    let Some(found) = g.certificate(&Limits::none()).unwrap() else {
+        let lasso = g.find(&Limits::none()).unwrap().unwrap();
+        let hops = |steps: &[(u32, usize)]| {
+            steps
+                .iter()
+                .map(|&(v, e)| (split(v as usize), edges[v as usize][e - g.rows.start[v as usize]].slot))
+                .collect::<Vec<_>>()
+        };
+        let start = lasso.prefix.first().unwrap_or(&lasso.cycle[0]).0 as usize;
+        let prefix = [vec![first[start].unwrap()], hops(&lasso.prefix)].concat();
+        return Err(Lasso { prefix, cycle: hops(&lasso.cycle) });
+    };
+    let blame = |m: &Missing| match m {
+        Missing::Cycle => usize::MAX,
+        Missing::Class(j) if (*j as usize) < p.classes.len() => *j as usize,
+        Missing::Class(j) => p.classes.len() + waits[*j as usize - p.classes.len()],
+    };
+    let rounds = found
+        .rounds
+        .iter()
+        .map(|round| Round {
+            component: round.rank.chunks(codes).map(|c| c.iter().map(|&r| r as usize).collect()).collect(),
+            blames: round.missing.iter().map(blame).collect(),
+        })
+        .collect();
+    Ok(Certificate {
+        aims,
+        place,
+        starts: (0..p.out.len()).map(|s| p.roots.contains(&s)).collect(),
+        inside: seen.chunks(codes).map(|c| c.to_vec()).collect(),
+        rounds,
+    })
+}

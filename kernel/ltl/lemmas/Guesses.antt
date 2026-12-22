@@ -1,0 +1,58 @@
+-- Guesses: lists of bits that say which of finitely many claims are true.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel_ltl.specs.Parts use code, shift, source
+from Rattle.sr_kernel_word.specs.Lemmas.Words use length_more, one_more
+from Rattle.sr_kernel_word.specs.Parts use bit
+from RattleGenerated.Prelude use
+    Bool, List, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌↔◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- The code of a guess about the aims is the one that the values of the aims give.
+pub same_code : (aims : List ℕ) (values bits : List Bool) → length bits ≡ length aims
+    → ((x : ℕ) → x < length aims → bit bits x ≡ bit values (get_or aims x 0))
+    → (start : ℕ) → source aims values start ≡ code bits start
+same_code [] values [] long each start = refl
+same_code [] values (b ∷ bits) long each start = absurd omega
+same_code (aim ∷ aims) values [] long each start = absurd omega
+same_code (aim ∷ aims) values (b ∷ bits) long each start =
+    ap (λ b. source aims values (shift start b)) (sym (each zero omega))
+    ∙ same_code aims values bits omega (λ x small. each (suc x) omega) (shift start b)
+
+pub same_bits : (a b : List Bool) → length a ≡ length b → ((x : ℕ) → x < length a → bit a x ≡ bit b x) → a ≡ b
+same_bits [] [] long each = refl
+same_bits [] (y ∷ b) long each = absurd omega
+same_bits (x ∷ a) [] long each = absurd omega
+same_bits (x ∷ a) (y ∷ b) long each =
+    ap₂ (λ x a. x ∷ a) (each zero omega) (same_bits a b omega (λ n small. each (suc n) omega))
+
+pub same_truth : (a b : Bool) (P : Type 0) → (a ≡ true) ↔ P → (b ≡ true) ↔ P → a ≡ b
+same_truth true b P one two = sym (two.1 (one.0 refl))
+same_truth false true P one two = one.1 (two.0 refl)
+same_truth false false P one two = refl
+
+abbrev pub Right : (claims : ℕ → Type 0) → (n : ℕ) → List Bool → Type 0
+Right claims n bits = (length bits ≡ n) × ((x : ℕ) → x < length bits → (bit bits x ≡ true) ↔ claims x)
+
+pub one_right : (claims : ℕ → Type 0) (n : ℕ) (a b : List Bool) → Right claims n a → Right claims n b → a ≡ b
+one_right claims n a b right_a right_b =
+    same_bits a b (right_a.0 ∙ sym right_b.0) (λ x small.
+      same_truth (bit a x) (bit b x) (claims x) (right_a.1 x small)
+        (right_b.1 x (omega only (small, right_a.0, right_b.0))))
+
+-- Some guess is right, although nobody may be able to compute it.
+pub some_right : (claims : ℕ → Type 0) (n : ℕ) → ¬ (¬ ((bits : List Bool) × Right claims n bits))
+some_right claims zero none = none ([], (refl, λ x small. absurd omega))
+some_right claims (suc n) none = some_right claims n (λ it.
+      decide (claims n) (λ bit. more it bit))
+  where
+    decide : (P : Type 0) → ¬ (¬ (P ⊎ ¬ P))
+    decide P nay = nay (inr (λ it. nay (inl it)))
+    add : (bits : List Bool) (b : Bool) → Right claims n bits → (b ≡ true) ↔ claims n → ⊥
+    add bits b right last = none (bits ++ [ b ], (length_more bits b ∙ ap suc right.0,
+        one_more (λ x b. (b ≡ true) ↔ claims x) bits b false right.1
+          (subst (λ k. (b ≡ true) ↔ claims k) (sym right.0) last)))
+    more : (bits : List Bool) × Right claims n bits → claims n ⊎ ¬ claims n → ⊥
+    more (bits, right) (inl it) = add bits true right (λ _. it, λ _. refl)
+    more (bits, right) (inr nay) = add bits false right (λ is. absurd (cc only (is)), λ it. absurd (nay it))

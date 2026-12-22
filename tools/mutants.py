@@ -77,10 +77,38 @@ FAIR = [
     ("leads_to skips the closed set", "    closed(out, roots, inside)\n        && awaits", "    awaits"),
 ]
 
+LTL = [
+    ("the root may be missing", "problem.root >= problem.table.len() || !fits", "!fits"),
+    ("the table isn't checked", "|| !fits(&problem.table, certificate) {", "{"),
+    ("starts may lack a root", "if !has_all(&certificate.starts, &problem.roots) {", "if false {"),
+    ("the live set may stay open", "if !all_edges(problem, certificate, &certificate.inside, true, &start) {", "if false {"),
+    ("rounds aren't checked", "if !all_edges(problem, certificate, &live, false, round) {", "if false {"),
+    ("nodes may be left over", "    is_empty(&live)\n", "    true\n"),
+    ("a row may refer to itself", "Op::Not(f) => return f < r,", "Op::Not(f) => return f <= r,"),
+    ("an until may take any aim", "Op::Until(f, g) => return f < r && g < r && aims_at(certificate, r, r),",
+     "Op::Until(f, g) => return f < r && g < r && aims_at(certificate, r, g),"),
+    ("a guess is always false", "t, &with(guess, true), left - 1)", "t, &with(guess, false), left - 1)"),
+    ("a start is one where the formula holds", "bit(starts, s) && !bit(values, root)", "bit(starts, s) && bit(values, root)"),
+    ("what live nodes lead to may be dead", "if in_set(live, s, from) || bit(starts, s) &&", "if bit(starts, s) &&"),
+    ("a component may rise", "its < own || its == own", "its != own || its == own"),
+    ("a component may have edges without a reason", "its == own && held(problem, number(&round.blames, own), values, s, k)", "its == own"),
+    ("a weak class may be disabled", "(class.strong || bit(&class.enabled, s)) && !bit", "!bit"),
+    ("the class may be taken", "return (class.strong || bit(&class.enabled, s)) && !bit(row_of(&class.taken, s), k);",
+     "return class.strong || bit(&class.enabled, s);"),
+    ("an until may be fulfilled", "bit(values, r) && !bit(values, g)", "bit(values, r)"),
+    ("a true release may be blamed", "!bit(values, r) && bit(values, g)", "bit(values, g)"),
+    ("until ignores its first operand", "bit(values, g) || (bit(values, f) && after)", "bit(values, g) || after"),
+    ("release ends without its second operand", "bit(values, g) && (bit(values, f) || after)", "bit(values, f) || (bit(values, g) && after)"),
+    ("next reads the present", "Op::Next(_) => return after,", "Op::Next(f) => return bit(values, f),"),
+    ("guesses share a code", "if bit { code + code + 1 } else { code + code }", "code + code"),
+    ("strong classes pass no states on", "next.push(bit(live, e) && further);", "next.push(false);"),
+]
+
 CRATES = {
     "kernel": ("//kernel:sr_kernel", GRAPH),
     "kernel/word": ("//kernel/word:sr_kernel_word", WORD),
     "kernel/fair": ("//kernel/fair:sr_kernel_fair", FAIR),
+    "kernel/ltl": ("//kernel/ltl:sr_kernel_ltl", LTL),
 }
 
 

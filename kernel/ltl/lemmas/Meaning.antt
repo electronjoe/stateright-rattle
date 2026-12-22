@@ -1,0 +1,67 @@
+-- `Meets` is `Truth` of `sr_kernel_word`, for whoever accepts the law of excluded middle. It is an argument
+-- here, not an axiom, and no other proof uses this one. Without it, `Truth` says more: it names the position
+-- where something happens.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel_ltl.specs.Claims use Eventually, Meets, Unless
+from Rattle.sr_kernel_word.specs.Claims use
+    Formula, Release, Truth, Until, Word, atom, both, constant, either, negation, next, release, until
+from RattleGenerated.Prelude use inl, inr, ℕ, ◌<◌, ◌↔◌, ◌≤◌, ◌⊎◌
+
+pub same_meaning : ((P : Type 0) → P ⊎ (¬ P)) → (formula : Formula) (word : Word) (i : ℕ)
+    → Truth formula word i ↔ Meets formula word i
+same_meaning classical (constant value) word i = (λ it. it, λ it. it)
+same_meaning classical (atom a) word i = (λ it. it, λ it. it)
+same_meaning classical (negation f) word i =
+    (λ nay it. nay ((same_meaning classical f word i).1 it), λ nay it. nay ((same_meaning classical f word i).0 it))
+same_meaning classical (both f g) word i =
+    (λ it. ((same_meaning classical f word i).0 it.0, (same_meaning classical g word i).0 it.1),
+      λ it. ((same_meaning classical f word i).1 it.0, (same_meaning classical g word i).1 it.1))
+same_meaning classical (either f g) word i =
+    (to (same_meaning classical f word i) (same_meaning classical g word i),
+      from_ (same_meaning classical f word i) (same_meaning classical g word i) (classical (Truth f word i))
+        (classical (Truth g word i)))
+  where
+    to : {A B C D : Type 0} → A ↔ B → C ↔ D → A ⊎ C → ¬ ((¬ B) × ¬ D)
+    to one two (inl it) none = none.0 (one.0 it)
+    to one two (inr it) none = none.1 (two.0 it)
+    from_ : {A B C D : Type 0} → A ↔ B → C ↔ D → A ⊎ (¬ A) → C ⊎ (¬ C) → ¬ ((¬ B) × ¬ D) → A ⊎ C
+    from_ one two (inl it) _ some = inl it
+    from_ one two (inr _) (inl it) some = inr it
+    from_ one two (inr no_a) (inr no_c) some = absurd (some (λ it. no_a (one.1 it), λ it. no_c (two.1 it)))
+same_meaning classical (next f) word i = same_meaning classical f word (suc i)
+same_meaning classical (until f g) word i =
+    eventually (Truth f word) (Truth g word) (Meets f word) (Meets g word) (same_meaning classical f word)
+      (same_meaning classical g word)
+  where
+    eventually : (P Q P' Q' : ℕ → Type 0) → ((n : ℕ) → P n ↔ P' n) → ((n : ℕ) → Q n ↔ Q' n)
+        → Until P Q i ↔ Eventually P' Q' i
+    eventually P Q P' Q' same_p same_q = (to, λ some. back some (classical (Until P Q i)))
+      where
+        to : Until P Q i → Eventually P' Q' i
+        to (j, from, now, before) none =
+            none j from ((same_q j).0 now, λ k past small. (same_p k).0 (before k past small))
+        back : Eventually P' Q' i → Until P Q i ⊎ (¬ Until P Q i) → Until P Q i
+        back some (inl it) = it
+        back some (inr nay) = absurd (some (λ j from it.
+              nay (j, from, (same_q j).1 it.0, λ k past small. (same_p k).1 (it.1 k past small))))
+same_meaning classical (release f g) word i =
+    unless (Truth f word) (Truth g word) (Meets f word) (Meets g word) (same_meaning classical f word)
+      (same_meaning classical g word)
+  where
+    unless : (P Q P' Q' : ℕ → Type 0) → ((n : ℕ) → P n ↔ P' n) → ((n : ℕ) → Q n ↔ Q' n)
+        → Release P Q i ↔ Unless P' Q' i
+    unless P Q P' Q' same_p same_q = (to, λ all j from. back all j from (classical (Either j)))
+      where
+        Either : ℕ → Type 0
+        Either j = Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k)
+        to : Release P Q i → Unless P' Q' i
+        to all j from none = clash (all j from)
+          where
+            clash : Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k) → ⊥
+            clash (inl it) = none.0 ((same_q j).0 it)
+            clash (inr (k, past, small, it)) = none.1 k past small ((same_p k).0 it)
+        back : Unless P' Q' i → (j : ℕ) → i ≤ j → Either j ⊎ (¬ Either j) → Either j
+        back all j from (inl it) = it
+        back all j from (inr nay) = absurd (all j from (λ it. nay (inl ((same_q j).1 it)),
+              λ k past small it. nay (inr (k, past, small, (same_p k).1 it))))
