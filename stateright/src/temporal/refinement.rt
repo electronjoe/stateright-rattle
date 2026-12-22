@@ -95,24 +95,35 @@ impl<'a, M: Model> Graph<'a, M> {
                     taken.insert(self.states[i].clone(), steps);
                 }
             }
-            let on = Formula::state(format!("enabled {}", fs[j].name), move |s: &M::State| enabled.contains(s));
-            let step = Formula::step(
-                format!("taken {}", fs[j].name),
-                move |s: &M::State, a: Option<&M::Action>, t: &M::State| {
-                    let Some(steps) = taken.get(s) else {
-                        return false;
-                    };
-                    for (b, u) in steps {
-                        if a == b.as_ref() && t == u {
-                            return true;
-                        }
-                    }
-                    false
-                },
-            );
+            let on = in_set(format!("enabled {}", fs[j].name), enabled);
+            let step = is_step(format!("taken {}", fs[j].name), taken);
             let premise = if fs[j].strong { on.eventually().always() } else { on.always().eventually() };
             parts.push(premise.implies(step.eventually().always()));
         }
         Ok(Formula::all(parts))
     }
+}
+
+/// Whether the current state is one of these.
+fn in_set<S: Hash + Eq + 'static, A: 'static>(name: String, set: HashSet<S>) -> Formula<S, A> {
+    Formula::state(name, move |s: &S| set.contains(s))
+}
+
+/// Whether the current step is one of these, which are listed by the state that they leave.
+fn is_step<S, A>(name: String, steps: HashMap<S, Vec<(Option<A>, S)>>) -> Formula<S, A>
+where
+    S: Hash + Eq + 'static,
+    A: PartialEq + 'static,
+{
+    Formula::step(name, move |s: &S, a: Option<&A>, t: &S| {
+        let Some(steps) = steps.get(s) else {
+            return false;
+        };
+        for (b, u) in steps {
+            if a == b.as_ref() && t == u {
+                return true;
+            }
+        }
+        false
+    })
 }

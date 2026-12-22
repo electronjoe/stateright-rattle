@@ -52,12 +52,20 @@ impl<S, A> Formula<S, A> {
         Formula::new(Expr::Constant(value))
     }
 
-    pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self {
+    pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self
+    where
+        S: 'static,
+        A: 'static,
+    {
         Formula::step(name, move |s, _, _| p(s))
     }
 
     /// The action is `None` on a stutter that the completion mode added.
-    pub fn step(name: impl Into<String>, p: impl Fn(&S, Option<&A>, &S) -> bool + 'static) -> Self {
+    pub fn step(name: impl Into<String>, p: impl Fn(&S, Option<&A>, &S) -> bool + 'static) -> Self
+    where
+        S: 'static,
+        A: 'static,
+    {
         Formula::new(Expr::Atom(name.into(), Box::new(p)))
     }
 
