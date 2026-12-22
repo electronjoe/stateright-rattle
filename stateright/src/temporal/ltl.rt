@@ -1,0 +1,273 @@
+#![dialect(Rust)]
+//! Linear temporal formulas, and their value on a lasso. The evaluator doesn't use the tableau, so
+//! it can check the tableau's counterexamples.
+
+use super::{Graph, Hop, Trace};
+use crate::Model;
+use std::collections::HashMap;
+use std::ops::Not;
+use std::rc::Rc;
+
+pub(super) type Test<S, A> = dyn Fn(&S, Option<&A>, &S) -> bool;
+
+pub(super) enum Expr<S, A> {
+    Constant(bool),
+    Atom(String, Box<Test<S, A>>),
+    Not(Formula<S, A>),
+    And(Formula<S, A>, Formula<S, A>),
+    Or(Formula<S, A>, Formula<S, A>),
+    Next(Formula<S, A>),
+    Until(Formula<S, A>, Formula<S, A>),
+    Release(Formula<S, A>, Formula<S, A>),
+}
+
+/// A linear temporal formula. An atom sees a state and the step that a run takes from it. Clones
+/// share subformulas, and predicates have to be pure.
+pub struct Formula<S, A>(pub(super) Rc<Expr<S, A>>);
+
+impl<S, A> Clone for Formula<S, A> {
+    fn clone(&self) -> Self {
+        Formula(self.0.clone())
+    }
+}
+
+impl<S, A> Not for Formula<S, A> {
+    type Output = Self;
+    fn not(self) -> Self {
+        Formula::new(Expr::Not(self))
+    }
+}
+
+impl<S, A> Formula<S, A> {
+    fn new(e: Expr<S, A>) -> Self {
+        Formula(Rc::new(e))
+    }
+
+    /// Identifies a shared subformula while it is alive.
+    pub(super) fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+
+    pub fn constant(value: bool) -> Self {
+        Formula::new(Expr::Constant(value))
+    }
+
+    pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self {
+        Formula::step(name, move |s, _, _| p(s))
+    }
+
+    /// The action is `None` on a stutter that the completion mode added.
+    pub fn step(name: impl Into<String>, p: impl Fn(&S, Option<&A>, &S) -> bool + 'static) -> Self {
+        Formula::new(Expr::Atom(name.into(), Box::new(p)))
+    }
+
+    pub fn and(self, other: Self) -> Self {
+        Formula::new(Expr::And(self, other))
+    }
+
+    pub fn or(self, other: Self) -> Self {
+        Formula::new(Expr::Or(self, other))
+    }
+
+    pub fn implies(self, other: Self) -> Self {
+        (!self).or(other)
+    }
+
+    pub fn next(self) -> Self {
+        Formula::new(Expr::Next(self))
+    }
+
+    pub fn until(self, goal: Self) -> Self {
+        Formula::new(Expr::Until(self, goal))
+    }
+
+    /// `other` holds up to and including the first point where `self` does, or forever.
+    pub fn release(self, other: Self) -> Self {
+        Formula::new(Expr::Release(self, other))
+    }
+
+    pub fn weak_until(self, goal: Self) -> Self {
+        goal.clone().release(self.or(goal))
+    }
+
+    pub fn always(self) -> Self {
+        Formula::constant(false).release(self)
+    }
+
+    pub fn eventually(self) -> Self {
+        Formula::constant(true).until(self)
+    }
+
+    pub fn leads_to(self, goal: Self) -> Self {
+        self.implies(goal.eventually()).always()
+    }
+
+    /// The conjunction, as a balanced tree so that it stays shallow.
+    pub fn all(parts: Vec<Self>) -> Self {
+        Formula::combine(parts, true)
+    }
+
+    pub fn any(parts: Vec<Self>) -> Self {
+        Formula::combine(parts, false)
+    }
+
+    fn combine(parts: Vec<Self>, and: bool) -> Self {
+        let mut level = parts;
+        while level.len() > 1 {
+            let mut above = Vec::new();
+            let mut last = None;
+            for p in level {
+                last = match last {
+                    None => Some(p),
+                    Some(a) => {
+                        above.push(if and { a.and(p) } else { a.or(p) });
+                        None
+                    }
+                };
+            }
+            if let Some(p) = last {
+                above.push(p);
+            }
+            level = above;
+        }
+        match level.pop() {
+            Some(p) => p,
+            None => Formula::constant(and),
+        }
+    }
+
+    /// Reads a formula about an abstract model in a concrete one, given the abstract state of each
+    /// state and the abstract action of each step.
+    pub fn pullback<T, B>(
+        &self,
+        state: impl Fn(&T) -> S + Clone + 'static,
+        action: impl Fn(&T, Option<&B>, &T) -> Option<A> + Clone + 'static,
+    ) -> Formula<T, B>
+    where
+        S: 'static,
+        A: 'static,
+        T: 'static,
+        B: 'static,
+    {
+        match &*self.0 {
+            Expr::Constant(v) => Formula::constant(*v),
+            Expr::Atom(name, _) => {
+                let atom = self.clone();
+                Formula::step(name.clone(), move |s, a, t| match &*atom.0 {
+                    Expr::Atom(_, test) => {
+                        let step = action(s, a, t);
+                        test(&state(s), step.as_ref(), &state(t))
+                    }
+                    _ => false,
+                })
+            }
+            Expr::Not(a) => !a.pullback(state, action),
+            Expr::Next(a) => a.pullback(state, action).next(),
+            Expr::And(a, b) => a.pullback(state.clone(), action.clone()).and(b.pullback(state, action)),
+            Expr::Or(a, b) => a.pullback(state.clone(), action.clone()).or(b.pullback(state, action)),
+            Expr::Until(a, b) => a.pullback(state.clone(), action.clone()).until(b.pullback(state, action)),
+            Expr::Release(a, b) => {
+                a.pullback(state.clone(), action.clone()).release(b.pullback(state, action))
+            }
+        }
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Whether the formula holds on the run that a lasso stands for. `None` if it isn't a lasso.
+    pub fn holds(&self, t: &Trace, p: &Formula<M::State, M::Action>) -> Option<bool> {
+        if !self.connected(t) || t.cycle.is_empty() {
+            return None;
+        }
+        let mut steps = t.prefix.clone();
+        for &hop in &t.cycle {
+            steps.push(hop);
+        }
+        // The value of each subformula at each position, operands first.
+        let mut values: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut work = vec![(p, false)];
+        while let Some((f, ready)) = work.pop() {
+            if values.contains_key(&f.address()) {
+                continue;
+            }
+            if ready {
+                let value = self.value(&steps, t.prefix.len(), f, &values);
+                values.insert(f.address(), value);
+                continue;
+            }
+            work.push((f, true));
+            match &*f.0 {
+                Expr::Constant(_) | Expr::Atom(_, _) => (),
+                Expr::Not(a) | Expr::Next(a) => work.push((a, false)),
+                Expr::And(a, b) | Expr::Or(a, b) | Expr::Until(a, b) | Expr::Release(a, b) => {
+                    work.push((b, false));
+                    work.push((a, false));
+                }
+            }
+        }
+        Some(values[&p.address()][0])
+    }
+
+    /// `entry` is where the last position leads back to.
+    fn value(
+        &self,
+        steps: &[Hop],
+        entry: usize,
+        f: &Formula<M::State, M::Action>,
+        values: &HashMap<usize, Vec<bool>>,
+    ) -> Vec<bool> {
+        let n = steps.len();
+        let mut out = vec![false; n];
+        match &*f.0 {
+            Expr::Constant(v) => out = vec![*v; n],
+            Expr::Atom(_, test) => {
+                for i in 0..n {
+                    let (s, k) = steps[i];
+                    let e = &self.out[s][k];
+                    out[i] = test(&self.states[s], e.action.as_ref(), &self.states[e.to]);
+                }
+            }
+            Expr::Not(a) => {
+                let a = &values[&a.address()];
+                for i in 0..n {
+                    out[i] = !a[i];
+                }
+            }
+            Expr::Next(a) => {
+                let a = &values[&a.address()];
+                for i in 0..n {
+                    out[i] = if i + 1 < n { a[i + 1] } else { a[entry] };
+                }
+            }
+            Expr::And(a, b) => {
+                let (a, b) = (&values[&a.address()], &values[&b.address()]);
+                for i in 0..n {
+                    out[i] = a[i] && b[i];
+                }
+            }
+            Expr::Or(a, b) => {
+                let (a, b) = (&values[&a.address()], &values[&b.address()]);
+                for i in 0..n {
+                    out[i] = a[i] || b[i];
+                }
+            }
+            Expr::Until(a, b) | Expr::Release(a, b) => {
+                let (a, b) = (&values[&a.address()], &values[&b.address()]);
+                let greatest = matches!(&*f.0, Expr::Release(_, _));
+                let mut v = greatest;
+                // One sweep fixes the value at the entry, since a step from there round the cycle
+                // is monotone, and the second fills in the rest.
+                for sweep in 0..2 {
+                    let end = if sweep == 0 { entry } else { 0 };
+                    let mut i = n;
+                    while i > end {
+                        i -= 1;
+                        v = if greatest { b[i] && (a[i] || v) } else { b[i] || (a[i] && v) };
+                        out[i] = v;
+                    }
+                }
+            }
+        }
+        out
+    }
+}

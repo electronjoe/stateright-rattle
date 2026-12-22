@@ -3,7 +3,20 @@
 //! See `docs/semantics.md`.
 
 mod basic;
+mod ctl;
+mod ctl_star;
+mod dense;
+mod fair;
+mod inclusion;
+mod ltl;
+mod parallel;
+mod product;
+mod ranking;
+mod refinement;
 mod replay;
+mod rows;
+pub mod streett;
+mod symmetry;
 
 use crate::Model;
 use std::collections::HashMap;
@@ -13,6 +26,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use basic::{Hop, Trace, Verdict};
+pub use ctl::Ctl;
+pub use ctl_star::CtlStar;
+pub use dense::dense_eventually;
+pub use fair::Fairness;
+pub use inclusion::{Inclusion, TraceLanguage};
+pub use ltl::Formula;
+pub use rows::Rows;
+pub use symmetry::Symmetry;
 
 /// Which states admit implicit stuttering?
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +197,9 @@ impl<'a, M: Model> Graph<'a, M> {
     }
 }
 
+/// A state's successors: the position of each action, the action and where it leads.
+pub(crate) type Row<M> = Vec<(usize, <M as Model>::Action, <M as Model>::State)>;
+
 impl<'a, M: Model> Graph<'a, M>
 where
     M::State: Clone + Hash + Eq,
@@ -184,6 +208,37 @@ where
     /// Explores every reachable state. A boundary, a limit or an empty initial set is an error, so
     /// a graph is always complete.
     pub fn explore(model: &'a M, mode: Mode, limits: Limits) -> Result<Self, Reason> {
+        Graph::build(model, mode, limits, 1, |states, limits| Ok(vec![Graph::row(model, &states[0], limits)?]))
+    }
+
+    pub(crate) fn row(model: &M, state: &M::State, limits: &Limits) -> Result<Row<M>, Reason> {
+        let mut actions = Vec::new();
+        model.actions(state, &mut actions);
+        let mut row = Vec::with_capacity(actions.len());
+        let mut index = 0;
+        for a in actions {
+            limits.poll()?;
+            if let Some(t) = model.next_state(state, a.clone()) {
+                // One row can already be over the limit, and may be huge.
+                if over(limits.edges, row.len()) {
+                    return Err(Reason::Edges);
+                }
+                row.push((index, a, t));
+            }
+            index += 1;
+        }
+        Ok(row)
+    }
+
+    /// `expand` gives the rows of up to `batch` states of one layer. They are added in the order of
+    /// discovery, so the numbering doesn't depend on `batch`.
+    pub(crate) fn build(
+        model: &'a M,
+        mode: Mode,
+        limits: Limits,
+        batch: usize,
+        expand: impl Fn(&[M::State], &Limits) -> Result<Vec<Row<M>>, Reason>,
+    ) -> Result<Self, Reason> {
         let mut g = Graph {
             model,
             mode,
@@ -208,28 +263,24 @@ where
         let mut depth = 0;
         let mut end = g.states.len();
         let mut i = 0;
-        let mut actions = Vec::new();
         while i < g.states.len() {
             if i == end {
                 depth += 1;
                 end = g.states.len();
             }
             g.limits.poll()?;
-            let state = g.states[i].clone();
-            model.actions(&state, &mut actions);
-            let mut index = 0;
-            for a in actions.drain(..) {
-                if let Some(t) = model.next_state(&state, a.clone()) {
+            for row in expand(&g.states[i..end.min(i + batch)], &g.limits)? {
+                g.out[i].reserve(row.len() + 1);
+                for (index, a, t) in row {
                     let slot = g.out[i].len();
                     let to = g.intern(&mut ids, t, Some((i, slot)), depth + 1)?;
                     g.edge(i, Edge { to, index: Some(index), action: Some(a) })?;
                 }
-                index += 1;
+                if mode == Mode::Tlc || g.out[i].is_empty() {
+                    g.edge(i, Edge { to: i, index: None, action: None })?;
+                }
+                i += 1;
             }
-            if mode == Mode::Tlc || g.out[i].is_empty() {
-                g.edge(i, Edge { to: i, index: None, action: None })?;
-            }
-            i += 1;
         }
         g.limits.poll()?;
         Ok(g)
@@ -268,4 +319,49 @@ where
         }
         Ok(id)
     }
+}
+
+/// What a model leaves out. The user declares it, and nothing checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Modeled,
+    Restricted(String),
+    Abstraction(String),
+}
+
+/// The result of [`verify`], also where the graph could not be completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub property: String,
+    pub scope: Scope,
+    pub mode: Mode,
+    /// The name of each assumption, and whether it is strong.
+    pub fairness: Vec<(String, bool)>,
+    pub complete_graph: Option<Stats>,
+    pub verdict: Verdict,
+}
+
+/// Explores a model and checks one formula. Use a [`Graph`] for several.
+pub fn verify<M: Model>(
+    model: &M,
+    mode: Mode,
+    limits: Limits,
+    scope: Scope,
+    name: impl Into<String>,
+    p: &Formula<M::State, M::Action>,
+    fs: &[Fairness<M::State, M::Action>],
+) -> Report
+where
+    M::State: Clone + Hash + Eq,
+    M::Action: Clone,
+{
+    let (complete_graph, verdict) = match Graph::explore(model, mode, limits) {
+        Ok(g) => (Some(g.stats()), g.check(p, fs)),
+        Err(r) => (None, Verdict::Inconclusive(r)),
+    };
+    let mut fairness = Vec::new();
+    for f in fs {
+        fairness.push((f.name.clone(), f.strong));
+    }
+    Report { property: name.into(), scope, mode, fairness, complete_graph, verdict }
 }

@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+//! An exact search with two bits per state, for models whose states already are small numbers.
+
+use super::{Hop, Limits, Mode, Reason, Stats, Trace, Verdict, over};
+use crate::Model;
+
+const NEW: u8 = 0;
+const ACTIVE: u8 = 1;
+const DONE: u8 = 2;
+
+struct Colors(Vec<u8>);
+
+impl Colors {
+    fn get(&self, s: usize) -> u8 {
+        self.0[s / 4] >> (s % 4 * 2) & 3
+    }
+
+    fn set(&mut self, s: usize, color: u8) {
+        let shift = s % 4 * 2;
+        self.0[s / 4] = self.0[s / 4] & !(3 << shift) | color << shift;
+    }
+}
+
+/// Every path reaches `p`, without fairness. Neither hashes states nor keeps the graph. States have
+/// to be below `capacity`, or the answer is `Err(States)`. All transitions are checked before the
+/// search that avoids `p`. The trace names raw states, `depth` is the search's depth, and only the
+/// colors count towards `bytes`.
+pub fn dense_eventually<M: Model<State = usize>>(
+    model: &M,
+    capacity: usize,
+    mode: Mode,
+    limits: &Limits,
+    p: impl Fn(usize) -> bool,
+) -> Result<(Stats, Verdict), Reason> {
+    limits.poll()?;
+    let roots = model.init_states();
+    if roots.is_empty() {
+        return Err(Reason::Invalid("empty initial set".to_string()));
+    }
+    let size = capacity.div_ceil(4);
+    if let Some(most) = limits.bytes {
+        if size > most {
+            return Err(Reason::Memory);
+        }
+    }
+    let mut colors = Colors(Vec::new());
+    if colors.0.try_reserve_exact(size).is_err() {
+        return Err(Reason::Memory);
+    }
+    colors.0.resize(size, 0);
+    let mut stats = Stats { states: 0, edges: 0, depth: 0, logical_bytes: size };
+    let mut actions = Vec::new();
+    // The successors of each state on the stack.
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut stack: Vec<Hop> = Vec::new();
+    let valid = |s: usize| {
+        if s >= capacity {
+            return Err(Reason::States);
+        }
+        if !model.within_boundary(&s) {
+            return Err(Reason::Boundary);
+        }
+        Ok(())
+    };
+    for avoiding in [false, true] {
+        colors.0.fill(0);
+        for &start in &roots {
+            valid(start)?;
+            stack.push((start, 0));
+            while !stack.is_empty() {
+                limits.poll()?;
+                let depth = stack.len() - 1;
+                let (v, k) = stack[depth];
+                if k == 0 {
+                    if colors.get(v) == DONE || (avoiding && p(v)) {
+                        stack.pop();
+                        continue;
+                    }
+                    if let Some(most) = limits.depth {
+                        if depth > most {
+                            return Err(Reason::Depth);
+                        }
+                    }
+                    colors.set(v, ACTIVE);
+                    if rows.len() <= depth {
+                        rows.push(Vec::new());
+                    }
+                    let row = &mut rows[depth];
+                    row.clear();
+                    model.actions(&v, &mut actions);
+                    for a in actions.drain(..) {
+                        limits.poll()?;
+                        if let Some(t) = model.next_state(&v, a) {
+                            valid(t)?;
+                            row.push(t);
+                        }
+                    }
+                    if row.is_empty() || mode == Mode::Tlc {
+                        row.push(v);
+                    }
+                    if !avoiding {
+                        if over(limits.states, stats.states) {
+                            return Err(Reason::States);
+                        }
+                        stats.states += 1;
+                        stats.edges += row.len();
+                        stats.depth = stats.depth.max(depth);
+                        if let Some(most) = limits.edges {
+                            if stats.edges > most {
+                                return Err(Reason::Edges);
+                            }
+                        }
+                    }
+                }
+                if k == rows[depth].len() {
+                    stack.pop();
+                    colors.set(v, DONE);
+                    continue;
+                }
+                let t = rows[depth][k];
+                stack[depth].1 += 1;
+                let color = colors.get(t);
+                if color == NEW {
+                    stack.push((t, 0));
+                } else if color == ACTIVE && avoiding {
+                    let mut prefix: Vec<Hop> = Vec::new();
+                    let mut cycle: Vec<Hop> = Vec::new();
+                    for &(s, next) in &stack {
+                        if s == t || !cycle.is_empty() {
+                            cycle.push((s, next - 1));
+                        } else {
+                            prefix.push((s, next - 1));
+                        }
+                    }
+                    return Ok((stats, Verdict::Violated(Trace { start, prefix, cycle })));
+                }
+            }
+        }
+    }
+    limits.poll()?;
+    Ok((stats, Verdict::Verified))
+}

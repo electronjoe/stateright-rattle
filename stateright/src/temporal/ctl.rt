@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+//! CTL by labelling the states with each subformula, innermost first, on the complete graph.
+
+use super::rows::Rows;
+use super::{Graph, Reason, Verdict};
+use crate::Model;
+use std::collections::HashMap;
+use std::ops::Not;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paths {
+    All,
+    Some,
+}
+
+enum Expr<S> {
+    Constant(bool),
+    State(String, Box<dyn Fn(&S) -> bool>),
+    Not(Ctl<S>),
+    And(Ctl<S>, Ctl<S>),
+    Or(Ctl<S>, Ctl<S>),
+    Next(Paths, Ctl<S>),
+    Until(Paths, Ctl<S>, Ctl<S>),
+    Globally(Paths, Ctl<S>),
+}
+
+/// A CTL state formula. Clones share subformulas, and predicates have to be pure. Path quantifiers
+/// range over all infinite paths, without fairness.
+pub struct Ctl<S>(Rc<Expr<S>>);
+
+impl<S> Clone for Ctl<S> {
+    fn clone(&self) -> Self {
+        Ctl(self.0.clone())
+    }
+}
+
+impl<S> Not for Ctl<S> {
+    type Output = Self;
+    fn not(self) -> Self {
+        Ctl::new(Expr::Not(self))
+    }
+}
+
+impl<S> Ctl<S> {
+    fn new(e: Expr<S>) -> Self {
+        Ctl(Rc::new(e))
+    }
+
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+
+    pub fn constant(value: bool) -> Self {
+        Ctl::new(Expr::Constant(value))
+    }
+
+    pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self {
+        Ctl::new(Expr::State(name.into(), Box::new(p)))
+    }
+
+    /// Only a description: distinct atoms may have the same name.
+    pub fn atom_name(&self) -> Option<&str> {
+        match &*self.0 {
+            Expr::State(name, _) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn and(self, other: Self) -> Self {
+        Ctl::new(Expr::And(self, other))
+    }
+
+    pub fn or(self, other: Self) -> Self {
+        Ctl::new(Expr::Or(self, other))
+    }
+
+    pub fn implies(self, other: Self) -> Self {
+        (!self).or(other)
+    }
+
+    /// Some successor satisfies this.
+    pub fn ex(self) -> Self {
+        Ctl::new(Expr::Next(Paths::Some, self))
+    }
+
+    /// Every successor satisfies this.
+    pub fn ax(self) -> Self {
+        Ctl::new(Expr::Next(Paths::All, self))
+    }
+
+    /// E [self U goal]
+    pub fn eu(self, goal: Self) -> Self {
+        Ctl::new(Expr::Until(Paths::Some, self, goal))
+    }
+
+    /// A [self U goal]
+    pub fn au(self, goal: Self) -> Self {
+        Ctl::new(Expr::Until(Paths::All, self, goal))
+    }
+
+    /// Some path reaches this, possibly now.
+    pub fn ef(self) -> Self {
+        Ctl::constant(true).eu(self)
+    }
+
+    /// Every path reaches this, possibly now.
+    pub fn af(self) -> Self {
+        Ctl::constant(true).au(self)
+    }
+
+    /// Some path satisfies this forever.
+    pub fn eg(self) -> Self {
+        Ctl::new(Expr::Globally(Paths::Some, self))
+    }
+
+    /// Every path satisfies this forever.
+    pub fn ag(self) -> Self {
+        Ctl::new(Expr::Globally(Paths::All, self))
+    }
+}
+
+fn negate(v: &[bool]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(v.len());
+    for x in v {
+        out.push(!*x);
+    }
+    out
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Checks a CTL formula at all initial states. For `ag`, the trace is a shortest path to a
+    /// state that falsifies its operand. Otherwise it only names a failing initial state, since no
+    /// trace can prove such a violation. [`ctl_labels`](Self::ctl_labels) shows the operands.
+    pub fn check_ctl(&self, f: &Ctl<M::State>) -> Verdict {
+        let (target, everywhere) = match &*f.0 {
+            Expr::Globally(Paths::All, inner) => (inner, true),
+            _ => (f, false),
+        };
+        let labels = match self.ctl_labels(target) {
+            Ok(labels) => labels,
+            Err(r) => return Verdict::Inconclusive(r),
+        };
+        if everywhere {
+            for i in 0..labels.len() {
+                if !labels[i] {
+                    return Verdict::Violated(self.path(i));
+                }
+            }
+            return Verdict::Verified;
+        }
+        self.holds_initially(&labels)
+    }
+
+    pub(super) fn holds_initially(&self, labels: &[bool]) -> Verdict {
+        for &i in &self.roots {
+            if !labels[i] {
+                return Verdict::Violated(self.path(i));
+            }
+        }
+        Verdict::Verified
+    }
+
+    /// The truth of a CTL formula at each state, in the order of [`states`](Self::states).
+    pub fn ctl_labels(&self, f: &Ctl<M::State>) -> Result<Vec<bool>, Reason> {
+        self.limits.poll()?;
+        let rows = self.rows()?;
+        let reverse = rows.reversed();
+        let mut values: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut work = vec![(f, false)];
+        while let Some((term, ready)) = work.pop() {
+            self.limits.poll()?;
+            if values.contains_key(&term.address()) {
+                continue;
+            }
+            if ready {
+                let value = self.label(term, &rows, &reverse, &values)?;
+                values.insert(term.address(), value);
+                continue;
+            }
+            work.push((term, true));
+            match &*term.0 {
+                Expr::Constant(_) | Expr::State(_, _) => (),
+                Expr::Not(a) | Expr::Next(_, a) | Expr::Globally(_, a) => work.push((a, false)),
+                Expr::And(a, b) | Expr::Or(a, b) | Expr::Until(_, a, b) => {
+                    work.push((b, false));
+                    work.push((a, false));
+                }
+            }
+        }
+        self.limits.poll()?;
+        match values.remove(&f.address()) {
+            Some(v) => Ok(v),
+            None => Err(Reason::Internal("no label for the formula".to_string())),
+        }
+    }
+
+    fn label(
+        &self,
+        f: &Ctl<M::State>,
+        rows: &Rows,
+        reverse: &Rows,
+        values: &HashMap<usize, Vec<bool>>,
+    ) -> Result<Vec<bool>, Reason> {
+        let n = self.states.len();
+        let mut out = Vec::with_capacity(n);
+        match &*f.0 {
+            Expr::Constant(v) => out = vec![*v; n],
+            Expr::State(_, p) => out = self.truth(p)?,
+            Expr::Not(a) => out = negate(&values[&a.address()]),
+            Expr::And(a, b) => {
+                let (a, b) = (&values[&a.address()], &values[&b.address()]);
+                for i in 0..n {
+                    out.push(a[i] && b[i]);
+                }
+            }
+            Expr::Or(a, b) => {
+                let (a, b) = (&values[&a.address()], &values[&b.address()]);
+                for i in 0..n {
+                    out.push(a[i] || b[i]);
+                }
+            }
+            Expr::Next(paths, a) => {
+                let a = &values[&a.address()];
+                let all = *paths == Paths::All;
+                for i in 0..n {
+                    let mut v = all;
+                    for &w in rows.row(i) {
+                        v = if all { v && a[w as usize] } else { v || a[w as usize] };
+                    }
+                    out.push(v);
+                }
+            }
+            Expr::Until(paths, a, b) => {
+                let guard = &values[&a.address()];
+                out = self.reaching(rows, reverse, *paths, Some(guard), values[&b.address()].clone())?;
+            }
+            Expr::Globally(paths, a) => {
+                // EG p = !AF !p and AG p = !EF !p.
+                let dual = if *paths == Paths::All { Paths::Some } else { Paths::All };
+                out = negate(&self.reaching(rows, reverse, dual, None, negate(&values[&a.address()]))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The least fixed point of `goal || (guard && next)`. For all paths, a state joins once each
+    /// of its edges has been counted, including parallel ones and stutters.
+    fn reaching(
+        &self,
+        rows: &Rows,
+        reverse: &Rows,
+        paths: Paths,
+        guard: Option<&Vec<bool>>,
+        goal: Vec<bool>,
+    ) -> Result<Vec<bool>, Reason> {
+        let mut out = goal;
+        let mut work = Vec::new();
+        let mut needed = Vec::with_capacity(out.len());
+        for i in 0..out.len() {
+            if out[i] {
+                work.push(i);
+            }
+            needed.push(if paths == Paths::All { rows.row(i).len() } else { 1 });
+        }
+        while let Some(i) = work.pop() {
+            self.limits.poll()?;
+            for &p in reverse.row(i) {
+                let p = p as usize;
+                let kept = match guard {
+                    Some(g) => g[p],
+                    None => true,
+                };
+                if out[p] || !kept {
+                    continue;
+                }
+                needed[p] -= 1;
+                if needed[p] == 0 {
+                    out[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

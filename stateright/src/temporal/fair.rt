@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+//! Weak and strong fairness of classes of steps.
+
+use super::rows::{put, words_for};
+use super::streett::{Lasso, Streett};
+use super::{Edge, Graph, Hop, Reason, Trace, Verdict};
+use crate::{Model, Property};
+
+/// A class of real steps. It is enabled where an outgoing step belongs to it, unless
+/// [`enabled`](Fairness::enabled) says otherwise.
+pub struct Fairness<S, A> {
+    pub name: String,
+    pub strong: bool,
+    enabled: Option<Box<dyn Fn(&S) -> bool>>,
+    taken: Box<dyn Fn(&S, &A, &S) -> bool>,
+}
+
+impl<S, A> Fairness<S, A> {
+    /// A run that enables the class from some point on takes it infinitely often.
+    pub fn weak(name: impl Into<String>, taken: impl Fn(&S, &A, &S) -> bool + 'static) -> Self {
+        Fairness { name: name.into(), strong: false, enabled: None, taken: Box::new(taken) }
+    }
+
+    /// A run that enables the class infinitely often takes it infinitely often.
+    pub fn strong(name: impl Into<String>, taken: impl Fn(&S, &A, &S) -> bool + 'static) -> Self {
+        Fairness { name: name.into(), strong: true, enabled: None, taken: Box::new(taken) }
+    }
+
+    pub fn enabled(self, p: impl Fn(&S) -> bool + 'static) -> Self {
+        Fairness { name: self.name, strong: self.strong, enabled: Some(Box::new(p)), taken: self.taken }
+    }
+
+    fn takes(&self, from: &S, e: &Edge<A>, to: &S) -> bool {
+        match &e.action {
+            Some(a) => (self.taken)(from, a, to),
+            None => false,
+        }
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// This graph with one class for each assumption.
+    pub(super) fn classes(&self, fs: &[Fairness<M::State, M::Action>]) -> Result<Streett, Reason> {
+        let mut strong = Vec::new();
+        for f in fs {
+            strong.push(f.strong);
+        }
+        let mut g = self.streett(strong, |j, s, e| fs[j].takes(&self.states[s], e, &self.states[e.to]))?;
+        for j in 0..fs.len() {
+            if let Some(enabled) = &fs[j].enabled {
+                for s in 0..self.states.len() {
+                    self.limits.poll()?;
+                    put(&mut g.enabled[s * g.words..], j, enabled(&self.states[s]));
+                }
+            }
+        }
+        Ok(g)
+    }
+
+    /// Classes that are enabled where an edge takes them. `takes` gets the class, the source and
+    /// the edge.
+    fn streett(
+        &self,
+        strong: Vec<bool>,
+        takes: impl Fn(usize, usize, &Edge<M::Action>) -> bool,
+    ) -> Result<Streett, Reason> {
+        let rows = self.rows()?;
+        let words = words_for(strong.len());
+        let mut enabled = vec![0; self.states.len() * words];
+        let mut taken = vec![0; rows.target.len() * words];
+        if words > 0 {
+            for s in 0..self.out.len() {
+                self.limits.poll()?;
+                for k in 0..self.out[s].len() {
+                    for j in 0..strong.len() {
+                        if takes(j, s, &self.out[s][k]) {
+                            put(&mut enabled[s * words..], j, true);
+                            put(&mut taken[(rows.start[s] + k) * words..], j, true);
+                        }
+                    }
+                }
+            }
+        }
+        let mut roots = Vec::new();
+        for &r in &self.roots {
+            roots.push(r as u32);
+        }
+        Ok(Streett { roots, rows, strong, words, enabled, taken, hidden: Vec::new() })
+    }
+
+    /// Whether the lasso's run meets every assumption, straight from their definition.
+    pub fn fair(&self, t: &Trace, fs: &[Fairness<M::State, M::Action>]) -> bool {
+        if !self.connected(t) || t.cycle.is_empty() {
+            return false;
+        }
+        for f in fs {
+            let takes = |s: usize, e: &Edge<M::Action>| f.takes(&self.states[s], e, &self.states[e.to]);
+            let met = match &f.enabled {
+                Some(p) => self.meets(t, f.strong, takes, |s| p(&self.states[s])),
+                None => self.meets(t, f.strong, takes, |s| self.offers(s, takes)),
+            };
+            if !met {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn offers(&self, s: usize, takes: impl Fn(usize, &Edge<M::Action>) -> bool) -> bool {
+        for e in &self.out[s] {
+            if takes(s, e) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn meets(
+        &self,
+        t: &Trace,
+        strong: bool,
+        takes: impl Fn(usize, &Edge<M::Action>) -> bool,
+        enabled: impl Fn(usize) -> bool,
+    ) -> bool {
+        let mut always = true;
+        let mut ever = false;
+        for &(s, k) in &t.cycle {
+            if takes(s, &self.out[s][k]) {
+                return true;
+            }
+            let on = enabled(s);
+            always = always && on;
+            ever = ever || on;
+        }
+        if strong { !ever } else { !always }
+    }
+
+    pub(super) fn lift(&self, g: &Streett, l: Lasso) -> Trace {
+        let mut prefix: Vec<Hop> = Vec::new();
+        for (v, e) in l.prefix {
+            prefix.push((v as usize, e - g.rows.start[v as usize]));
+        }
+        let mut cycle: Vec<Hop> = Vec::new();
+        for (v, e) in l.cycle {
+            cycle.push((v as usize, e - g.rows.start[v as usize]));
+        }
+        let start = if prefix.is_empty() { cycle[0].0 } else { prefix[0].0 };
+        Trace { start, prefix, cycle }
+    }
+
+    /// Every fair run reaches `p`. It is inconclusive if there is no fair run.
+    pub fn fair_eventually(
+        &self,
+        p: impl Fn(&M::State) -> bool,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Verdict {
+        if fs.is_empty() {
+            return self.eventually(p);
+        }
+        match self.fairly(p, fs) {
+            Ok(v) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn fairly(
+        &self,
+        p: impl Fn(&M::State) -> bool,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Verdict, Reason> {
+        let mut g = self.classes(fs)?;
+        if g.find(&self.limits)?.is_none() {
+            return Err(Reason::NoFairBehavior);
+        }
+        let goal = self.truth(&p)?;
+        g.restrict(&goal, &self.limits)?;
+        let Some(l) = g.find(&self.limits)? else {
+            return Ok(Verdict::Verified);
+        };
+        let t = self.lift(&g, l);
+        if !self.fair(&t, fs) || !self.avoids(&t, 0, &p) {
+            return Err(Reason::Internal("invalid fair witness".to_string()));
+        }
+        Ok(Verdict::Violated(t))
+    }
+
+    pub(super) fn truth(&self, p: &impl Fn(&M::State) -> bool) -> Result<Vec<bool>, Reason> {
+        let mut out = Vec::with_capacity(self.states.len());
+        for s in &self.states {
+            self.limits.poll()?;
+            out.push(p(s));
+        }
+        Ok(out)
+    }
+
+    /// No state of the lasso from position `from` on satisfies `p`.
+    fn avoids(&self, t: &Trace, from: usize, p: &impl Fn(&M::State) -> bool) -> bool {
+        for i in from..t.prefix.len() {
+            if p(&self.states[t.prefix[i].0]) {
+                return false;
+            }
+        }
+        for &(s, _) in &t.cycle {
+            if p(&self.states[s]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// An `Eventually` property under the model's own assumptions: no fair run avoids the condition
+    /// forever once it has met the trigger.
+    pub(super) fn progress(&self, p: &Property<M>, fs: &[crate::Fairness<M>]) -> Result<Verdict, Reason> {
+        let mut strong = Vec::new();
+        for f in fs {
+            strong.push(f.strong);
+        }
+        let takes = |j: usize, e: &Edge<M::Action>| match &e.action {
+            Some(a) => (fs[j].taken)(self.model, a),
+            None => false,
+        };
+        let mut g = self.streett(strong, |j, _, e| takes(j, e))?;
+        let condition = |s: &M::State| (p.condition)(self.model, s);
+        let goal = self.truth(&condition)?;
+        if let Some(trigger) = p.trigger {
+            g.roots.clear();
+            for s in 0..self.states.len() {
+                if !goal[s] && trigger(self.model, &self.states[s]) {
+                    g.roots.push(s as u32);
+                }
+            }
+        }
+        g.restrict(&goal, &self.limits)?;
+        let Some(l) = g.find(&self.limits)? else {
+            return Ok(Verdict::Verified);
+        };
+        let mut t = self.lift(&g, l);
+        let from = self.path(t.start);
+        let at = from.prefix.len();
+        let begins = match p.trigger {
+            Some(trigger) => trigger(self.model, &self.states[t.start]),
+            None => at == 0,
+        };
+        let mut prefix = from.prefix;
+        prefix.append(&mut t.prefix);
+        let t = Trace { start: from.start, prefix, cycle: t.cycle };
+        let mut sound = begins && self.connected(&t) && !t.cycle.is_empty() && self.avoids(&t, at, &condition);
+        for j in 0..fs.len() {
+            let step = |_: usize, e: &Edge<M::Action>| takes(j, e);
+            sound = sound && self.meets(&t, fs[j].strong, step, |s| self.offers(s, step));
+        }
+        if !sound {
+            return Err(Reason::Internal("invalid progress counterexample".to_string()));
+        }
+        Ok(Verdict::Violated(t))
+    }
+}
