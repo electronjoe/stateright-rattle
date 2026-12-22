@@ -24,8 +24,14 @@ kernel confirmed.
 |---|---|---|
 | `invariant`, `reach` | certified | certified |
 | `recover` | certified | certified |
-| `ltl`, with or without fairness | certified for G p, F p, G F p, F G p, G (p → F q) and "p leads to q", where p and q have no temporal operators | certified for every formula |
+| `ltl`, with or without fairness | certified, unless the product is too large | certified |
 | `ctlstar` | not certified | not certified |
+
+For "Verified", G p, F p, G F p, F G p, G (p → F q) and "p leads to q", where p and q have no temporal operators, are
+checked on the graph itself. Every other formula takes the product of `sr_kernel_ltl`. It is skipped if edges × rows ×
+2^aims is over 50 million (`BUDGET` in `certify/src/product.rt`) or if there are more than 12 aims. For G (p U (p U F q))
+the limit was between 100,000 and 300,000 states with two edges each. The verdict then stands, but doesn't count as
+certified.
 
 Verdicts of `bin/stateright-both` that only one checker reaches are `Inconclusive`, so they aren't certified either. The
 library crates `stateright/` and `checker/` return their verdicts without this check, and history reports have none.
@@ -109,9 +115,7 @@ product automaton has no accepting run.
 - The caller. A checker can't know whether `out`, the roots and the sets describe the user's model.
   `certify/` builds them from the client's rows, adds the stutters, translates the protocol's operators to
   the kernel's and matches the shapes above. That code isn't proved to be right.
-- The search itself, for verdicts that aren't certified. For "Verified" of any other linear formula, the kernel could
-  show that the product automaton has no accepting run, but nobody has proved that the tableau accepts every word
-  that violates the formula.
+- The search itself, for verdicts that aren't certified.
 - Everything outside `kernel/`. The compiler proves only that this code is memory-safe. It could still panic, run
   forever or give a wrong answer.
 
@@ -141,21 +145,11 @@ builds its crate. The build must refuse each one, and on 22 December 2026 it ref
 
 The most valuable first.
 
-1. **Soundness of the tableau.** Goal: if a word violates formula `f`, then the product of its path with the
-   tableau of `¬f` has a run that satisfies every until class. With `no_fair_run` this proves "Verified" for
-   every formula. Check the finished product instead of verifying its construction. For each node (a state
-   and a set `O` of obligations) and each edge below it, the checker recomputes the expansion of `O` by the
-   edge's letter, and tests that each branch has a product edge whose target holds the branch's obligations
-   and whose `taken` bits are right. Lemmas:
-   - *One step*, by induction over the work list of `expand`: if all of `O` are true at position `i`, then
-     some branch has all its `next` obligations true at `i + 1`, and postpones an until only if its right
-     side is false at `i`. The two branches of an until are `until_step` in `kernel/word/lemmas/Words.antt`,
-     and those of a release are its dual.
-   - *Run*: iterate it from the initial node. A choice of branch needs `Truth` at `i`, which is undecidable,
-     so the run is a relation and not a function. `Sketch` in `kernel/fair/lemmas/Peeling.antt` is such a
-     relation, and `peeled_dooms` is already stated for it.
-   - *Acceptance*: if an until is postponed from `i` on, then its right side is never true from `i` on, so the
-     until is false at `i`, although it is an obligation there.
+1. **Larger products.** `sr_kernel_ltl` tries all 2^aims guesses on every edge, although few of them are ever
+   reached. A list of the reachable guesses by state would make the check linear in the part of the product that
+   the search explores. `closes` has to show then that a guess outside the list is wrong. An alternative is to check the
+   smaller tableau of `stateright/src/temporal/product.rt`: if all obligations of a node are true at position
+   `i`, then one of its edges leads to obligations that are true at `i + 1`.
 2. **Terminal states.** Prove the completion that adds a self-loop to each state without successors: the
    infinite paths of the completed graph are exactly the infinite paths of the original and the finite ones
    that end in a terminal state, with the last state repeated. Then "Verified" can speak of the client's own
@@ -184,4 +178,4 @@ The most valuable first.
 9. **Branching time.** No `ctlstar` verdict is certified yet. For CTL, a certificate is a set of states for each
    subformula. E f until g needs a rank that some edge lowers, as in `recovers`, and A f until g one that every
    edge lowers, as in `eventually`. The complement of each is checked in the same way. For CTL\*, each quantifier
-   becomes a linear question from every state, so it waits for item 1.
+   becomes a linear question, which `sr_kernel_ltl` answers if its `roots` are the states where it is claimed.
