@@ -101,9 +101,24 @@ product automaton has no accepting run.
 ## Planted bugs
 
 A theorem can be true and say nothing. So `tools/mutants.py` plants one bug at a time in a checker and
-builds its crate. The build must refuse each one. @MUTANTS@
+builds its crate. The build must refuse each one, and on 22 December 2026 it refused all 51:
 
-@LIST@
+- `sr_kernel` (22): invariant skips the predicate, invariant skips the certificate, closed skips the roots,
+  closed skips the edges, reaches skips the root, a trace may jump, a trace may end elsewhere, complete allows
+  a dead end, complete allows a missing state, a rank may stay the same, a path may leave the ranked states,
+  eventually skips the roots, a lasso needs no root, a lasso may have an empty cycle, a cycle may stay open,
+  escapes skips the prefix, escapes skips the cycle, recovers accepts any successor, recovers may leave the
+  ranked states, recovers skips the roots, trapped skips the goal, trapped skips the closed set.
+- `sr_kernel_word` (15): the answer is another position's, the answer is another row's, the knot may be past
+  the end, a row may refer to itself, and is or, until swaps its operands, next stops at the last position,
+  until lacks the first sweep, until starts from true, until ignores its first operand, release forgets a
+  negation, weak fairness needs a step, weak fairness looks at the prefix, strong fairness looks at the
+  prefix, strong fairness always needs a step.
+- `sr_kernel_fair` (14): a run may start outside, levels may leave states over, levels aren't checked, all
+  states go on to no level, a weak class may be disabled, weak classes pass states on, a component may rise, a
+  component without a class may have edges, an edge within a component may take the class, a missing class
+  permits every edge, pending may lack a trigger, a path may leave pending, leads_to skips the certificate,
+  leads_to skips the closed set.
 
 ## Roadmap
 
