@@ -1,0 +1,7 @@
+/.toolchain
+/bin/
+/out/
+/bazel-*
+/user.bazelrc
+__pycache__/
+*.pyc

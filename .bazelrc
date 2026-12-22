@@ -1,0 +1,5 @@
+# The registry's own GitHub repository, for networks that can't reach bcr.bazel.build.
+common --registry=https://raw.githubusercontent.com/bazelbuild/bazel-central-registry/main
+# Proving steps are memory hungry. Raise this on a machine with more than 16 GiB.
+build --jobs=3
+try-import %workspace%/user.bazelrc

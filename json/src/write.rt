@@ -1,0 +1,65 @@
+#![dialect(Rust)]
+use crate::Value;
+
+pub(crate) fn value(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Uint(n) => out.push_str(&n.to_string()),
+        Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Other(raw) => out.push_str(raw),
+        Value::Text(s) => text(s, out),
+        Value::List(items) => {
+            out.push('[');
+            let mut first = true;
+            for item in items {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            let mut first = true;
+            for (name, item) in fields {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                text(name, out);
+                out.push(':');
+                value(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+const HEX: [char; 16] =
+    ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+
+fn text(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let n = c as usize;
+                out.push_str("\\u00");
+                out.push(HEX[n / 16]);
+                out.push(HEX[n % 16]);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+//! From JSON to the protocol's types, as strict as the derived decoders of the Rust engines: a
+//! missing, repeated or mistyped field is an error, and an unknown one only in `limits`.
+
+use crate::request::{Assumption, Budget, Kind, Node, Op, Query, Request};
+use crate::{Action, Row, VERSION};
+use sr_json::Value;
+
+/// The value of a field that has to occur once.
+fn field<'a>(v: &'a Value, name: &str) -> Result<&'a Value, String> {
+    match optional(v, name)? {
+        Some(it) => Ok(it),
+        None => Err(format!("missing field `{}`", name)),
+    }
+}
+
+fn optional<'a>(v: &'a Value, name: &str) -> Result<Option<&'a Value>, String> {
+    let Value::Object(fields) = v else {
+        return Err("expected an object".to_string());
+    };
+    let mut found = None;
+    for (key, item) in fields {
+        if key.as_str() == name {
+            if found.is_some() {
+                return Err(format!("duplicate field `{}`", name));
+            }
+            found = Some(item);
+        }
+    }
+    Ok(found)
+}
+
+fn number(v: &Value, name: &str) -> Result<usize, String> {
+    field(v, name)?.as_usize().ok_or(format!("`{}` has to be a nonnegative integer", name))
+}
+
+fn text(v: &Value, name: &str) -> Result<String, String> {
+    match field(v, name)? {
+        Value::Text(s) => Ok(s.clone()),
+        _ => Err(format!("`{}` has to be a string", name)),
+    }
+}
+
+fn list<'a>(v: &'a Value, name: &str) -> Result<&'a [Value], String> {
+    field(v, name)?.as_list().ok_or(format!("`{}` has to be an array", name))
+}
+
+fn numbers(v: &Value, name: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for item in list(v, name)? {
+        match item.as_usize() {
+            Some(n) => out.push(n),
+            None => return Err(format!("`{}` has to hold nonnegative integers", name)),
+        }
+    }
+    Ok(out)
+}
+
+fn limit(v: &Value, name: &str) -> Result<Option<usize>, String> {
+    match optional(v, name)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(it) => match it.as_usize() {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!("limit `{}` has to be a nonnegative integer", name)),
+        },
+    }
+}
+
+const LIMITS: [&str; 5] = ["states", "edges", "depth", "product_nodes", "product_edges"];
+
+fn budget(v: &Value) -> Result<Budget, String> {
+    let Value::Object(fields) = v else {
+        return Err("`limits` has to be an object".to_string());
+    };
+    for (key, _) in fields {
+        let mut known = false;
+        for name in LIMITS {
+            known = known || key.as_str() == name;
+        }
+        if !known {
+            return Err(format!("unknown limit `{}`", key));
+        }
+    }
+    Ok(Budget {
+        states: limit(v, "states")?,
+        edges: limit(v, "edges")?,
+        depth: limit(v, "depth")?,
+        product_nodes: limit(v, "product_nodes")?,
+        product_edges: limit(v, "product_edges")?,
+    })
+}
+
+/// Decodes and validates the first message of a session.
+pub fn decode_request(v: &Value) -> Result<Request, String> {
+    if text(v, "version")?.as_str() != VERSION {
+        return Err("expected stateright/1, initial states and queries".to_string());
+    }
+    let tlc = match text(v, "mode")?.as_str() {
+        "Terminal" => false,
+        "Tlc" => true,
+        other => return Err(format!("unknown mode `{}`", other)),
+    };
+    let mut nodes = Vec::new();
+    for item in list(v, "nodes")? {
+        let name = text(item, "op")?;
+        let Some(op) = Op::parse(&name) else {
+            return Err(format!("bad operator or operands at node {}", nodes.len()));
+        };
+        nodes.push(Node {
+            op,
+            name: text(item, "name")?,
+            left: number(item, "left")?,
+            right: number(item, "right")?,
+        });
+    }
+    let mut queries = Vec::new();
+    for item in list(v, "queries")? {
+        let name = text(item, "kind")?;
+        let Some(kind) = Kind::parse(&name) else {
+            return Err(format!("unknown query kind `{}`", name));
+        };
+        let mut fair = Vec::new();
+        for f in list(item, "fair")? {
+            let Some(strong) = field(f, "strong")?.as_bool() else {
+                return Err("`strong` has to be a Boolean".to_string());
+            };
+            fair.push(Assumption { id: number(f, "id")?, strong });
+        }
+        queries.push(Query { kind, root: number(item, "root")?, fair });
+    }
+    let request =
+        Request { tlc, limits: budget(field(v, "limits")?)?, initial: numbers(v, "initial")?, nodes, queries };
+    request.validate()?;
+    Ok(request)
+}
+
+/// Decodes a client's reply to an expansion.
+pub fn decode_row(v: &Value) -> Result<Row, String> {
+    let mut actions = Vec::new();
+    for item in list(v, "actions")? {
+        actions.push(Action {
+            name: text(item, "name")?,
+            to: number(item, "to")?,
+            truth: numbers(item, "truth")?,
+        });
+    }
+    Ok(Row { truth: numbers(v, "truth")?, actions })
+}

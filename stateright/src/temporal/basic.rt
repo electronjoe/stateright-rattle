@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+use super::{Graph, Reason};
+use crate::Model;
+
+/// A state and the position of one of its outgoing edges, which tells parallel edges apart.
+pub type Hop = (usize, usize);
+
+/// A finite path has an empty cycle. Every refutation of a linear temporal property has a nonempty
+/// one, which repeats forever.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trace {
+    pub start: usize,
+    pub prefix: Vec<Hop>,
+    pub cycle: Vec<Hop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Verified,
+    Violated(Trace),
+    Witness(Trace),
+    Unreachable,
+    Inconclusive(Reason),
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// The path to a state in the breadth-first tree, which is a shortest one.
+    pub(crate) fn path(&self, id: usize) -> Trace {
+        let mut i = id;
+        let mut prefix = Vec::new();
+        while let Some(step) = self.parent[i] {
+            prefix.push(step);
+            i = step.0;
+        }
+        prefix.reverse();
+        Trace { start: i, prefix, cycle: Vec::new() }
+    }
+
+    /// Some reachable state satisfies `p`.
+    pub fn reach(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        for i in 0..self.states.len() {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            if p(&self.states[i]) {
+                return Verdict::Witness(self.path(i));
+            }
+        }
+        Verdict::Unreachable
+    }
+
+    /// Every reachable state satisfies `p`.
+    pub fn invariant(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        match self.reach(|s| !p(s)) {
+            Verdict::Witness(t) => Verdict::Violated(t),
+            Verdict::Unreachable => Verdict::Verified,
+            v => v,
+        }
+    }
+
+    /// Every real step satisfies `p`.
+    pub fn step_invariant(&self, p: impl Fn(&M::State, &M::Action, &M::State) -> bool) -> Verdict {
+        for i in 0..self.out.len() {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            for k in 0..self.out[i].len() {
+                let e = &self.out[i][k];
+                if let Some(a) = &e.action {
+                    if !p(&self.states[i], a, &self.states[e.to]) {
+                        let mut t = self.path(i);
+                        t.prefix.push((i, k));
+                        return Verdict::Violated(t);
+                    }
+                }
+            }
+        }
+        Verdict::Verified
+    }
+
+    /// Every dead end satisfies `allowed`.
+    pub fn deadlocks(&self, allowed: impl Fn(&M::State) -> bool) -> Verdict {
+        for i in 0..self.states.len() {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            if self.terminal(i) && !allowed(&self.states[i]) {
+                return Verdict::Violated(self.path(i));
+            }
+        }
+        Verdict::Verified
+    }
+
+    /// CTL `AG EF p`. A violation is a shortest path to a state with no route to `p`.
+    pub fn always_reachable(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        let n = self.states.len();
+        let mut reverse: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for _ in 0..n {
+            reverse.push(Vec::new());
+        }
+        let mut marked = vec![false; n];
+        let mut work = Vec::new();
+        for i in 0..n {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            if p(&self.states[i]) {
+                marked[i] = true;
+                work.push(i);
+            }
+            for e in &self.out[i] {
+                reverse[e.to].push(i);
+            }
+        }
+        while let Some(i) = work.pop() {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            for &pred in &reverse[i] {
+                if !marked[pred] {
+                    marked[pred] = true;
+                    work.push(pred);
+                }
+            }
+        }
+        for i in 0..n {
+            if !marked[i] {
+                return Verdict::Violated(self.path(i));
+            }
+        }
+        Verdict::Verified
+    }
+
+    /// Every path reaches `p`, without fairness. Searches for a cycle that avoids `p`.
+    pub fn eventually(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        const NEW: usize = usize::MAX;
+        const DONE: usize = usize::MAX - 1;
+        // An active state holds its depth in the stack.
+        let mut color = Vec::with_capacity(self.states.len());
+        for s in &self.states {
+            color.push(if p(s) { DONE } else { NEW });
+        }
+        for &start in &self.roots {
+            if color[start] != NEW {
+                continue;
+            }
+            let mut stack: Vec<Hop> = vec![(start, 0)];
+            color[start] = 0;
+            while !stack.is_empty() {
+                if let Err(r) = self.limits.poll() {
+                    return Verdict::Inconclusive(r);
+                }
+                let top = stack.len() - 1;
+                let (v, k) = stack[top];
+                if k == self.out[v].len() {
+                    color[v] = DONE;
+                    stack.pop();
+                    continue;
+                }
+                let w = self.out[v][k].to;
+                stack[top].1 += 1;
+                let c = color[w];
+                if c == DONE {
+                    continue;
+                }
+                if c == NEW {
+                    color[w] = stack.len();
+                    stack.push((w, 0));
+                    continue;
+                }
+                let mut prefix = Vec::new();
+                let mut cycle = Vec::new();
+                for i in 0..stack.len() {
+                    let (s, next) = stack[i];
+                    if i < c {
+                        prefix.push((s, next - 1));
+                    } else {
+                        cycle.push((s, next - 1));
+                    }
+                }
+                return Verdict::Violated(Trace { start, prefix, cycle });
+            }
+        }
+        match self.limits.poll() {
+            Ok(()) => Verdict::Verified,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+}

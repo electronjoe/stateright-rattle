@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+//! Exact, deterministic exploration of finite models, and temporal checks on the complete graph.
+//! See `docs/semantics.md`.
+
+mod basic;
+mod replay;
+
+use crate::Model;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub use basic::{Hop, Trace, Verdict};
+
+/// Which states admit implicit stuttering?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Only dead ends, which repeat forever.
+    Terminal,
+    /// Every state, as in TLA+'s `[Next]_vars`.
+    Tlc,
+}
+
+/// Why a question has no answer. An interrupted run never counts as a complete graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Depth,
+    States,
+    Edges,
+    Memory,
+    Timeout,
+    Cancelled,
+    Boundary,
+    Product,
+    Unsupported(String),
+    Invalid(String),
+    Internal(String),
+    NoFairBehavior,
+}
+
+/// Inclusive limits. `bytes` is a logical storage budget that excludes heap payloads.
+#[derive(Clone)]
+pub struct Limits {
+    pub depth: Option<usize>,
+    pub states: Option<usize>,
+    pub edges: Option<usize>,
+    pub bytes: Option<usize>,
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub product_nodes: Option<usize>,
+    pub product_edges: Option<usize>,
+}
+
+impl Limits {
+    pub fn none() -> Self {
+        Limits {
+            depth: None,
+            states: None,
+            edges: None,
+            bytes: None,
+            deadline: None,
+            cancel: None,
+            product_nodes: None,
+            product_edges: None,
+        }
+    }
+
+    pub(crate) fn poll(&self) -> Result<(), Reason> {
+        if let Some(c) = &self.cancel {
+            if c.load(Ordering::Relaxed) {
+                return Err(Reason::Cancelled);
+            }
+        }
+        if let Some(t) = self.deadline {
+            if Instant::now() >= t {
+                return Err(Reason::Timeout);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits::none()
+    }
+}
+
+pub(crate) fn over(limit: Option<usize>, n: usize) -> bool {
+    match limit {
+        Some(l) => n >= l,
+        None => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub states: usize,
+    pub edges: usize,
+    pub depth: usize,
+    pub logical_bytes: usize,
+}
+
+/// `index` is the position in the unfiltered action list. It and `action` are `None` only for a
+/// stutter that the completion mode added.
+pub struct Edge<A> {
+    pub to: usize,
+    pub index: Option<usize>,
+    pub action: Option<A>,
+}
+
+/// The closed reachable graph. States are numbered in breadth-first order.
+pub struct Graph<'a, M: Model> {
+    pub(crate) model: &'a M,
+    pub(crate) mode: Mode,
+    pub(crate) states: Vec<M::State>,
+    pub(crate) roots: Vec<usize>,
+    pub(crate) out: Vec<Vec<Edge<M::Action>>>,
+    pub(crate) parent: Vec<Option<Hop>>,
+    pub(crate) stats: Stats,
+    pub(crate) limits: Limits,
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    pub fn states(&self) -> &[M::State] {
+        self.states.as_slice()
+    }
+
+    pub fn initial(&self) -> &[usize] {
+        self.roots.as_slice()
+    }
+
+    pub fn edges(&self, id: usize) -> &[Edge<M::Action>] {
+        self.out[id].as_slice()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Whether the state has no real transition.
+    pub fn terminal(&self, id: usize) -> bool {
+        for e in &self.out[id] {
+            if e.action.is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn charge(&mut self, n: usize) -> Result<(), Reason> {
+        self.stats.logical_bytes = match self.stats.logical_bytes.checked_add(n) {
+            Some(b) => b,
+            None => return Err(Reason::Memory),
+        };
+        match self.limits.bytes {
+            Some(b) if self.stats.logical_bytes > b => Err(Reason::Memory),
+            _ => Ok(()),
+        }
+    }
+
+    fn edge(&mut self, s: usize, e: Edge<M::Action>) -> Result<(), Reason> {
+        if over(self.limits.edges, self.stats.edges) {
+            return Err(Reason::Edges);
+        }
+        self.charge(std::mem::size_of::<Edge<M::Action>>())?;
+        self.out[s].push(e);
+        self.stats.edges += 1;
+        Ok(())
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M>
+where
+    M::State: Clone + Hash + Eq,
+    M::Action: Clone,
+{
+    /// Explores every reachable state. A boundary, a limit or an empty initial set is an error, so
+    /// a graph is always complete.
+    pub fn explore(model: &'a M, mode: Mode, limits: Limits) -> Result<Self, Reason> {
+        let mut g = Graph {
+            model,
+            mode,
+            limits,
+            states: Vec::new(),
+            roots: Vec::new(),
+            out: Vec::new(),
+            parent: Vec::new(),
+            stats: Stats { states: 0, edges: 0, depth: 0, logical_bytes: 0 },
+        };
+        let mut ids: HashMap<M::State, usize> = HashMap::new();
+        g.limits.poll()?;
+        for s in model.init_states() {
+            let i = g.intern(&mut ids, s, None, 0)?;
+            if g.roots.len() <= i {
+                g.roots.push(i);
+            }
+        }
+        if g.roots.is_empty() {
+            return Err(Reason::Invalid("empty initial set".to_string()));
+        }
+        let mut depth = 0;
+        let mut end = g.states.len();
+        let mut i = 0;
+        let mut actions = Vec::new();
+        while i < g.states.len() {
+            if i == end {
+                depth += 1;
+                end = g.states.len();
+            }
+            g.limits.poll()?;
+            let state = g.states[i].clone();
+            model.actions(&state, &mut actions);
+            let mut index = 0;
+            for a in actions.drain(..) {
+                if let Some(t) = model.next_state(&state, a.clone()) {
+                    let slot = g.out[i].len();
+                    let to = g.intern(&mut ids, t, Some((i, slot)), depth + 1)?;
+                    g.edge(i, Edge { to, index: Some(index), action: Some(a) })?;
+                }
+                index += 1;
+            }
+            if mode == Mode::Tlc || g.out[i].is_empty() {
+                g.edge(i, Edge { to: i, index: None, action: None })?;
+            }
+            i += 1;
+        }
+        g.limits.poll()?;
+        Ok(g)
+    }
+
+    fn intern(
+        &mut self,
+        ids: &mut HashMap<M::State, usize>,
+        s: M::State,
+        parent: Option<Hop>,
+        depth: usize,
+    ) -> Result<usize, Reason> {
+        if !self.model.within_boundary(&s) {
+            return Err(Reason::Boundary);
+        }
+        if let Some(id) = ids.get(&s) {
+            return Ok(*id);
+        }
+        let id = self.states.len();
+        if let Some(n) = self.limits.depth {
+            if depth > n {
+                return Err(Reason::Depth);
+            }
+        }
+        if over(self.limits.states, id) || id >= u32::MAX as usize - 1 {
+            return Err(Reason::States);
+        }
+        self.charge(std::mem::size_of::<(M::State, Vec<Edge<M::Action>>, Option<Hop>)>())?;
+        ids.insert(s.clone(), id);
+        self.states.push(s);
+        self.out.push(Vec::new());
+        self.parent.push(parent);
+        self.stats.states += 1;
+        if depth > self.stats.depth {
+            self.stats.depth = depth;
+        }
+        Ok(id)
+    }
+}

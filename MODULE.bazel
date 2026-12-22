@@ -1,0 +1,9 @@
+"""Stateright in Rattle. Run tools/setup.sh first: it puts Rattle's sources and compiler in .toolchain/."""
+
+module(name = "stateright_rattle")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = ".toolchain/rattle/rattle",
+)

@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+//! The TL backend: explores a client's graph through a [`Peer`] and answers its queries. The engine
+//! executable and the in-process client library share it.
+
+use sr_json::Value;
+use sr_protocol::{Action, Kind, Peer, Request, Row, Schema, VERSION, hop, inconclusive};
+use stateright::Model;
+use stateright::temporal::{Graph, Hop, Limits, Mode, Reason, Trace, Verdict};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+pub const BACKEND: &str = "stateright-tl";
+
+/// The client's model. `Model::actions` can't fail, so the first failure is kept in `error`, and
+/// every later row is refused until `run` sees it. A failed row must never look like a dead end.
+struct Remote<P: Peer> {
+    peer: RefCell<P>,
+    schema: Schema,
+    initial: Vec<usize>,
+    labels: RefCell<HashMap<usize, Vec<usize>>>,
+    explored: Cell<bool>,
+    error: RefCell<Option<String>>,
+}
+
+impl<P: Peer> Remote<P> {
+    fn expand(&self, id: usize) -> Result<Row, String> {
+        let row = self.peer.borrow_mut().row(id)?;
+        self.schema.check(&row)?;
+        let mut labels = self.labels.borrow_mut();
+        if let Some(old) = labels.get(&id) {
+            if *old != row.truth {
+                return Err("state labels changed during replay".to_string());
+            }
+        } else if self.explored.get() {
+            return Err("unknown state during replay".to_string());
+        } else {
+            labels.insert(id, row.truth.clone());
+        }
+        Ok(row)
+    }
+
+    fn failed(&self) -> bool {
+        self.error.borrow().is_some()
+    }
+
+    fn result<T>(&self, v: T) -> Result<T, String> {
+        match &*self.error.borrow() {
+            Some(e) => Err(e.clone()),
+            None => Ok(v),
+        }
+    }
+
+    fn holds(&self, state: usize, atom: usize) -> bool {
+        match self.labels.borrow().get(&state) {
+            Some(truth) => truth.contains(&atom),
+            None => false,
+        }
+    }
+}
+
+impl<P: Peer> Model for Remote<P> {
+    type State = usize;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<usize> {
+        self.initial.clone()
+    }
+
+    fn actions(&self, id: &usize, out: &mut Vec<Action>) {
+        if self.failed() {
+            return;
+        }
+        match self.expand(*id) {
+            Ok(row) => {
+                for a in row.actions {
+                    out.push(a);
+                }
+            }
+            Err(e) => {
+                *self.error.borrow_mut() = Some(format!("expanding client state {}: {}", id, e));
+            }
+        }
+    }
+
+    fn next_state(&self, _: &usize, a: Action) -> Option<usize> {
+        Some(a.to)
+    }
+
+    /// Stops an exploration whose client failed.
+    fn within_boundary(&self, _: &usize) -> bool {
+        !self.failed()
+    }
+}
+
+fn hops<P: Peer>(g: &Graph<Remote<P>>, path: &[Hop]) -> Value {
+    let mut out = Vec::new();
+    for &(i, k) in path {
+        let e = &g.edges(i)[k];
+        let slot = match e.index {
+            Some(n) => n as i64,
+            None => -1,
+        };
+        let name = match &e.action {
+            Some(a) => a.name.as_str(),
+            None => "",
+        };
+        out.push(hop(slot, name, g.states()[e.to]));
+    }
+    Value::List(out)
+}
+
+fn trace<P: Peer>(g: &Graph<Remote<P>>, t: &Trace) -> Result<Value, String> {
+    if !g.replay(t) {
+        return Err("Client transition replay failed".to_string());
+    }
+    Ok(Value::object(vec![
+        ("start", Value::number(g.states()[t.start])),
+        ("prefix", hops(g, &t.prefix)),
+        ("cycle", hops(g, &t.cycle)),
+    ]))
+}
+
+fn undecided(r: &Reason) -> Value {
+    inconclusive(&format!("{:?}", r))
+}
+
+/// Answers a validated request.
+pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
+    let limits = Limits {
+        states: request.limits.states,
+        edges: request.limits.edges,
+        depth: request.limits.depth,
+        product_nodes: request.limits.product_nodes,
+        product_edges: request.limits.product_edges,
+        ..Limits::none()
+    };
+    let model = Remote {
+        peer: RefCell::new(peer),
+        schema: Schema::new(&request.nodes),
+        initial: request.initial.clone(),
+        labels: RefCell::new(HashMap::new()),
+        explored: Cell::new(false),
+        error: RefCell::new(None),
+    };
+    let mode = if request.tlc { Mode::Tlc } else { Mode::Terminal };
+    let explored = Graph::explore(&model, mode, limits);
+    model.result(())?;
+    let g = match explored {
+        Ok(g) => g,
+        Err(r) => {
+            let mut results = Vec::new();
+            for _ in &request.queries {
+                results.push(undecided(&r));
+            }
+            return Ok(report(None, results));
+        }
+    };
+    model.explored.set(true);
+    let mut results = Vec::new();
+    for q in &request.queries {
+        let p = |s: &usize| model.holds(*s, q.root);
+        let verdict = match q.kind {
+            Kind::Invariant => g.invariant(p),
+            Kind::Reach => g.reach(p),
+            Kind::Recover => g.always_reachable(p),
+            Kind::Ltl | Kind::CtlStar => Verdict::Inconclusive(Reason::Unsupported("not ported yet".to_string())),
+        };
+        let mut fields = Vec::new();
+        match verdict {
+            Verdict::Verified => fields.push(("verdict", Value::text("Verified"))),
+            Verdict::Unreachable => fields.push(("verdict", Value::text("Unreachable"))),
+            Verdict::Witness(t) => {
+                fields.push(("verdict", Value::text("Witness")));
+                fields.push(("trace", trace(&g, &t)?));
+            }
+            Verdict::Violated(t) => {
+                fields.push(("verdict", Value::text("Violated")));
+                fields.push(("trace", trace(&g, &t)?));
+            }
+            Verdict::Inconclusive(r) => {
+                results.push(undecided(&r));
+                continue;
+            }
+        }
+        results.push(Value::object(fields));
+    }
+    model.result(())?;
+    let stats = g.stats();
+    let complete = Value::object(vec![
+        ("states", Value::number(stats.states)),
+        ("edges", Value::number(stats.edges)),
+        ("depth", Value::number(stats.depth)),
+        ("logical_bytes", Value::number(stats.logical_bytes)),
+    ]);
+    Ok(report(Some(complete), results))
+}
+
+fn report(complete: Option<Value>, results: Vec<Value>) -> Value {
+    let mut fields = vec![("version", Value::text(VERSION)), ("backend", Value::text(BACKEND))];
+    if let Some(c) = complete {
+        fields.push(("complete", c));
+    }
+    fields.push(("results", Value::List(results)));
+    Value::object(fields)
+}

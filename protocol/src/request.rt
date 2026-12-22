@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+use crate::Row;
+
+/// Operators of the formula table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    State,
+    Step,
+    Not,
+    Next,
+    Always,
+    Eventually,
+    Exists,
+    Forall,
+    And,
+    Or,
+    Implies,
+    Until,
+    WeakUntil,
+    Release,
+    LeadsTo,
+}
+
+impl Op {
+    pub fn parse(name: &str) -> Option<Op> {
+        Some(match name {
+            "state" => Op::State,
+            "step" => Op::Step,
+            "not" => Op::Not,
+            "next" => Op::Next,
+            "always" => Op::Always,
+            "eventually" => Op::Eventually,
+            "exists" => Op::Exists,
+            "forall" => Op::Forall,
+            "and" => Op::And,
+            "or" => Op::Or,
+            "implies" => Op::Implies,
+            "until" => Op::Until,
+            "weak_until" => Op::WeakUntil,
+            "release" => Op::Release,
+            "leads_to" => Op::LeadsTo,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::State => "state",
+            Op::Step => "step",
+            Op::Not => "not",
+            Op::Next => "next",
+            Op::Always => "always",
+            Op::Eventually => "eventually",
+            Op::Exists => "exists",
+            Op::Forall => "forall",
+            Op::And => "and",
+            Op::Or => "or",
+            Op::Implies => "implies",
+            Op::Until => "until",
+            Op::WeakUntil => "weak_until",
+            Op::Release => "release",
+            Op::LeadsTo => "leads_to",
+        }
+    }
+
+    pub fn operands(self) -> usize {
+        match self {
+            Op::State | Op::Step => 0,
+            Op::Not | Op::Next | Op::Always | Op::Eventually | Op::Exists | Op::Forall => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// A row of the formula table. Operands are indices of earlier rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub op: Op,
+    pub name: String,
+    pub left: usize,
+    pub right: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Invariant,
+    Reach,
+    Recover,
+    Ltl,
+    CtlStar,
+}
+
+impl Kind {
+    pub fn parse(name: &str) -> Option<Kind> {
+        Some(match name {
+            "invariant" => Kind::Invariant,
+            "reach" => Kind::Reach,
+            "recover" => Kind::Recover,
+            "ltl" => Kind::Ltl,
+            "ctlstar" => Kind::CtlStar,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Invariant => "invariant",
+            Kind::Reach => "reach",
+            Kind::Recover => "recover",
+            Kind::Ltl => "ltl",
+            Kind::CtlStar => "ctlstar",
+        }
+    }
+}
+
+/// Weak or strong fairness of the steps that satisfy the step atom `id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assumption {
+    pub id: usize,
+    pub strong: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub kind: Kind,
+    pub root: usize,
+    pub fair: Vec<Assumption>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub states: Option<usize>,
+    pub edges: Option<usize>,
+    pub depth: Option<usize>,
+    pub product_nodes: Option<usize>,
+    pub product_edges: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Stutter at every state (`Tlc`) and not only at dead ends (`Terminal`).
+    pub tlc: bool,
+    pub limits: Budget,
+    pub initial: Vec<usize>,
+    pub nodes: Vec<Node>,
+    pub queries: Vec<Query>,
+}
+
+impl Request {
+    /// The checks that both engines make before they use the table.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.queries.is_empty() || self.initial.is_empty() {
+            return Err("expected stateright/1, initial states and queries".to_string());
+        }
+        let mut count = 0;
+        for &id in &self.initial {
+            if id > count {
+                return Err("non-dense initial IDs".to_string());
+            }
+            if id == count {
+                count += 1;
+            }
+        }
+        // Which languages each row belongs to: LTL, a CTL* path formula and a CTL* state formula.
+        let mut linear: Vec<bool> = Vec::new();
+        let mut path: Vec<bool> = Vec::new();
+        let mut state: Vec<bool> = Vec::new();
+        for i in 0..self.nodes.len() {
+            let n = &self.nodes[i];
+            let arity = n.op.operands();
+            if (arity == 0 && n.name.is_empty())
+                || (arity >= 1 && n.left >= i)
+                || (arity == 2 && n.right >= i)
+            {
+                return Err(format!("bad operator or operands at node {}", i));
+            }
+            let (a, b) = (n.left, n.right);
+            let (l, p, s) = match n.op {
+                Op::State => (true, true, true),
+                Op::Step => (true, false, false),
+                Op::Exists | Op::Forall => (false, path[a], path[a]),
+                Op::Not => (linear[a], path[a], state[a]),
+                Op::Next | Op::Always | Op::Eventually => (linear[a], path[a], false),
+                Op::And | Op::Or | Op::Implies => {
+                    (linear[a] && linear[b], path[a] && path[b], state[a] && state[b])
+                }
+                Op::Until | Op::WeakUntil | Op::Release | Op::LeadsTo => {
+                    (linear[a] && linear[b], path[a] && path[b], false)
+                }
+            };
+            linear.push(l);
+            path.push(p);
+            state.push(s);
+        }
+        for q in &self.queries {
+            if q.root >= self.nodes.len() {
+                return Err("invalid query root".to_string());
+            }
+            match q.kind {
+                Kind::Ltl => {
+                    if !linear[q.root] {
+                        return Err("path quantifier inside LTL".to_string());
+                    }
+                }
+                Kind::CtlStar => {
+                    if !state[q.root] || !q.fair.is_empty() {
+                        return Err(
+                            "CTL* requires a state formula without step atoms or fairness".to_string()
+                        );
+                    }
+                }
+                _ => {
+                    if self.nodes[q.root].op != Op::State || !q.fair.is_empty() {
+                        return Err("direct queries require a state atom without fairness".to_string());
+                    }
+                }
+            }
+            for f in &q.fair {
+                if f.id >= self.nodes.len() || self.nodes[f.id].op != Op::Step {
+                    return Err("fairness requires a step atom".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which rows of the formula table are atoms, to check what a client says about them.
+pub struct Schema {
+    ops: Vec<Op>,
+}
+
+impl Schema {
+    pub fn new(nodes: &[Node]) -> Schema {
+        let mut ops = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            ops.push(n.op);
+        }
+        Schema { ops }
+    }
+
+    /// A step atom on a state, or the reverse, could silently change a verdict.
+    pub fn check(&self, row: &Row) -> Result<(), String> {
+        for a in &row.actions {
+            if a.name.is_empty() {
+                return Err("empty action reserved for synthetic stutters".to_string());
+            }
+        }
+        let mut ok = self.all(&row.truth, Op::State);
+        for a in &row.actions {
+            ok = ok && self.all(&a.truth, Op::Step);
+        }
+        if ok { Ok(()) } else { Err("invalid proposition ID or kind".to_string()) }
+    }
+
+    fn all(&self, truth: &[usize], op: Op) -> bool {
+        for &i in truth {
+            if i >= self.ops.len() || self.ops[i] != op {
+                return false;
+            }
+        }
+        true
+    }
+}

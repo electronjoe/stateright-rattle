@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "sr_engine",
+    deps = [
+        "//json:sr_json",
+        "//protocol:sr_protocol",
+        "//stateright",
+        "@rattle//library/std",
+    ],
+)

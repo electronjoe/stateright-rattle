@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "stateright_engine",
+    deps = [
+        "//backend:sr_engine",
+        "//json:sr_json",
+        "//protocol:sr_protocol",
+        "@rattle//library/std",
+    ],
+)

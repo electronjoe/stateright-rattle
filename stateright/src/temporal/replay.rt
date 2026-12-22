@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+use super::{Graph, Hop, Mode, Trace};
+use crate::Model;
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Whether the trace starts at a root, follows edges of the graph and closes its cycle.
+    pub fn connected(&self, t: &Trace) -> bool {
+        if !self.roots.contains(&t.start) {
+            return false;
+        }
+        match self.walk(t.start, &t.prefix) {
+            None => false,
+            Some(entry) => self.walk(entry, &t.cycle) == Some(entry),
+        }
+    }
+
+    fn walk(&self, from: usize, hops: &[Hop]) -> Option<usize> {
+        let mut i = from;
+        for &(s, k) in hops {
+            if i != s || k >= self.out[s].len() {
+                return None;
+            }
+            i = self.out[s][k].to;
+        }
+        Some(i)
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M>
+where
+    M::State: PartialEq,
+    M::Action: Clone + PartialEq,
+{
+    /// Runs the trace again on the model itself, including the claim that a dead end is one.
+    pub fn replay(&self, t: &Trace) -> bool {
+        if !self.connected(t) {
+            return false;
+        }
+        let mut starts = false;
+        for s in self.model.init_states() {
+            if s == self.states[t.start] {
+                starts = true;
+            }
+        }
+        starts && self.replays(&t.prefix) && self.replays(&t.cycle)
+    }
+
+    fn replays(&self, hops: &[Hop]) -> bool {
+        for &(s, k) in hops {
+            let state = &self.states[s];
+            let e = &self.out[s][k];
+            let mut actions = Vec::new();
+            self.model.actions(state, &mut actions);
+            match (e.index, &e.action) {
+                (Some(i), Some(a)) => {
+                    if i >= actions.len() || actions[i] != *a {
+                        return false;
+                    }
+                    match self.model.next_state(state, actions[i].clone()) {
+                        Some(to) if to == self.states[e.to] => (),
+                        _ => return false,
+                    }
+                }
+                _ => {
+                    if e.to != s {
+                        return false;
+                    }
+                    if self.mode == Mode::Terminal {
+                        for a in actions {
+                            if self.model.next_state(state, a).is_some() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}

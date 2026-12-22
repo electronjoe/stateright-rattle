@@ -1,0 +1,273 @@
+#![dialect(Rust)]
+use crate::Value;
+
+const MAX_DEPTH: usize = 128;
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+/// Reads one JSON value that takes up the whole text, apart from white space.
+pub fn parse(text: &str) -> Result<Value, String> {
+    let mut r = Reader { bytes: text.as_bytes(), at: 0 };
+    r.space();
+    let v = r.value(0)?;
+    r.space();
+    if r.at < r.bytes.len() {
+        return Err(r.fail("trailing characters"));
+    }
+    Ok(v)
+}
+
+impl<'a> Reader<'a> {
+    fn fail(&self, what: &str) -> String {
+        format!("{} at byte {}", what, self.at)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.at < self.bytes.len() { Some(self.bytes[self.at]) } else { None }
+    }
+
+    fn space(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn word(&mut self, word: &[u8], v: Value) -> Result<Value, String> {
+        for &b in word {
+            if self.peek() != Some(b) {
+                return Err(self.fail("unknown literal"));
+            }
+            self.at += 1;
+        }
+        Ok(v)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth >= MAX_DEPTH {
+            return Err(self.fail("recursion limit exceeded"));
+        }
+        match self.peek() {
+            None => Err(self.fail("unexpected end of input")),
+            Some(b'n') => self.word(b"null", Value::Null),
+            Some(b't') => self.word(b"true", Value::Bool(true)),
+            Some(b'f') => self.word(b"false", Value::Bool(false)),
+            Some(b'"') => Ok(Value::Text(self.string()?)),
+            Some(b'[') => self.list(depth),
+            Some(b'{') => self.object(depth),
+            Some(b) if b == b'-' || (b >= b'0' && b <= b'9') => self.number(),
+            Some(_) => Err(self.fail("expected a value")),
+        }
+    }
+
+    fn list(&mut self, depth: usize) -> Result<Value, String> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.space();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(Value::List(items));
+        }
+        loop {
+            self.space();
+            items.push(self.value(depth + 1)?);
+            self.space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(Value::List(items));
+                }
+                _ => return Err(self.fail("expected `,` or `]`")),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Value, String> {
+        self.at += 1;
+        let mut fields = Vec::new();
+        self.space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(Value::Object(fields));
+        }
+        loop {
+            self.space();
+            if self.peek() != Some(b'"') {
+                return Err(self.fail("expected a field name"));
+            }
+            let name = self.string()?;
+            self.space();
+            if self.peek() != Some(b':') {
+                return Err(self.fail("expected `:`"));
+            }
+            self.at += 1;
+            self.space();
+            let v = self.value(depth + 1)?;
+            fields.push((name, v));
+            self.space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(Value::Object(fields));
+                }
+                _ => return Err(self.fail("expected `,` or `}`")),
+            }
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.at;
+        while let Some(b) = self.peek() {
+            if b >= b'0' && b <= b'9' {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        self.at - start
+    }
+
+    fn number(&mut self) -> Result<Value, String> {
+        let start = self.at;
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.at += 1;
+        }
+        let first = self.peek();
+        let whole = self.digits();
+        if whole == 0 || (whole > 1 && first == Some(b'0')) {
+            return Err(self.fail("invalid number"));
+        }
+        let end = self.at;
+        let mut integer = true;
+        if self.peek() == Some(b'.') {
+            integer = false;
+            self.at += 1;
+            if self.digits() == 0 {
+                return Err(self.fail("invalid number"));
+            }
+        }
+        if self.peek() == Some(b'e') || self.peek() == Some(b'E') {
+            integer = false;
+            self.at += 1;
+            if self.peek() == Some(b'+') || self.peek() == Some(b'-') {
+                self.at += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.fail("invalid number"));
+            }
+        }
+        if integer {
+            let mut n: Option<u64> = Some(0);
+            let from = if negative { start + 1 } else { start };
+            for i in from..end {
+                let d = (self.bytes[i] - b'0') as u64;
+                n = match n {
+                    Some(m) => match m.checked_mul(10) {
+                        Some(k) => k.checked_add(d),
+                        None => None,
+                    },
+                    None => None,
+                };
+            }
+            if let Some(m) = n {
+                if !negative {
+                    return Ok(Value::Uint(m));
+                }
+                // "-0" is a float to serde_json, so it isn't an integer here either.
+                if m > 0 && m <= 1u64 << 63 {
+                    return Ok(Value::Int((0u64.wrapping_sub(m)) as i64));
+                }
+            }
+        }
+        let mut raw = String::new();
+        for i in start..self.at {
+            raw.push(self.bytes[i] as char);
+        }
+        Ok(Value::Other(raw))
+    }
+
+    fn hex(&mut self) -> Result<u32, String> {
+        let mut n = 0u32;
+        for _ in 0..4 {
+            let d = match self.peek() {
+                Some(b) if b >= b'0' && b <= b'9' => b - b'0',
+                Some(b) if b >= b'a' && b <= b'f' => b - b'a' + 10,
+                Some(b) if b >= b'A' && b <= b'F' => b - b'A' + 10,
+                _ => return Err(self.fail("invalid escape")),
+            };
+            n = n * 16 + d as u32;
+            self.at += 1;
+        }
+        Ok(n)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.at += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(b) = self.peek() else {
+                return Err(self.fail("unterminated string"));
+            };
+            self.at += 1;
+            if b == b'"' {
+                break;
+            }
+            if b < 0x20 {
+                return Err(self.fail("control character in a string"));
+            }
+            if b != b'\\' {
+                out.push(b);
+                continue;
+            }
+            let Some(e) = self.peek() else {
+                return Err(self.fail("unterminated string"));
+            };
+            self.at += 1;
+            match e {
+                b'"' | b'\\' | b'/' => out.push(e),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    let mut c = self.hex()?;
+                    if c >= 0xD800 && c < 0xDC00 {
+                        if self.peek() != Some(b'\\') {
+                            return Err(self.fail("lone surrogate"));
+                        }
+                        self.at += 1;
+                        if self.peek() != Some(b'u') {
+                            return Err(self.fail("lone surrogate"));
+                        }
+                        self.at += 1;
+                        let low = self.hex()?;
+                        if low < 0xDC00 || low >= 0xE000 {
+                            return Err(self.fail("lone surrogate"));
+                        }
+                        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                    }
+                    match char::from_u32(c) {
+                        Some(ch) => {
+                            let mut one = String::new();
+                            one.push(ch);
+                            out.extend_from_slice(one.as_bytes());
+                        }
+                        None => return Err(self.fail("lone surrogate")),
+                    }
+                }
+                _ => return Err(self.fail("invalid escape")),
+            }
+        }
+        String::from_utf8(out).map_err(|_| "invalid UTF-8".to_string())
+    }
+}

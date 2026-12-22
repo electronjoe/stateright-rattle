@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+//! A small JSON reader and writer, strict in the same places as `serde_json`: it refuses trailing
+//! input, control characters in strings, lone surrogates, leading zeros and nesting beyond 128.
+
+mod parse;
+mod write;
+
+pub use parse::parse;
+
+/// Integers keep their exact value. Any other number keeps its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// A nonnegative integer.
+    Uint(u64),
+    /// A negative integer.
+    Int(i64),
+    /// A number with a fraction or an exponent, or one that fits neither type above.
+    Other(String),
+    Text(String),
+    List(Vec<Value>),
+    /// Fields in source order. `get` finds the last field of a name, as `serde_json` keeps it.
+    Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(fields) => {
+                let mut i = fields.len();
+                while i > 0 {
+                    i -= 1;
+                    if fields[i].0.as_str() == key {
+                        return Some(&fields[i].1);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Uint(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        self.as_u64().map(|n| n as usize)
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Uint(n) if *n <= i64::MAX as u64 => Some(*n as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// An object from its fields, in the order given.
+    pub fn object(fields: Vec<(&str, Value)>) -> Value {
+        let mut out = Vec::with_capacity(fields.len());
+        for (name, value) in fields {
+            out.push((name.to_string(), value));
+        }
+        Value::Object(out)
+    }
+
+    pub fn text(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+
+    pub fn number(n: usize) -> Value {
+        Value::Uint(n as u64)
+    }
+
+    pub fn signed(n: i64) -> Value {
+        if n < 0 { Value::Int(n) } else { Value::Uint(n as u64) }
+    }
+
+    /// One line of compact JSON, without a line feed.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        write::value(self, &mut out);
+        out
+    }
+}

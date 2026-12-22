@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+//! Explicit-state model checking for Rattle: a port of Stateright-TL.
+//!
+//! Implement [`Model`] and either explore it exactly with [`temporal::Graph`], or run one of the
+//! classic fingerprinting checkers.
+
+pub mod temporal;
+
+/// A nondeterministic transition system. Enumeration has to be finite, deterministic and stable,
+/// since replay asks for the same rows again.
+pub trait Model: Sized {
+    type State;
+    type Action;
+
+    fn init_states(&self) -> Vec<Self::State>;
+
+    /// Appends the actions that may be possible in `state`, in a stable order.
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>);
+
+    /// `None` means that the action is ignored in this state.
+    fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State>;
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        Vec::new()
+    }
+
+    /// Assumptions for `eventually` and `leads_to` properties.
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        Vec::new()
+    }
+
+    /// States outside the boundary aren't explored. An exact graph refuses such a model.
+    fn within_boundary(&self, _state: &Self::State) -> bool {
+        true
+    }
+
+    fn format_action(&self, _action: &Self::Action) -> String {
+        "action".to_string()
+    }
+}
+
+/// How a property is evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expectation {
+    /// The condition holds in every reachable state.
+    Always,
+    /// Every fair path from a trigger reaches the condition.
+    Eventually,
+    /// Some reachable state satisfies the condition.
+    Sometimes,
+    /// From every reachable state, some path leads to the condition (AG EF).
+    Reachable,
+}
+
+impl Expectation {
+    pub fn discovery_is_failure(&self) -> bool {
+        !matches!(self, Expectation::Sometimes)
+    }
+}
+
+/// A named predicate and how to evaluate it.
+pub struct Property<M: Model> {
+    pub expectation: Expectation,
+    pub name: &'static str,
+    pub condition: fn(&M, &M::State) -> bool,
+    /// Where an `Eventually` obligation starts, or the initial states if `None`.
+    pub trigger: Option<fn(&M, &M::State) -> bool>,
+}
+
+impl<M: Model> Property<M> {
+    pub fn always(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
+        Property { expectation: Expectation::Always, name, condition, trigger: None }
+    }
+
+    pub fn eventually(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
+        Property { expectation: Expectation::Eventually, name, condition, trigger: None }
+    }
+
+    /// Each state that satisfies `trigger` is followed by one that satisfies `condition`,
+    /// which may be the same state.
+    pub fn leads_to(
+        name: &'static str,
+        trigger: fn(&M, &M::State) -> bool,
+        condition: fn(&M, &M::State) -> bool,
+    ) -> Property<M> {
+        Property { expectation: Expectation::Eventually, name, condition, trigger: Some(trigger) }
+    }
+
+    pub fn always_reachable(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
+        Property { expectation: Expectation::Reachable, name, condition, trigger: None }
+    }
+
+    pub fn sometimes(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
+        Property { expectation: Expectation::Sometimes, name, condition, trigger: None }
+    }
+}
+
+impl<M: Model> Clone for Property<M> {
+    fn clone(&self) -> Self {
+        Property {
+            expectation: self.expectation,
+            name: self.name,
+            condition: self.condition,
+            trigger: self.trigger,
+        }
+    }
+}
+
+/// A fairness assumption about a class of actions. The class is enabled in a state if one of its
+/// actions leads to a state within the boundary.
+pub struct Fairness<M: Model> {
+    pub taken: fn(&M, &M::Action) -> bool,
+    pub strong: bool,
+}
+
+impl<M: Model> Fairness<M> {
+    /// If the class stays enabled, one of its actions is eventually taken.
+    pub fn weak(taken: fn(&M, &M::Action) -> bool) -> Self {
+        Fairness { taken, strong: false }
+    }
+
+    /// If the class is enabled infinitely often, its actions are taken infinitely often.
+    pub fn strong(taken: fn(&M, &M::Action) -> bool) -> Self {
+        Fairness { taken, strong: true }
+    }
+}
+
+impl<M: Model> Clone for Fairness<M> {
+    fn clone(&self) -> Self {
+        Fairness { taken: self.taken, strong: self.strong }
+    }
+}

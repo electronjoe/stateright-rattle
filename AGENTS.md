@@ -1,0 +1,22 @@
+# Working notes
+
+A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
+[Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0` to
+[Rattle](https://github.com/anthropics/rattle), written from scratch. x86-64 Linux only.
+
+## Commands
+
+- `tools/setup.sh` puts Rattle's sources and a pinned compiler in `.toolchain/`.
+- `tools/build.py [-O] [FOLDER..]` builds programs into `bin/` in under a second, without proofs.
+- `tools/prove.sh [TARGET..]` checks proofs. One run at a time, several GiB each. `--dev TARGET` is faster.
+
+## Rules
+
+- Source files are `.rt`. The proved kernel is plain Rattle. Everything else starts with
+  `#![dialect(Rust)]`, where overflow and bad indices panic, and a panic kills the process.
+- Bad input is an `Err`, never a panic. The engine must never turn a failed callback into a dead end.
+- Search code is untrusted. Verdicts that `kernel/` can check go through it before they are reported.
+- Never weaken a contract or a spec, or add `proved = False`, `unproved` or `axioms`, to get a pass
+  without recording it in `docs/proofs.md` with the reason.
+- `stateright/1` has to stay compatible with the unmodified 0.4.0 clients.
+- Keep credits: ported algorithms name their origin, and `NOTICE` lists licenses.
