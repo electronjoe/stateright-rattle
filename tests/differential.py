@@ -215,6 +215,8 @@ def check_lasso(request, rows, query, trace):
 def compare(engine, reference, request, rows, tally):
     ours, theirs = run(engine, request, rows), run(reference, request, rows)
     assert ours["backend"] == theirs["backend"] and ours["version"] == theirs["version"]
+    # The original has no proved checker to count for.
+    ours.get("complete", {}).pop("certified", None)
     assert ours.get("complete") == theirs.get("complete"), (ours.get("complete"), theirs.get("complete"))
     assert len(ours["results"]) == len(theirs["results"]) == len(request["queries"])
     for query, a, b in zip(request["queries"], ours["results"], theirs["results"]):
