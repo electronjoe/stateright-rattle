@@ -181,3 +181,7 @@ The most valuable first.
 8. **History checkers.** `semantics/` decides linearizability by search. A proved check of a serialization
    would certify positive answers: it is a permutation of the operations that respects the real-time order,
    and each result follows from the specification. Negative answers need a proof of the search itself.
+9. **Branching time.** No `ctlstar` verdict is certified yet. For CTL, a certificate is a set of states for each
+   subformula. E f until g needs a rank that some edge lowers, as in `recovers`, and A f until g one that every
+   edge lowers, as in `eventually`. The complement of each is checked in the same way. For CTL\*, each quantifier
+   becomes a linear question from every state, so it waits for item 1.
