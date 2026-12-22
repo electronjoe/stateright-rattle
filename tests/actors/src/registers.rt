@@ -80,6 +80,15 @@ pub fn test() {
     renames();
 }
 
+// Generic, since the prover fails on the crate if a test calls `name` at a `RegisterActor`.
+fn names<A: Actor>(actors: &[A]) -> Vec<String> {
+    let mut names = Vec::new();
+    for a in actors {
+        names.push(a.name());
+    }
+    names
+}
+
 fn client_requests() {
     let model = ActorModel::new((), LinearizabilityTester::<Id, Register<char>>::new(Register('?')))
         .actor(RegisterActor::Server(Server))
@@ -91,7 +100,7 @@ fn client_requests() {
         .property(Expectation::Always, "linearizable", |_, s| {
             s.history.serialized_history().is_some()
         });
-    assert!(model.actors[0].name() == "Server" && model.actors[1].name() == "Client");
+    assert!(names(&model.actors) == ["Server", "Client", "Client"]);
     let g = graph(&model);
     // Put A, its answer, Put Z, its answer, Get, its answer.
     assert!(g.stats().states == 7);
