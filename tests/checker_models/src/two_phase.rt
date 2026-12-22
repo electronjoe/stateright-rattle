@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+//! Two-phase commit, after "Consensus on Transaction Commit" by Jim Gray and Leslie Lamport. From
+//! Stateright's `2pc.rs`.
+
+use sr_checker::{Representative, Rewrite, RewritePlan};
+use std::collections::BTreeSet;
+use stateright::{Model, Property};
+
+/// `0` is the number of resource managers.
+#[derive(Clone)]
+pub struct TwoPhaseSys(pub usize);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TwoPhaseState {
+    rm_state: Vec<RmState>,
+    tm_state: TmState,
+    tm_prepared: Vec<bool>,
+    msgs: BTreeSet<Message>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Message {
+    Prepared(usize),
+    Commit,
+    Abort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RmState {
+    Working,
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TmState {
+    Init,
+    Committed,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    TmRcvPrepared(usize),
+    TmCommit,
+    TmAbort,
+    RmPrepare(usize),
+    RmChooseToAbort(usize),
+    RmRcvCommitMsg(usize),
+    RmRcvAbortMsg(usize),
+}
+
+impl TwoPhaseState {
+    fn all(&self, wanted: RmState) -> bool {
+        self.rm_state.iter().all(|s| *s == wanted)
+    }
+}
+
+impl Model for TwoPhaseSys {
+    type State = TwoPhaseState;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<TwoPhaseState> {
+        vec![TwoPhaseState {
+            rm_state: vec![RmState::Working; self.0],
+            tm_state: TmState::Init,
+            tm_prepared: vec![false; self.0],
+            msgs: BTreeSet::new(),
+        }]
+    }
+
+    fn actions(&self, state: &TwoPhaseState, actions: &mut Vec<Action>) {
+        let undecided = state.tm_state == TmState::Init;
+        if undecided && state.tm_prepared.iter().all(|p| *p) {
+            actions.push(Action::TmCommit);
+        }
+        if undecided {
+            actions.push(Action::TmAbort);
+        }
+        for rm in 0..self.0 {
+            if undecided && state.msgs.contains(&Message::Prepared(rm)) {
+                actions.push(Action::TmRcvPrepared(rm));
+            }
+            if state.rm_state[rm] == RmState::Working {
+                actions.push(Action::RmPrepare(rm));
+                actions.push(Action::RmChooseToAbort(rm));
+            }
+            if state.msgs.contains(&Message::Commit) {
+                actions.push(Action::RmRcvCommitMsg(rm));
+            }
+            if state.msgs.contains(&Message::Abort) {
+                actions.push(Action::RmRcvAbortMsg(rm));
+            }
+        }
+    }
+
+    fn next_state(&self, last: &TwoPhaseState, action: Action) -> Option<TwoPhaseState> {
+        let mut state = last.clone();
+        match action {
+            Action::TmRcvPrepared(rm) => state.tm_prepared[rm] = true,
+            Action::TmCommit => {
+                state.tm_state = TmState::Committed;
+                state.msgs.insert(Message::Commit);
+            }
+            Action::TmAbort => {
+                state.tm_state = TmState::Aborted;
+                state.msgs.insert(Message::Abort);
+            }
+            Action::RmPrepare(rm) => {
+                state.rm_state[rm] = RmState::Prepared;
+                state.msgs.insert(Message::Prepared(rm));
+            }
+            Action::RmChooseToAbort(rm) => state.rm_state[rm] = RmState::Aborted,
+            Action::RmRcvCommitMsg(rm) => state.rm_state[rm] = RmState::Committed,
+            Action::RmRcvAbortMsg(rm) => state.rm_state[rm] = RmState::Aborted,
+        }
+        Some(state)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::sometimes("abort agreement", |_, s| s.all(RmState::Aborted)),
+            Property::sometimes("commit agreement", |_, s| s.all(RmState::Committed)),
+            Property::always("consistent", |_, s| {
+                !(s.rm_state.contains(&RmState::Aborted) && s.rm_state.contains(&RmState::Committed))
+            }),
+        ]
+    }
+}
+
+impl Representative for TwoPhaseState {
+    fn representative(&self) -> Self {
+        let plan = RewritePlan::<usize, _>::from_values_to_sort(&self.rm_state);
+        let mut msgs = BTreeSet::new();
+        for m in &self.msgs {
+            msgs.insert(match m {
+                Message::Prepared(rm) => Message::Prepared(plan.rewrite(rm)),
+                other => *other,
+            });
+        }
+        TwoPhaseState {
+            rm_state: plan.reindex(&self.rm_state),
+            tm_state: self.tm_state,
+            tm_prepared: plan.reindex(&self.tm_prepared),
+            msgs,
+        }
+    }
+}
+
+impl<R> Rewrite<R> for RmState {
+    fn rewrite<S>(&self, _: &RewritePlan<R, S>) -> Self {
+        *self
+    }
+}

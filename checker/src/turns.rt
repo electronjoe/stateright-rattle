@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+
+use std::sync::{Condvar, Mutex};
+
+/// Two threads that run one at a time and hand over at fixed points, so that a check with one
+/// checker thread gives the same counts every time. The original lets its liveness thread race.
+pub(crate) struct Turns {
+    /// Whose turn it is, or `None` once either has ended.
+    whose: Mutex<Option<Side>>,
+    changed: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Search,
+    Liveness,
+}
+
+impl Turns {
+    /// The search has the first turn. If `on` is false, neither ever waits.
+    pub fn new(on: bool) -> Turns {
+        let first = if on { Some(Side::Search) } else { None };
+        Turns { whose: Mutex::new(first), changed: Condvar::new() }
+    }
+
+    pub fn wait(&self, me: Side) {
+        let mut whose = self.whose.lock().unwrap();
+        while whose.is_some() && *whose != Some(me) {
+            whose = self.changed.wait(whose).unwrap();
+        }
+    }
+
+    /// Lets the other side run, until it hands back or ends.
+    pub fn pass(&self, me: Side) {
+        let other = if me == Side::Search { Side::Liveness } else { Side::Search };
+        let mut whose = self.whose.lock().unwrap();
+        if whose.is_some() {
+            *whose = Some(other);
+            self.changed.notify_all();
+            drop(whose);
+            self.wait(me);
+        }
+    }
+
+    pub fn end(&self) {
+        *self.whose.lock().unwrap() = None;
+        self.changed.notify_all();
+    }
+}

@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+//! Shares work between threads. From Stateright's `job_market.rs`.
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+pub(crate) struct Market<Job> {
+    stall: Mutex<Stall<Job>>,
+    changed: Condvar,
+    threads: usize,
+}
+
+struct Stall<Job> {
+    open: bool,
+    waiting: usize,
+    batches: Vec<VecDeque<Job>>,
+}
+
+impl<Job> Market<Job> {
+    pub fn new(threads: usize, first: VecDeque<Job>) -> Market<Job> {
+        let stall = Stall { open: true, waiting: 0, batches: vec![first] };
+        Market { stall: Mutex::new(stall), changed: Condvar::new(), threads }
+    }
+
+    fn enter(&self) -> MutexGuard<'_, Stall<Job>> {
+        self.stall.lock().unwrap()
+    }
+
+    /// Waits for work. An empty batch means that there will be no more, since the market has closed
+    /// or every thread is waiting.
+    pub fn pop(&self) -> VecDeque<Job> {
+        let mut stall = self.enter();
+        while stall.open {
+            if let Some(jobs) = stall.batches.pop() {
+                if !jobs.is_empty() {
+                    return jobs;
+                }
+                continue;
+            }
+            stall.waiting += 1;
+            if stall.waiting == self.threads {
+                stall.open = false;
+                self.changed.notify_all();
+                break;
+            }
+            stall = self.changed.wait(stall).unwrap();
+            stall.waiting -= 1;
+        }
+        VecDeque::new()
+    }
+
+    /// Offers a share of `jobs` to each waiting thread. In a closed market the jobs are dropped.
+    pub fn share(&self, jobs: &mut VecDeque<Job>) {
+        let mut stall = self.enter();
+        if !stall.open {
+            jobs.clear();
+            return;
+        }
+        let pieces = 1 + stall.waiting.min(jobs.len());
+        let size = jobs.len() / pieces;
+        if size == 0 {
+            return;
+        }
+        for _ in 1..pieces {
+            let share = jobs.split_off(jobs.len() - size);
+            stall.batches.push(share);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Stops the threads that wait, and the others once they come back for work.
+    pub fn close(&self) {
+        let mut stall = self.enter();
+        stall.open = false;
+        stall.batches.clear();
+        self.changed.notify_all();
+    }
+}

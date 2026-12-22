@@ -1,0 +1,253 @@
+#![dialect(Rust)]
+//! What the threads of a check share, whichever strategy they follow.
+
+use crate::Path;
+use crate::bits::Bits;
+use crate::builder::Options;
+use crate::control::Control;
+use crate::table::{Place, Table};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use stateright::{Expectation, Model, Property};
+
+/// The indices of a path, and if it ends in a cycle, the position of the state it returns to.
+pub(crate) type Discovery = (Vec<usize>, Option<usize>);
+
+pub(crate) struct Shared<M: Model> {
+    pub model: M,
+    pub options: Options<M>,
+    pub properties: Vec<Property<M>>,
+    /// Counts generated states with repeats.
+    pub states: AtomicUsize,
+    pub depth: AtomicUsize,
+    pub table: Table,
+    pub control: Control,
+    found: Mutex<BTreeMap<&'static str, Discovery>>,
+    deadline: Option<Instant>,
+    /// Set once nobody holds the checker.
+    abandoned: AtomicBool,
+    running: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl<M: Model> Shared<M> {
+    pub fn new(model: M, options: Options<M>, threads: usize) -> Shared<M> {
+        // A timeout too long for the clock is no timeout.
+        let deadline = match options.timeout {
+            Some(t) => Instant::now().checked_add(t),
+            None => None,
+        };
+        Shared {
+            properties: model.properties(),
+            table: Table::new(options.threads),
+            model,
+            options,
+            states: AtomicUsize::new(0),
+            depth: AtomicUsize::new(0),
+            control: Control::new(),
+            found: Mutex::new(BTreeMap::new()),
+            deadline,
+            abandoned: AtomicBool::new(false),
+            running: Mutex::new(threads),
+            ended: Condvar::new(),
+        }
+    }
+
+    // ---- Discoveries
+
+    pub fn has(&self, name: &'static str) -> bool {
+        self.found.lock().unwrap().contains_key(name)
+    }
+
+    /// Keeps the first discovery of each property, which breadth-first search finds on a shortest path.
+    fn discover(&self, name: &'static str, path: impl FnOnce() -> Vec<usize>) {
+        if !self.has(name) {
+            let path = path();
+            self.found.lock().unwrap().entry(name).or_insert((path, None));
+        }
+    }
+
+    pub fn replace(&self, name: &'static str, discovery: Discovery) {
+        self.found.lock().unwrap().insert(name, discovery);
+    }
+
+    pub fn discoveries(&self) -> BTreeMap<&'static str, Discovery> {
+        self.found.lock().unwrap().clone()
+    }
+
+    /// Whether every property has a discovery.
+    pub fn complete(&self) -> bool {
+        self.found.lock().unwrap().len() == self.properties.len()
+    }
+
+    /// Checks a state against the `always` or `sometimes` property `p`. Returns whether there is
+    /// still something to look for.
+    pub fn check_state(&self, p: &Property<M>, state: &M::State, path: impl FnOnce() -> Vec<usize>) -> bool {
+        let holds = (p.condition)(&self.model, state);
+        if holds == (p.expectation == Expectation::Sometimes) {
+            self.discover(p.name, path);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The `eventually` properties without a trigger, which each path owes from its start. On-demand
+    /// search and simulation judge these properties by one path at a time.
+    pub fn owed_at_first(&self) -> Bits {
+        let mut owed = Bits::new();
+        for i in 0..self.properties.len() {
+            let p = &self.properties[i];
+            if p.expectation == Expectation::Eventually && p.trigger.is_none() {
+                owed.insert(i);
+            }
+        }
+        owed
+    }
+
+    /// Checks a state against every property and updates what its path owes. Returns whether there is
+    /// still something to look for.
+    pub fn check_on_path(&self, state: &M::State, owed: &mut Bits, path: impl Fn() -> Vec<usize>) -> bool {
+        let mut awaiting = false;
+        for i in 0..self.properties.len() {
+            let p = &self.properties[i];
+            match p.expectation {
+                Expectation::Always | Expectation::Sometimes => {
+                    awaiting |= self.check_state(p, state, || path());
+                }
+                // Only the exhaustive searches check these.
+                Expectation::Reachable => awaiting = true,
+                Expectation::Eventually => {
+                    if self.has(p.name) && !owed.contains(i) {
+                        continue;
+                    }
+                    // Even if the condition holds here, another path may fail.
+                    awaiting = true;
+                    if let Some(trigger) = p.trigger {
+                        if trigger(&self.model, state) {
+                            owed.insert(i);
+                        }
+                    }
+                    if (p.condition)(&self.model, state) {
+                        owed.remove(i);
+                    }
+                }
+            }
+        }
+        awaiting
+    }
+
+    // ---- Stopping
+
+    /// Whether to stop early, after `count` states.
+    pub fn enough(&self, count: usize) -> bool {
+        if let Some(target) = self.options.target_state_count {
+            if count >= target {
+                return true;
+            }
+        }
+        self.over() || self.options.finish_when.matches(&*self.found.lock().unwrap(), &self.properties)
+    }
+
+    /// Whether the time is up or nobody holds the checker.
+    pub fn over(&self) -> bool {
+        if self.abandoned.load(Ordering::Relaxed) {
+            return true;
+        }
+        match self.deadline {
+            Some(t) => Instant::now() >= t,
+            None => false,
+        }
+    }
+
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Relaxed);
+        self.control.stop();
+    }
+
+    fn end_thread(&self) {
+        *self.running.lock().unwrap() -= 1;
+        self.ended.notify_all();
+    }
+
+    pub fn has_ended(&self) -> bool {
+        *self.running.lock().unwrap() == 0
+    }
+
+    /// Waits for the last thread, but no longer than `limit`.
+    pub fn wait(&self, limit: Duration) {
+        let running = self.running.lock().unwrap();
+        let _ = self.ended.wait_timeout_while(running, limit, |n| *n > 0);
+    }
+
+    // ---- States
+
+    pub fn reach_depth(&self, depth: usize) {
+        self.depth.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    pub fn count_states(&self) -> usize {
+        self.states.load(Ordering::Relaxed)
+    }
+
+    /// Whether a state at `depth` is left alone.
+    pub fn too_deep(&self, depth: usize) -> bool {
+        match self.options.target_max_depth {
+            Some(d) => depth >= d,
+            None => false,
+        }
+    }
+
+    /// The initial states within the boundary, with their positions among those of the model. The
+    /// original numbers them after it has left out the others, so its paths can start wrongly.
+    pub fn inits(&self) -> Vec<(usize, M::State)> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        for s in self.model.init_states() {
+            if self.model.within_boundary(&s) {
+                out.push((index, s));
+            }
+            index += 1;
+        }
+        out
+    }
+}
+
+impl<M: Model> Shared<M>
+where
+    M::State: Clone,
+    M::Action: Clone,
+{
+    pub fn path(&self, indices: &[usize]) -> Path<M::State, M::Action> {
+        match Path::from_action_indices(&self.model, indices) {
+            Ok(path) => path,
+            Err(why) => panic!(
+                "a path that was found can't be rebuilt, since {}. Do `init_states`, `actions` or \
+                 `next_state` depend on something besides their arguments, such as a random number \
+                 or the order of a hash map?",
+                why
+            ),
+        }
+    }
+
+    pub fn visit(&self, place: Place) {
+        if let Some(visitor) = &self.options.visitor {
+            visitor(&self.model, self.path(&self.table.trail(place)));
+        }
+    }
+}
+
+/// Starts a thread that counts as running until `work` returns.
+pub(crate) fn start<M>(shared: &Arc<Shared<M>>, work: impl FnOnce(&Shared<M>) + Send + 'static) -> JoinHandle<()>
+where
+    M: Model + Send + Sync + 'static,
+{
+    let shared = Arc::clone(shared);
+    thread::spawn(move || {
+        work(&shared);
+        shared.end_thread();
+    })
+}

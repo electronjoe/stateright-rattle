@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "checker_basics",
+    deps = [
+        "//checker:sr_checker",
+        "//stateright",
+        "//tests/checker_models",
+        "@rattle//library/std",
+    ],
+)

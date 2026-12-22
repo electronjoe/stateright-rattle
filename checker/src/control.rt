@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+
+use crate::fingerprint::Fingerprint;
+use std::sync::{Condvar, Mutex};
+
+/// What an on-demand checker has been asked to do. Every thread reads all of it, from its own
+/// position, where the original sends it to each through a channel and a forwarding thread.
+pub(crate) struct Control {
+    asked: Mutex<Asked>,
+    changed: Condvar,
+}
+
+struct Asked {
+    states: Vec<Fingerprint>,
+    run: bool,
+    over: bool,
+}
+
+pub(crate) enum Command {
+    Check(Fingerprint),
+    Run,
+    Stop,
+}
+
+impl Control {
+    pub fn new() -> Control {
+        let asked = Asked { states: Vec::new(), run: false, over: false };
+        Control { asked: Mutex::new(asked), changed: Condvar::new() }
+    }
+
+    pub fn check(&self, state: Fingerprint) {
+        self.asked.lock().unwrap().states.push(state);
+        self.changed.notify_all();
+    }
+
+    pub fn run(&self) {
+        self.asked.lock().unwrap().run = true;
+        self.changed.notify_all();
+    }
+
+    pub fn stop(&self) {
+        self.asked.lock().unwrap().over = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits for the command at `position`, and moves past it.
+    pub fn next(&self, position: &mut usize) -> Command {
+        let mut asked = self.asked.lock().unwrap();
+        loop {
+            if asked.over {
+                return Command::Stop;
+            }
+            if *position < asked.states.len() {
+                *position += 1;
+                return Command::Check(asked.states[*position - 1]);
+            }
+            if asked.run {
+                return Command::Run;
+            }
+            asked = self.changed.wait(asked).unwrap();
+        }
+    }
+}

@@ -1,0 +1,527 @@
+#![dialect(Rust)]
+//! Counterexamples to `eventually`, `leads_to` and `always_reachable`, from Stateright's
+//! `liveness.rs`. A path that never satisfies a property takes a sequential search to find, so this
+//! has a thread of its own.
+
+use crate::bits::Bits;
+use crate::fingerprint::{Prints, fingerprint};
+use crate::shared::{Discovery, Shared};
+use crate::table::{Place, Step, trail};
+use crate::turns::{Side, Turns};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
+use stateright::{Expectation, Fairness, Model, Property};
+
+/// How many states to visit between looks at the clock and the other threads.
+const BLOCK: usize = 1024;
+
+pub(crate) fn check<M>(c: &Shared<M>, turns: &Turns)
+where
+    M: Model,
+    M::State: Hash,
+{
+    let fairness = c.model.fairness();
+    for p in &c.properties {
+        let found = match p.expectation {
+            Expectation::Eventually => counterexample(c, turns, p, &fairness),
+            Expectation::Reachable => trap(c, turns, p),
+            _ => None,
+        };
+        if let Some(discovery) = found {
+            c.replace(p.name, discovery);
+        }
+    }
+}
+
+fn stop<M: Model>(c: &Shared<M>, turns: &Turns, count: usize) -> bool {
+    if count % BLOCK != 0 {
+        return false;
+    }
+    turns.pass(Side::Liveness);
+    c.enough(count)
+}
+
+// ---- AG EF
+
+/// A state that the reachability search visited.
+struct Visit {
+    /// The state it was first reached from, or itself if it is initial.
+    parent: usize,
+    index: usize,
+    previous: Vec<usize>,
+    reaches: bool,
+}
+
+/// A shortest path to a state from which no path reaches the condition. It searches breadth first,
+/// and then back from the states that satisfy it. A state past the target depth counts as one.
+fn trap<M>(c: &Shared<M>, turns: &Turns, p: &Property<M>) -> Option<Discovery>
+where
+    M: Model,
+    M::State: Hash,
+{
+    let model = &c.model;
+    let mut ids: Prints<usize> = Prints::default();
+    let mut nodes: Vec<Visit> = Vec::new();
+    let mut pending = VecDeque::new();
+    for (index, state) in c.inits() {
+        let id = nodes.len();
+        if let Entry::Vacant(slot) = ids.entry(fingerprint(&state)) {
+            slot.insert(id);
+            let reaches = (p.condition)(model, &state);
+            nodes.push(Visit { parent: id, index, previous: Vec::new(), reaches });
+            pending.push_back((state, id, 1));
+        }
+    }
+    let mut actions = Vec::new();
+    while let Some((state, id, depth)) = pending.pop_front() {
+        if stop(c, turns, id + 1) {
+            return None;
+        }
+        if c.too_deep(depth) {
+            nodes[id].reaches = true;
+            continue;
+        }
+        model.actions(&state, &mut actions);
+        let mut index = 0;
+        for action in actions.drain(..) {
+            if let Some(t) = model.next_state(&state, action) {
+                if model.within_boundary(&t) {
+                    let next = match ids.entry(fingerprint(&t)) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(slot) => {
+                            let new = nodes.len();
+                            slot.insert(new);
+                            let reaches = (p.condition)(model, &t);
+                            nodes.push(Visit { parent: id, index, previous: Vec::new(), reaches });
+                            pending.push_back((t, new, depth + 1));
+                            new
+                        }
+                    };
+                    nodes[next].previous.push(id);
+                }
+            }
+            index += 1;
+        }
+    }
+    let mut back = Vec::new();
+    for i in 0..nodes.len() {
+        if nodes[i].reaches {
+            back.push(i);
+        }
+    }
+    while let Some(i) = back.pop() {
+        for k in 0..nodes[i].previous.len() {
+            let q = nodes[i].previous[k];
+            if !nodes[q].reaches {
+                nodes[q].reaches = true;
+                back.push(q);
+            }
+        }
+    }
+    let mut i = nodes.iter().position(|n| !n.reaches)?;
+    let mut path = vec![nodes[i].index];
+    while nodes[i].parent != i {
+        i = nodes[i].parent;
+        path.push(nodes[i].index);
+    }
+    path.reverse();
+    Some((path, None))
+}
+
+// ---- Fair cycles
+
+/// An action's index, the node that it leads to and the fairness classes that it is in.
+struct Edge {
+    index: usize,
+    to: usize,
+    classes: Bits,
+}
+
+struct Node<State> {
+    low: usize,
+    on_stack: bool,
+    /// The classes of the actions that this state enables.
+    enabled: Bits,
+    /// Those within the search so far that lead to a node on the stack.
+    edges: Vec<Edge>,
+    /// The successors that still have to be visited, the next one last.
+    todo: Vec<(usize, State, Bits)>,
+}
+
+/// The states from which a path has to reach the condition, found breadth first: the initial ones, or
+/// every reachable one that satisfies the trigger.
+struct Roots<State> {
+    pending: VecDeque<(State, Place, usize)>,
+    steps: Prints<Step>,
+}
+
+impl<State: Hash> Roots<State> {
+    fn new<M: Model<State = State>>(c: &Shared<M>) -> Roots<State> {
+        let mut roots = Roots { pending: VecDeque::new(), steps: Prints::default() };
+        for (i, state) in c.inits() {
+            roots.add(state, Place::initial(i), 0, 1, Place::initial(i));
+        }
+        roots
+    }
+
+    fn add(&mut self, state: State, from: Place, index: usize, depth: usize, place: Place) {
+        if let Entry::Vacant(slot) = self.steps.entry(fingerprint(&state)) {
+            slot.insert(Step::new(from, index));
+            self.pending.push_back((state, place, depth));
+        }
+    }
+
+    fn expand<M: Model<State = State>>(&mut self, c: &Shared<M>, state: &State, place: Place, depth: usize) {
+        if c.too_deep(depth) {
+            return;
+        }
+        let mut actions = Vec::new();
+        c.model.actions(state, &mut actions);
+        let mut index = 0;
+        for action in actions {
+            if let Some(t) = c.model.next_state(state, action) {
+                if c.model.within_boundary(&t) {
+                    let at = Place::at(fingerprint(&t));
+                    self.add(t, place, index, depth + 1, at);
+                }
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Finds a path from a root on which the condition never holds, and that ends in a dead end or in a
+/// fair cycle. From each root it runs Tarjan's algorithm over the states where the condition
+/// doesn't hold. Nodes are numbered as they are visited, so a node's ID is also its Tarjan index.
+fn counterexample<M>(
+    c: &Shared<M>,
+    turns: &Turns,
+    p: &Property<M>,
+    fairness: &[Fairness<M>],
+) -> Option<Discovery>
+where
+    M: Model,
+    M::State: Hash,
+{
+    let model = &c.model;
+    let mut strong = Bits::new();
+    for k in 0..fairness.len() {
+        if fairness[k].strong {
+            strong.insert(k);
+        }
+    }
+    let rules = Rules { count: fairness.len(), strong };
+    let mut roots = Roots::new(c);
+    let mut ids: Prints<usize> = Prints::default();
+    let mut nodes: Vec<Node<M::State>> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut count = 0;
+    while let Some((state, place, depth)) = roots.pending.pop_front() {
+        if let Some(trigger) = p.trigger {
+            count += 1;
+            if stop(c, turns, count) {
+                return None;
+            }
+            roots.expand(c, &state, place, depth);
+            if !trigger(model, &state) {
+                continue;
+            }
+        }
+        let print = fingerprint(&state);
+        if (p.condition)(model, &state) || ids.contains_key(&print) {
+            continue;
+        }
+        // The indices of the actions that lead to the node on top of `frames`, or to `next`.
+        let mut path = trail(place, |key| roots.steps[&key]);
+        let mut frames: Vec<usize> = Vec::new();
+        let mut next = Some((print, state));
+        loop {
+            if let Some((print, state)) = next.take() {
+                count += 1;
+                if stop(c, turns, count) {
+                    return None;
+                }
+                let id = nodes.len();
+                ids.insert(print, id);
+                let mut node =
+                    Node { low: id, on_stack: true, enabled: Bits::new(), edges: Vec::new(), todo: Vec::new() };
+                if !c.too_deep(path.len()) && !successors(c, p, fairness, &state, &mut node) {
+                    return Some((path, None));
+                }
+                nodes.push(node);
+                stack.push(id);
+                frames.push(id);
+            }
+            if frames.is_empty() {
+                break;
+            }
+            let u = frames[frames.len() - 1];
+            if let Some((index, t, classes)) = nodes[u].todo.pop() {
+                let print = fingerprint(&t);
+                match ids.get(&print).copied() {
+                    Some(v) => {
+                        if nodes[v].on_stack {
+                            nodes[u].edges.push(Edge { index, to: v, classes });
+                            nodes[u].low = nodes[u].low.min(v);
+                        }
+                    }
+                    None => {
+                        let to = nodes.len();
+                        nodes[u].edges.push(Edge { index, to, classes });
+                        path.push(index);
+                        next = Some((print, t));
+                    }
+                }
+                continue;
+            }
+            frames.pop();
+            if nodes[u].low == u {
+                let component = take_component(&mut stack, u);
+                if let Some(part) = fair_part(&nodes, &component, &rules) {
+                    let mut start = u;
+                    if !part.contains(&u) {
+                        let whole: HashSet<usize> = component.iter().copied().collect();
+                        for (index, v) in steps(&nodes, &whole, u, |e| part.contains(&e.to)) {
+                            path.push(index);
+                            start = v;
+                        }
+                    }
+                    let loop_start = path.len() - 1;
+                    for index in cycle(&nodes, &part, start, &rules) {
+                        path.push(index);
+                    }
+                    return Some((path, Some(loop_start)));
+                }
+                for m in component {
+                    nodes[m].on_stack = false;
+                    nodes[m].enabled = Bits::new();
+                    nodes[m].edges = Vec::new();
+                }
+            }
+            if let Some(&parent) = frames.last() {
+                nodes[parent].low = nodes[parent].low.min(nodes[u].low);
+            }
+            path.pop();
+        }
+    }
+    None
+}
+
+/// Fills in what a state enables and the successors that avoid the condition. Returns whether it has
+/// any successor at all.
+fn successors<M: Model>(
+    c: &Shared<M>,
+    p: &Property<M>,
+    fairness: &[Fairness<M>],
+    state: &M::State,
+    node: &mut Node<M::State>,
+) -> bool {
+    let model = &c.model;
+    let mut actions = Vec::new();
+    model.actions(state, &mut actions);
+    let mut any = false;
+    let mut index = 0;
+    for action in actions {
+        let mut classes = Bits::new();
+        for k in 0..fairness.len() {
+            if (fairness[k].taken)(model, &action) {
+                classes.insert(k);
+            }
+        }
+        if let Some(t) = model.next_state(state, action) {
+            if model.within_boundary(&t) {
+                any = true;
+                node.enabled.add(&classes);
+                if !(p.condition)(model, &t) {
+                    node.todo.push((index, t, classes));
+                }
+            }
+        }
+        index += 1;
+    }
+    node.todo.reverse();
+    any
+}
+
+/// The top of Tarjan's stack, down to and including `root`.
+fn take_component(stack: &mut Vec<usize>, root: usize) -> Vec<usize> {
+    let mut at = stack.len();
+    while at > 0 {
+        at -= 1;
+        if stack[at] == root {
+            break;
+        }
+    }
+    stack.split_off(at)
+}
+
+struct Rules {
+    count: usize,
+    strong: Bits,
+}
+
+/// Finds a strongly connected subset of `members` that has a fair cycle. If a strong class is enabled
+/// somewhere but no transition within is in it, then a fair cycle has to avoid every state that
+/// enables it. So this removes those and tries the components of the rest.
+fn fair_part<State>(nodes: &[Node<State>], members: &[usize], rules: &Rules) -> Option<HashSet<usize>> {
+    let part: HashSet<usize> = members.iter().copied().collect();
+    let mut everywhere = Bits::below(rules.count);
+    let mut anywhere = Bits::new();
+    let mut taken = Bits::new();
+    let mut cyclic = false;
+    for &m in members {
+        everywhere.keep(&nodes[m].enabled);
+        anywhere.add(&nodes[m].enabled);
+        for e in &nodes[m].edges {
+            if part.contains(&e.to) {
+                cyclic = true;
+                taken.add(&e.classes);
+            }
+        }
+    }
+    everywhere.subtract(&taken);
+    if !cyclic || !everywhere.is_empty() {
+        return None;
+    }
+    anywhere.keep(&rules.strong);
+    anywhere.subtract(&taken);
+    if anywhere.is_empty() {
+        return Some(part);
+    }
+    let mut rest = Vec::new();
+    for &m in members {
+        if !nodes[m].enabled.meets(&anywhere) {
+            rest.push(m);
+        }
+    }
+    for component in components(nodes, &rest) {
+        if let Some(found) = fair_part(nodes, &component, rules) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The strongly connected components of `members`: Tarjan's algorithm again, over the edges that were
+/// recorded while their nodes were on the stack.
+fn components<State>(nodes: &[Node<State>], members: &[usize]) -> Vec<Vec<usize>> {
+    const NEW: usize = usize::MAX;
+    const DONE: usize = usize::MAX - 1;
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for i in 0..members.len() {
+        position.insert(members[i], i);
+    }
+    // Everything below is about positions in `members`.
+    let mut index = vec![NEW; members.len()];
+    let mut low = vec![0; members.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut found = Vec::new();
+    let mut visited = 0;
+    for root in 0..members.len() {
+        if index[root] != NEW {
+            continue;
+        }
+        let mut frames: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some((n, k)) = frames.pop() {
+            if k == 0 {
+                index[n] = visited;
+                low[n] = visited;
+                visited += 1;
+                stack.push(n);
+            }
+            let edges = &nodes[members[n]].edges;
+            if k < edges.len() {
+                frames.push((n, k + 1));
+                if let Some(&v) = position.get(&edges[k].to) {
+                    if index[v] == NEW {
+                        frames.push((v, 0));
+                    } else if index[v] != DONE {
+                        low[n] = low[n].min(index[v]);
+                    }
+                }
+                continue;
+            }
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[n]);
+            }
+            if low[n] == index[n] {
+                let mut component = Vec::new();
+                for m in take_component(&mut stack, n) {
+                    index[m] = DONE;
+                    component.push(members[m]);
+                }
+                found.push(component);
+            }
+        }
+    }
+    found
+}
+
+/// The actions of a cycle from `start` within `part` that takes an action of every strong class that
+/// is enabled in it, and for each weak class takes one of its actions or passes a state that
+/// enables none.
+fn cycle<State>(nodes: &[Node<State>], part: &HashSet<usize>, start: usize, rules: &Rules) -> Vec<usize> {
+    let mut needed = Bits::new();
+    for m in part {
+        needed.add(&nodes[*m].enabled);
+    }
+    needed.keep(&rules.strong);
+    let mut at = start;
+    let mut actions = Vec::new();
+    for k in 0..rules.count {
+        let walk = if needed.contains(k) {
+            steps(nodes, part, at, |e| e.classes.contains(k))
+        } else if !rules.strong.contains(k) && nodes[at].enabled.contains(k) {
+            steps(nodes, part, at, |e| e.classes.contains(k) || !nodes[e.to].enabled.contains(k))
+        } else {
+            continue;
+        };
+        for (index, v) in walk {
+            actions.push(index);
+            at = v;
+        }
+    }
+    if at != start || actions.is_empty() {
+        for (index, _) in steps(nodes, part, at, |e| e.to == start) {
+            actions.push(index);
+        }
+    }
+    actions
+}
+
+/// The actions and nodes of a shortest walk from `from` within `part` that ends with an edge that
+/// `done` accepts. The part is strongly connected and has such an edge.
+fn steps<State>(
+    nodes: &[Node<State>],
+    part: &HashSet<usize>,
+    from: usize,
+    done: impl Fn(&Edge) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut parents: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(from);
+    while let Some(n) = queue.pop_front() {
+        for e in &nodes[n].edges {
+            if !part.contains(&e.to) {
+                continue;
+            }
+            if done(e) {
+                let mut out = vec![(e.index, e.to)];
+                let mut m = n;
+                while m != from {
+                    let (previous, index) = parents[&m];
+                    out.push((index, m));
+                    m = previous;
+                }
+                out.reverse();
+                return out;
+            }
+            if e.to != from && !parents.contains_key(&e.to) {
+                parents.insert(e.to, (n, e.index));
+                queue.push_back(e.to);
+            }
+        }
+    }
+    unreachable!("a strongly connected part reaches each of its edges")
+}

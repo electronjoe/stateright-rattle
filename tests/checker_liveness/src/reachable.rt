@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+use checker_models::{DGraph, Lcg};
+use sr_checker::{Check, UniformChooser};
+use stateright::Property;
+
+fn zero_reachable() -> DGraph {
+    DGraph::with_property(Property::always_reachable("zero", |_, s| *s == 0))
+}
+
+pub fn run() {
+    let graph = || zero_reachable().with_path(vec![0, 1]);
+    for done in [graph().checker().spawn_bfs().join(), graph().checker().spawn_dfs().join()] {
+        assert!(done.checks_reachability());
+        done.assert_discovery("zero", &[1]);
+    }
+    let done = graph().checker().target_state_count(4).spawn_simulation(0, UniformChooser).join();
+    let why = done.verify_properties().unwrap_err();
+    assert!(why.contains("always_reachable requires BFS or DFS"));
+
+    zero_reachable().with_path(vec![0, 1, 2, 0]).with_path(vec![0, 3, 0]).check().assert_properties();
+
+    // A dead end, and a cycle that never returns.
+    let done = zero_reachable().with_path(vec![0, 1, 0]).with_path(vec![0, 2]).check();
+    assert_eq!(done.discovery("zero").unwrap().into_states(), vec![0, 2]);
+    done.assert_discovery("zero", &[2]);
+    let done = zero_reachable().with_path(vec![0, 1, 2, 1]).check();
+    assert_eq!(done.discovery("zero").unwrap().into_states(), vec![0, 1]);
+
+    // States past the target depth count as reaching it.
+    let checker = zero_reachable().with_path(vec![0, 1, 2, 3, 0]).checker().target_max_depth(3);
+    checker.spawn_bfs().join().assert_no_discovery("zero");
+    agrees_with_a_transitive_closure();
+}
+
+fn agrees_with_a_transitive_closure() {
+    let mut random = Lcg(11);
+    let mut trapped_count = 0;
+    for _ in 0..2_000 {
+        let mut graph = zero_reachable();
+        let mut inits = Vec::new();
+        let mut reach = [[false; 5]; 5];
+        for s in 0..5 {
+            reach[s][s] = true;
+        }
+        for _ in 0..1 + random.below(3) {
+            let mut path = Vec::new();
+            for _ in 0..1 + random.below(6) {
+                path.push(random.below(5) as u8);
+            }
+            inits.push(path[0] as usize);
+            for i in 1..path.len() {
+                reach[path[i - 1] as usize][path[i] as usize] = true;
+            }
+            graph = graph.with_path(path);
+        }
+        for k in 0..5 {
+            for i in 0..5 {
+                for j in 0..5 {
+                    reach[i][j] = reach[i][j] || (reach[i][k] && reach[k][j]);
+                }
+            }
+        }
+        let trapped = (0..5usize).any(|s| inits.iter().any(|i| reach[*i][s]) && !reach[s][0]);
+        let done = graph.check();
+        let discovery = done.discovery("zero");
+        assert_eq!(discovery.is_some(), trapped);
+        if let Some(path) = discovery {
+            trapped_count += 1;
+            done.assert_discovery("zero", &path.into_actions());
+        }
+    }
+    assert!(trapped_count > 100 && trapped_count < 1_900);
+}

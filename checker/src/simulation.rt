@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+//! Random simulation. From Stateright's `simulation.rs`.
+
+use crate::Checker;
+use crate::Path;
+use crate::builder::Options;
+use crate::falsify::falsifies;
+use crate::fingerprint::{Prints, fingerprint};
+use crate::shared::{Shared, start};
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use stateright::Model;
+
+/// Chooses the transitions of a run. Each thread has a clone. An index past the end wraps around.
+pub trait Chooser<M: Model>: Send + Clone + 'static {
+    /// What a run keeps between choices.
+    type State;
+
+    fn new_state(&self, seed: u64) -> Self::State;
+
+    /// Picks the first state. The list isn't empty.
+    fn choose_initial_state(&self, state: &mut Self::State, initial_states: &[M::State]) -> usize;
+
+    /// Picks an action from those that have not been tried yet in this state. The list isn't empty.
+    fn choose_action(&self, state: &mut Self::State, current: &M::State, actions: &[M::Action]) -> usize;
+}
+
+/// Makes each choice with equal chances.
+#[derive(Clone)]
+pub struct UniformChooser;
+
+impl<M: Model> Chooser<M> for UniformChooser {
+    type State = Random;
+
+    fn new_state(&self, seed: u64) -> Random {
+        Random::new(seed)
+    }
+
+    fn choose_initial_state(&self, random: &mut Random, initial_states: &[M::State]) -> usize {
+        random.below(initial_states.len())
+    }
+
+    fn choose_action(&self, random: &mut Random, _: &M::State, actions: &[M::Action]) -> usize {
+        random.below(actions.len())
+    }
+}
+
+/// SplitMix64, by Guy Steele, Doug Lea and Christine Flood. It gives the same numbers in every version,
+/// but not those of the original's `StdRng`, so a seed leads to other runs than it does there.
+#[derive(Clone, Debug)]
+pub struct Random {
+    state: u64,
+}
+
+impl Random {
+    pub fn new(seed: u64) -> Random {
+        Random { state: seed }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let a = (self.state ^ (self.state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let b = (a ^ (a >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        b ^ (b >> 31)
+    }
+
+    /// A number below `n`, or 0 if `n` is 0.
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.next() as u128 * n as u128) >> 64) as usize
+    }
+}
+
+pub(crate) fn spawn<M, C>(model: M, options: Options<M>, seed: u64, chooser: C) -> Checker<M>
+where
+    M: Model + Send + Sync + 'static,
+    M::State: Hash + Clone + PartialEq + Send + 'static,
+    M::Action: Clone + PartialEq,
+    C: Chooser<M>,
+{
+    let threads = options.threads;
+    let shared = Arc::new(Shared::new(model, options, threads));
+    let mut handles = Vec::new();
+    for t in 0..threads {
+        let chooser = chooser.clone();
+        let first = seed.wrapping_add(t as u64);
+        handles.push(start(&shared, move |c| {
+            // Without a start there is nothing to run. The original panics, or never ends.
+            if c.inits().is_empty() {
+                return;
+            }
+            // The first run gets the seed itself, so that it can be repeated.
+            let mut seed = first;
+            let mut seeds = Random::new(first);
+            while !c.over() {
+                run(c, &chooser, seed);
+                if c.enough(c.count_states()) {
+                    return;
+                }
+                seed = seeds.next();
+            }
+        }));
+    }
+    Checker::new(shared, handles, false)
+}
+
+/// Follows one path until it has no more steps, returns to a state or gets too deep.
+fn run<M, C>(c: &Shared<M>, chooser: &C, seed: u64)
+where
+    M: Model,
+    M::State: Hash + Clone + PartialEq,
+    M::Action: Clone + PartialEq,
+    C: Chooser<M>,
+{
+    let model = &c.model;
+    let mut choices = chooser.new_state(seed);
+    let mut inits = model.init_states();
+    let first = chooser.choose_initial_state(&mut choices, &inits) % inits.len();
+    let mut state = inits.swap_remove(first);
+    if !model.within_boundary(&state) {
+        return;
+    }
+    let mut path = vec![first];
+    let mut owed = c.owed_at_first();
+    // The states of this run and their positions on the path.
+    let mut seen: Prints<usize> = Prints::default();
+    let mut closes = None;
+    loop {
+        let position = path.len() - 1;
+        c.reach_depth(position);
+        if let Some(d) = c.options.target_max_depth {
+            if position >= d {
+                // It may go on from here, so this says nothing about what it owes.
+                return;
+            }
+        }
+        let key = match c.options.symmetry {
+            Some(representative) => fingerprint(&representative(&state)),
+            None => fingerprint(&state),
+        };
+        if let Some(start) = seen.insert(key, position) {
+            closes = Some(start);
+            break;
+        }
+        c.states.fetch_add(1, Ordering::Relaxed);
+        if let Some(visitor) = &c.options.visitor {
+            visitor(model, c.path(&path));
+        }
+        if !c.check_on_path(&state, &mut owed, || path.clone()) {
+            break;
+        }
+        match step(c, chooser, &mut choices, &state, &mut path) {
+            Some(next) => state = next,
+            None => break,
+        }
+    }
+    if !owed.is_empty() {
+        judge(c, owed, path, closes, &state);
+    }
+}
+
+/// Tries actions until one leads somewhere. An ignored one stays on the path as a step to the same
+/// state, and one that leaves the boundary doesn't.
+fn step<M, C>(
+    c: &Shared<M>,
+    chooser: &C,
+    choices: &mut C::State,
+    state: &M::State,
+    path: &mut Vec<usize>,
+) -> Option<M::State>
+where
+    M: Model,
+    C: Chooser<M>,
+{
+    let mut actions = Vec::new();
+    c.model.actions(state, &mut actions);
+    let mut indices: Vec<usize> = (0..actions.len()).collect();
+    while !actions.is_empty() {
+        let k = chooser.choose_action(choices, state, &actions) % actions.len();
+        let action = actions.swap_remove(k);
+        let index = indices.swap_remove(k);
+        match c.model.next_state(state, action) {
+            None => path.push(index),
+            Some(next) => {
+                if c.model.within_boundary(&next) {
+                    path.push(index);
+                    return Some(next);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reports the properties that a finished run still owes, which for one that ends in a cycle
+/// takes that the cycle is fair.
+fn judge<M>(c: &Shared<M>, mut owed: crate::bits::Bits, path: Vec<usize>, closes: Option<usize>, last: &M::State)
+where
+    M: Model,
+    M::State: Hash + Clone + PartialEq,
+    M::Action: Clone + PartialEq,
+{
+    let mut cycle = None;
+    let mut whole = None;
+    if let Some(start) = closes {
+        let steps: Path<M::State, M::Action> = c.path(&path);
+        if steps.steps()[start].0 == *last {
+            cycle = Some(start);
+            whole = Some(steps);
+        } else {
+            // Symmetry led back to an equivalent state only. Fairness needs the same one.
+            if c.options.symmetry.is_none() || !c.model.fairness().is_empty() {
+                return;
+            }
+            // A response that comes before its trigger in the cycle comes again after it.
+            for i in 0..c.properties.len() {
+                let p = &c.properties[i];
+                if owed.contains(i) && p.trigger.is_some() {
+                    for (s, _) in &steps.steps()[start..] {
+                        if (p.condition)(&c.model, s) {
+                            owed.remove(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..c.properties.len() {
+        let p = &c.properties[i];
+        let fails = owed.contains(i)
+            && match &whole {
+                Some(steps) => falsifies(&c.model, p, steps.steps()),
+                None => true,
+            };
+        if fails {
+            c.replace(p.name, (path.clone(), cycle));
+        }
+    }
+}

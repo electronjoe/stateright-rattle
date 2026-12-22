@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+//! The classic checkers of Stateright, which tell states apart by a 64-bit fingerprint: breadth-first
+//! and depth-first search, search on demand and random simulation.
+//!
+//! ```text
+//! let checker = CheckerBuilder::new(model).threads(4).spawn_bfs().join();
+//! checker.assert_properties();
+//! ```
+//!
+//! Two states with one fingerprint count as one state, so a pass isn't a proof. An exact graph
+//! (`stateright::temporal`) has no such gap. A model that panics ends the whole process, since Rattle
+//! doesn't unwind, where the original stops its threads and panics in `join`.
+
+mod bits;
+mod builder;
+mod checker;
+mod control;
+mod falsify;
+mod fingerprint;
+mod has_discoveries;
+mod liveness;
+mod market;
+mod on_demand;
+mod path;
+pub mod report;
+mod representative;
+mod rewrite;
+mod search;
+mod shared;
+mod simulation;
+mod table;
+mod turns;
+mod visitor;
+
+pub use builder::{Check, CheckerBuilder};
+pub use checker::Checker;
+pub use fingerprint::{Fingerprint, StableHasher, fingerprint};
+pub use has_discoveries::HasDiscoveries;
+pub use path::Path;
+pub use report::DiscoveryClassification;
+pub use representative::Representative;
+pub use rewrite::{Rewrite, RewritePlan};
+pub use simulation::{Chooser, Random, UniformChooser};
+pub use visitor::{CheckerVisitor, PathRecorder, StateRecorder};
