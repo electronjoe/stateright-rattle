@@ -1,0 +1,211 @@
+-- Endless words with a finite description, and the paths that they are.
+
+from Rattle.sr_kernel.specs.Claims use
+    Among, Avoidable, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    hop_at, move, place, slot_at, state_at, stay
+from Rattle.sr_kernel.specs.Parts use Closed, Lower, NoneVisits, Ties, level, member
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_or, get_or-append_right, length-append
+from native.Nat use mod-eq_of_lt, mod-lt, mod_self, suc-mod, zero-mod
+from std.Path use ap, subst, subst₂, sym, ◌∙◌
+
+-- One more step round a cycle of `size` places.
+round : (d size : ℕ) → 0 < size
+    → ((suc (d % size) < size) × (suc d % size ≡ suc (d % size)))
+    ⊎ ((suc (d % size) ≡ size) × (suc d % size ≡ 0))
+round d size some = go cases
+  where
+    inside : d % size < size
+    inside = mod-lt d some
+    cases : (suc (d % size) < size) ⊎ (suc (d % size) ≡ size)
+    cases = omega
+    go : (suc (d % size) < size) ⊎ (suc (d % size) ≡ size)
+        → ((suc (d % size) < size) × (suc d % size ≡ suc (d % size)))
+        ⊎ ((suc (d % size) ≡ size) × (suc d % size ≡ 0))
+    go (inl more) = inl (more, suc-mod d size ∙ mod-eq_of_lt more)
+    go (inr last) = inr (last, suc-mod d size ∙ ap (λ k. k % size) last ∙ mod_self size)
+
+pub place_before : (loop size i : ℕ) → i < loop → place loop size i ≡ i
+place_before loop size i before = grind
+
+pub place_after : (loop size i : ℕ) → loop ≤ i → place loop size i ≡ loop + (i - loop) % (size - loop)
+place_after loop size i after = grind
+
+pub place_bound : (loop size i : ℕ) → loop < size → place loop size i < size
+place_bound loop size i some = go cases
+  where
+    cases : (i < loop) ⊎ (loop ≤ i)
+    cases = omega
+    go : (i < loop) ⊎ (loop ≤ i) → place loop size i < size
+    go (inl before) = omega (place_before loop size i before)
+    go (inr after) =
+        let small : (i - loop) % (size - loop) < size - loop = mod-lt (i - loop) omega in
+        omega (place_after loop size i after)
+
+-- The next position is the next place, or the loop's first place after the last one.
+pub place_next : (loop size i : ℕ) → loop < size
+    → ((suc (place loop size i) < size) × (place loop size (suc i) ≡ suc (place loop size i)))
+    ⊎ ((suc (place loop size i) ≡ size) × (place loop size (suc i) ≡ loop))
+place_next loop size i some = go cases
+  where
+    cases : (suc i < loop) ⊎ ((suc i ≡ loop) ⊎ (loop ≤ i))
+    cases = omega
+    far : loop ≤ i → place loop size (suc i) ≡ loop + suc (i - loop) % (size - loop)
+    far after =
+        let shift : suc i - loop ≡ suc (i - loop) = omega in
+        place_after loop size (suc i) omega ∙ ap (λ d. loop + d % (size - loop)) shift
+    turn : loop ≤ i
+        → ((suc ((i - loop) % (size - loop)) < size - loop)
+              × (suc (i - loop) % (size - loop) ≡ suc ((i - loop) % (size - loop))))
+          ⊎ ((suc ((i - loop) % (size - loop)) ≡ size - loop) × (suc (i - loop) % (size - loop) ≡ 0))
+        → ((suc (place loop size i) < size) × (place loop size (suc i) ≡ suc (place loop size i)))
+          ⊎ ((suc (place loop size i) ≡ size) × (place loop size (suc i) ≡ loop))
+    turn after (inl (more, next)) =
+        inl (omega (place_after loop size i after), omega (place_after loop size i after, far after))
+    turn after (inr (last, next)) =
+        inr (omega (place_after loop size i after), omega (far after))
+    arrive : suc i ≡ loop → place loop size (suc i) ≡ loop
+    arrive is =
+        let none : suc i - loop ≡ 0 = omega in
+        place_after loop size (suc i) omega ∙ ap (λ d. loop + d % (size - loop)) none
+        ∙ ap (λ d. loop + d) (zero-mod (size - loop)) ∙ (let same : loop + 0 ≡ loop = omega in same)
+    go : (suc i < loop) ⊎ ((suc i ≡ loop) ⊎ (loop ≤ i))
+        → ((suc (place loop size i) < size) × (place loop size (suc i) ≡ suc (place loop size i)))
+          ⊎ ((suc (place loop size i) ≡ size) × (place loop size (suc i) ≡ loop))
+    go (inl before) =
+        let here = place_before loop size i omega in
+        let next = place_before loop size (suc i) before in
+        inl (omega, omega)
+    go (inr (inl first)) =
+        let here = place_before loop size i omega in
+        let next = arrive first in
+        inl (omega, omega)
+    go (inr (inr after)) = turn after (round (i - loop) (size - loop) omega)
+
+pub place-zero : (loop size : ℕ) → loop < size → place loop size 0 ≡ 0
+place-zero zero size some = place_after 0 size 0 omega ∙ ap (λ d. 0 + d) (zero-mod (size - 0))
+place-zero (suc loop) size some = place_before (suc loop) size 0 omega
+
+-- Where a walk is before hop `i`.
+abbrev stop : (hops : List (ℕ × ℕ)) → (end i : ℕ) → ℕ
+stop [] end i = end
+stop (hop ∷ hops) end zero = hop.0
+stop (hop ∷ hops) end (suc i) = stop hops end i
+
+stop_is : (hops : List (ℕ × ℕ)) (end i : ℕ) → i < length hops → stop hops end i ≡ (get_or hops i (0, 0)).0
+stop_is [] end i within = absurd omega
+stop_is (hop ∷ hops) end zero within = refl
+stop_is (hop ∷ hops) end (suc i) within = stop_is hops end i omega
+
+stop_end : (hops : List (ℕ × ℕ)) (end : ℕ) → stop hops end (length hops) ≡ end
+stop_end [] end = refl
+stop_end (hop ∷ hops) end = stop_end hops end
+
+walk_start : (out : Graph) (s : ℕ) (hops : List (ℕ × ℕ)) (end : ℕ)
+    → Walk out s hops end → stop hops end 0 ≡ s
+walk_start out s [] end walk = sym walk
+walk_start out s (hop ∷ hops) end walk = sym walk.0
+
+walk_edge : (out : Graph) (s : ℕ) (hops : List (ℕ × ℕ)) (end i : ℕ)
+    → Walk out s hops end → i < length hops
+    → Edge out (get_or hops i (0, 0)).0 (get_or hops i (0, 0)).1 (stop hops end (suc i))
+walk_edge out s [] end i walk within = absurd omega
+walk_edge out s (hop ∷ hops) end zero walk within =
+    subst₂ (λ a b. Edge out a hop.1 b) walk.0 (sym (walk_start out walk.1 hops end walk.3)) walk.2
+walk_edge out s (hop ∷ hops) end (suc i) walk within = walk_edge out walk.1 hops end i walk.3 omega
+
+pub walk_append : (out : Graph) (s : ℕ) (one other : List (ℕ × ℕ)) (t u : ℕ)
+    → Walk out s one t → Walk out t other u → Walk out s (one ++ other) u
+walk_append out s [] other t u first then = subst (λ k. Walk out k other u) (sym first) then
+walk_append out s (hop ∷ one) other t u first then =
+    (first.0, first.1, first.2, walk_append out first.1 one other t u first.3 then)
+
+-- The edges of a lasso.
+pub turns : (out : Graph) (start knot : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Walk out start prefix knot → Walk out knot cycle knot
+    → (i : ℕ) → Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle (suc i))
+turns out start knot prefix cycle some lead ring i = go (place_next loop size i omega)
+  where
+    hops : List (ℕ × ℕ)
+    hops = prefix ++ cycle
+    loop : ℕ
+    loop = length prefix
+    size : ℕ
+    size = length prefix + length cycle
+    here : ℕ
+    here = place loop size i
+    counted : length hops ≡ size
+    counted = length-append prefix cycle
+    edge : Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (stop hops knot (suc here))
+    edge = walk_edge out start hops knot here (walk_append out start prefix cycle knot knot lead ring)
+        (omega (counted, place_bound loop size i omega))
+    back : (get_or hops loop (0, 0)).0 ≡ knot
+    back = ap (λ hop. hop.0) (get_or-append_right prefix cycle (0, 0) loop omega
+              ∙ ap (λ k. get_or cycle k (0, 0)) (let none : loop - loop ≡ 0 = omega in none))
+        ∙ sym (stop_is cycle knot 0 some) ∙ walk_start out knot cycle knot ring
+    onward : stop hops knot (suc here) ≡ state_at prefix cycle (suc i)
+        → Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle (suc i))
+    onward is = subst (λ t. Edge out (state_at prefix cycle i) (slot_at prefix cycle i) t) is edge
+    go : ((suc here < size) × (place loop size (suc i) ≡ suc here))
+            ⊎ ((suc here ≡ size) × (place loop size (suc i) ≡ loop))
+        → Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle (suc i))
+    go (inl (more, next)) = onward
+        (stop_is hops knot (suc here) (omega counted)
+          ∙ ap (λ k. (get_or hops k (0, 0)).0) (sym next))
+    go (inr (last, next)) = onward
+        (ap (stop hops knot) (last ∙ sym counted) ∙ stop_end hops knot ∙ sym back
+          ∙ ap (λ k. (get_or hops k (0, 0)).0) (sym next))
+
+pub begins : (out : Graph) (start knot : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Walk out start prefix knot → Walk out knot cycle knot
+    → state_at prefix cycle 0 ≡ start
+begins out start knot prefix cycle some lead ring =
+    ap (λ k. (get_or (prefix ++ cycle) k (0, 0)).0)
+        (place-zero (length prefix) (length prefix + length cycle) omega)
+    ∙ sym (stop_is (prefix ++ cycle) knot 0 (omega (length-append prefix cycle)))
+    ∙ walk_start out start (prefix ++ cycle) knot (walk_append out start prefix cycle knot knot lead ring)
+
+pub lasso_runs : (out : Graph) (roots : List ℕ) (start : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → Among roots start → 0 < length cycle → Ties out start prefix cycle
+    → Run out roots (state_at prefix cycle)
+lasso_runs out roots start prefix cycle root some (knot, lead, ring) =
+    (subst (Among roots) (sym (begins out start knot prefix cycle some lead ring)) root,
+      λ i. (slot_at prefix cycle i, turns out start knot prefix cycle some lead ring i))
+
+pub lasso_slots : (out : Graph) (start : ℕ) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Ties out start prefix cycle
+    → (i : ℕ) → Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle (i + 1))
+lasso_slots out start prefix cycle some (knot, lead, ring) i =
+    subst (λ n. Edge out (state_at prefix cycle i) (slot_at prefix cycle i) (state_at prefix cycle n))
+      (let next : suc i ≡ i + 1 = omega in next) (turns out start knot prefix cycle some lead ring i)
+
+-- A property of every hop written down is one of every hop of the endless path.
+pub never_visits : (set : List Bool) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → NoneVisits set prefix → NoneVisits set cycle
+    → (i : ℕ) → ¬ In set (state_at prefix cycle i)
+never_visits set prefix cycle some first then i =
+    at (prefix ++ cycle) (both prefix first) (place (length prefix) (length prefix + length cycle) i)
+      (omega (length-append prefix cycle, place_bound (length prefix) (length prefix + length cycle) i omega))
+  where
+    both : (hops : List (ℕ × ℕ)) → NoneVisits set hops → NoneVisits set (hops ++ cycle)
+    both [] _ = then
+    both (hop ∷ hops) (one, rest) = (one, both hops rest)
+    at : (hops : List (ℕ × ℕ)) → NoneVisits set hops
+        → (k : ℕ) → k < length hops → ¬ In set (get_or hops k (0, 0)).0
+    at [] none k within = absurd omega
+    at (hop ∷ hops) (one, rest) zero within = one
+    at (hop ∷ hops) (one, rest) (suc k) within = at hops rest k omega
+
+pub not_inevitable : (out : Graph) (roots : List ℕ) (goal : List Bool)
+    → Avoidable out roots goal → ¬ Inevitable out roots goal
+not_inevitable out roots goal (walk, run, never) always =
+    let (i, there) = always walk run in never i there
+
+pub avoidable : (out : Graph) (roots : List ℕ) (goal : List Bool) (prefix cycle : List (ℕ × ℕ))
+    → 0 < length cycle → Run out roots (state_at prefix cycle)
+    → NoneVisits goal prefix → NoneVisits goal cycle → Avoidable out roots goal
+avoidable out roots goal prefix cycle some run first then =
+    (state_at prefix cycle, run, never_visits goal prefix cycle some first then)

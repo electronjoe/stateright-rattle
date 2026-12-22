@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sr_kernel.crate.given use
+    all_below-given, all_in-given, all_lower-given, all_ranked-given, among-given, any_lower-given, closed-given,
+    complete-given, disjoint-given, eventually-given, follow-given, none_visits-given, recovers-given, subset-given
+from Rattle.sr_kernel.specs use
+    Among, Falls_at, Goes_on, In, Lower, NoneVisits, Sinks_at, Step, Walk, below, level, member
+from RattleGenerated.Prelude use false, length, true, ⊤, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌≤◌
+
+-- Loops over a list keep: if the rest is fine, then so is the whole list.
+
+abbrev pub all_in {𝓁} : all_in-given {𝓁, _}
+all_in = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → In now.set.now s)
+      → (s : ℕ) → Among now.states.now s → In now.set.now s;
+}
+
+abbrev pub all_below {𝓁} : all_below-given {𝓁, _}
+all_below = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → below now.limit s ≡ true)
+      → (s : ℕ) → Among now.states.now s → below now.limit s ≡ true;
+}
+
+abbrev pub all_ranked {𝓁} : all_ranked-given {𝓁, _}
+all_ranked = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → 0 < level now.rank.now s)
+      → (s : ℕ) → Among now.states.now s → 0 < level now.rank.now s;
+}
+
+abbrev pub all_lower {𝓁} : all_lower-given {𝓁, _}
+all_lower = record {
+  loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → Lower now.goal.now now.rank.now now.bound s)
+      → (s : ℕ) → Among now.states.now s → Lower now.goal.now now.rank.now now.bound s;
+}
+
+abbrev pub none_visits {𝓁} : none_visits-given {𝓁, _}
+none_visits = record {
+  loop-hop = λ now. NoneVisits now.set.now now.hop-iterator → NoneVisits now.set.now now.hops.now;
+}
+
+abbrev pub follow {𝓁} : follow-given {𝓁, _}
+follow = record {
+  loop-hop = λ now. (end : ℕ)
+      → Walk now.out.now now.at now.hop-iterator end → Walk now.out.now now.start now.hops.now end;
+}
+
+-- Loops over an index keep: every state before it is fine.
+
+abbrev pub among {𝓁} : among-given {𝓁, _}
+among = record { loop-i = λ now. ⊤; loop-i-measure = λ now. length now.states - now.i }
+
+abbrev pub any_lower {𝓁} : any_lower-given {𝓁, _}
+any_lower = record { loop-i = λ now. ⊤; loop-i-measure = λ now. length now.states - now.i }
+
+abbrev pub closed {𝓁} : closed-given {𝓁, _}
+closed = record {
+  loop-s = λ now. (k t : ℕ) → k < now.s → In now.inside.now k → Step now.out.now k t → In now.inside.now t;
+  loop-s-measure = λ now. length now.inside - now.s;
+}
+
+abbrev pub complete {𝓁} : complete-given {𝓁, _}
+complete = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → Goes_on now.out.now k;
+  loop-s-measure = λ now. length now.out - now.s;
+}
+
+abbrev pub eventually {𝓁} : eventually-given {𝓁, _}
+eventually = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → Falls_at now.out.now now.goal.now now.rank.now k;
+  loop-s-measure = λ now. length now.rank - now.s;
+}
+
+abbrev pub recovers {𝓁} : recovers-given {𝓁, _}
+recovers = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → Sinks_at now.out.now now.goal.now now.rank.now k;
+  loop-s-measure = λ now. length now.rank - now.s;
+}
+
+abbrev pub subset {𝓁} : subset-given {𝓁, _}
+subset = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → In now.small.now k → In now.large.now k;
+  loop-s-measure = λ now. length now.small - now.s;
+}
+
+abbrev pub disjoint {𝓁} : disjoint-given {𝓁, _}
+disjoint = record {
+  loop-s = λ now. (k : ℕ) → k < now.s → In now.one.now k → ¬ In now.other.now k;
+  loop-s-measure = λ now. length now.one - now.s;
+}

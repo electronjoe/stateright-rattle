@@ -1,0 +1,473 @@
+-- Linear temporal logic on lassos. Nothing here speaks of code.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.sr_kernel.specs.Claims use place
+from Rattle.sr_kernel.specs.Lemmas.Places use place_after, place_before, place_bound, place_next
+from Rattle.sr_kernel_word.specs.Claims use Always_from, Often, Release, StronglyFair, Until, WeaklyFair, endless, repeated
+from Rattle.sr_kernel_word.specs.Parts use Column, Holds, Holds_at, after, bit, entry
+from Rattle.sr_kernel_word.types use Formula
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, inl, inr, length, ltb, not, refl, set, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length-set
+from native.Nat use mod-eq_of_lt, add-mod_right
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Places
+
+pub place_small : (knot size i : ℕ) → i < size → place knot size i ≡ i
+place_small knot size i small = go cases
+  where
+    cases : (i < knot) ⊎ (knot ≤ i)
+    cases = omega
+    go : (i < knot) ⊎ (knot ≤ i) → place knot size i ≡ i
+    go (inl before) = place_before knot size i before
+    go (inr after) =
+        let same : (i - knot) % (size - knot) ≡ i - knot = mod-eq_of_lt omega in
+        omega (place_after knot size i after)
+
+after_more : (size knot i : ℕ) → suc i < size → after size knot i ≡ suc i
+after_more size knot i more = grind
+
+after_last : (size knot i : ℕ) → size ≤ suc i → after size knot i ≡ knot
+after_last size knot i last = grind
+
+pub place_suc : (knot size i : ℕ) → knot < size → place knot size (suc i) ≡ after size knot (place knot size i)
+place_suc knot size i some = go (place_next knot size i some)
+  where
+    go : ((suc (place knot size i) < size) × (place knot size (suc i) ≡ suc (place knot size i)))
+            ⊎ ((suc (place knot size i) ≡ size) × (place knot size (suc i) ≡ knot))
+        → place knot size (suc i) ≡ after size knot (place knot size i)
+    go (inl (more, is)) = is ∙ sym (after_more size knot (place knot size i) more)
+    go (inr (last, is)) = is ∙ sym (after_last size knot (place knot size i) omega)
+
+-- What follows a position depends only on where it is written.
+place_shift : (knot size i m : ℕ) → knot < size
+    → place knot size (i + m) ≡ place knot size (place knot size i + m)
+place_shift knot size i zero some =
+    ap (place knot size) (let none : i + 0 ≡ i = omega in none)
+    ∙ sym (place_small knot size (place knot size i) (place_bound knot size i some))
+    ∙ ap (place knot size) (let none : place knot size i ≡ place knot size i + 0 = omega in none)
+place_shift knot size i (suc m) some =
+    ap (place knot size) (let next : i + suc m ≡ suc (i + m) = omega in next)
+    ∙ place_suc knot size (i + m) some
+    ∙ ap (after size knot) (place_shift knot size i m some)
+    ∙ sym (place_suc knot size (place knot size i + m) some)
+    ∙ ap (place knot size)
+        (let next : suc (place knot size i + m) ≡ place knot size i + suc m = omega in next)
+
+place_lap : (knot size i : ℕ) → knot < size → knot ≤ i
+    → place knot size (i + (size - knot)) ≡ place knot size i
+place_lap knot size i some after =
+    place_after knot size (i + (size - knot)) omega
+    ∙ ap (λ d. knot + d % (size - knot))
+        (let shift : i + (size - knot) - knot ≡ i - knot + (size - knot) = omega in shift)
+    ∙ ap (λ d. knot + d) (add-mod_right (i - knot) (size - knot))
+    ∙ sym (place_after knot size i after)
+
+place_size : (knot size : ℕ) → knot < size → place knot size size ≡ knot
+place_size knot size some =
+    ap (place knot size) (let lap : size ≡ knot + (size - knot) = omega in lap)
+    ∙ place_lap knot size knot some omega ∙ place_small knot size knot some
+
+-- Equivalences
+
+pub both : {A B C D : Type 0} → A ↔ B → C ↔ D → (A × C) ↔ (B × D)
+both one two = (λ it. (one.0 it.0, two.0 it.1), λ it. (one.1 it.0, two.1 it.1))
+
+pub either : {A B C D : Type 0} → A ↔ B → C ↔ D → (A ⊎ C) ↔ (B ⊎ D)
+either {A} {B} {C} {D} one two = (to, back)
+  where
+    to : A ⊎ C → B ⊎ D
+    to (inl it) = inl (one.0 it)
+    to (inr it) = inr (two.0 it)
+    back : B ⊎ D → A ⊎ C
+    back (inl it) = inl (one.1 it)
+    back (inr it) = inr (two.1 it)
+
+pub neither : {A B : Type 0} → A ↔ B → (¬ A) ↔ (¬ B)
+neither same = (λ no it. no (same.1 it), λ no it. no (same.0 it))
+
+pub chain : {A B C : Type 0} → A ↔ B → B ↔ C → A ↔ C
+chain one two = (λ it. two.0 (one.0 it), λ it. one.1 (two.1 it))
+
+pub flip : {A B : Type 0} → A ↔ B → B ↔ A
+flip same = (same.1, same.0)
+
+pub equal_bits : {a b : Bool} → a ≡ b → (a ≡ true) ↔ (b ≡ true)
+equal_bits same = (λ is. sym same ∙ is, λ is. same ∙ is)
+
+pub not_bit : (a : Bool) → (not a ≡ true) ↔ (¬ (a ≡ true))
+not_bit true = (λ is _. absurd (grind_qf only (is)), λ no. absurd (no refl))
+not_bit false = (λ _ is. grind_qf only (is), λ _. refl)
+
+pub and_bit : (a b : Bool) → ((a && b) ≡ true) ↔ ((a ≡ true) × (b ≡ true))
+and_bit true b = (λ is. (refl, is), λ is. is.1)
+and_bit false b = (λ is. absurd (grind_qf only (is)), λ is. is.0)
+
+pub or_bit : (a b : Bool) → ((a || b) ≡ true) ↔ ((a ≡ true) ⊎ (b ≡ true))
+or_bit true b = (λ _. inl refl, λ _. refl)
+or_bit false b = (inr, elim [ inl is ↦ absurd (grind_qf only (is)) | inr is ↦ is ])
+
+bit_or_not : (b : Bool) → (b ≡ true) ⊎ (¬ (b ≡ true))
+bit_or_not true = inl refl
+bit_or_not false = inr (λ is. grind_qf only (is))
+
+-- Until and release
+
+pub same_until : (P Q R S : ℕ → Type 0) → ((i : ℕ) → P i ↔ R i) → ((i : ℕ) → Q i ↔ S i)
+    → (i : ℕ) → Until P Q i ↔ Until R S i
+same_until P Q R S one two i =
+    (λ it. (it.0, it.1, (two it.0).0 it.2, λ k from before. (one k).0 (it.3 k from before)),
+      λ it. (it.0, it.1, (two it.0).1 it.2, λ k from before. (one k).1 (it.3 k from before)))
+
+until_step : (P Q : ℕ → Type 0) (i : ℕ) → (Q i ⊎ (P i × Until P Q (suc i))) ↔ Until P Q i
+until_step P Q i = (to, back)
+  where
+    onward : P i → (j : ℕ) → ((k : ℕ) → suc i ≤ k → k < j → P k)
+        → (k : ℕ) → k < j → (k ≡ i) ⊎ (suc i ≤ k) → P k
+    onward first j all k before (inl is) = subst P (sym is) first
+    onward first j all k before (inr after) = all k after before
+    to : Q i ⊎ (P i × Until P Q (suc i)) → Until P Q i
+    to (inl now) = (i, omega, now, λ k from before. absurd omega)
+    to (inr (first, j, after, then, all)) =
+        (j, omega, then, λ k from before. onward first j all k before omega)
+    split : (j : ℕ) → Q j → ((k : ℕ) → i ≤ k → k < j → P k) → (j ≡ i) ⊎ (suc i ≤ j)
+        → Q i ⊎ (P i × Until P Q (suc i))
+    split j then all (inl is) = inl (subst Q is then)
+    split j then all (inr after) =
+        inr (all i omega omega, (j, after, then, λ k from before. all k omega before))
+    back : Until P Q i → Q i ⊎ (P i × Until P Q (suc i))
+    back (j, after, then, all) = split j then all omega
+
+-- Two positions with the same future.
+pub until_moves : (P Q : ℕ → Type 0) (a b : ℕ)
+    → ((m : ℕ) → P (a + m) → P (b + m)) → ((m : ℕ) → Q (a + m) → Q (b + m))
+    → Until P Q a → Until P Q b
+until_moves P Q a b one two (j, after, then, all) =
+    (b + (j - a), omega,
+      two (j - a) (subst Q (let is : j ≡ a + (j - a) = omega in is) then),
+      λ k from before.
+        subst P (let is : b + (k - b) ≡ k = omega in is) (one (k - b) (all (a + (k - b)) omega omega)))
+
+find : (P : ℕ → Type 0) → ((i : ℕ) → P i ⊎ (¬ P i)) → (i m : ℕ)
+    → ((k : ℕ) × (i ≤ k) × (k < i + m) × P k) ⊎ ((k : ℕ) → i ≤ k → k < i + m → ¬ P k)
+find P decide i zero = inr (λ k from before. absurd omega)
+find P decide i (suc m) = go (find P decide i m) (decide (i + m))
+  where
+    last : ((k : ℕ) → i ≤ k → k < i + m → ¬ P k) → ¬ P (i + m)
+        → (k : ℕ) → i ≤ k → (k < i + m) ⊎ (k ≡ i + m) → ¬ P k
+    last none no k from (inl before) = none k from before
+    last none no k from (inr is) = λ it. no (subst P is it)
+    go : ((k : ℕ) × (i ≤ k) × (k < i + m) × P k) ⊎ ((k : ℕ) → i ≤ k → k < i + m → ¬ P k)
+        → P (i + m) ⊎ (¬ P (i + m))
+        → ((k : ℕ) × (i ≤ k) × (k < i + suc m) × P k) ⊎ ((k : ℕ) → i ≤ k → k < i + suc m → ¬ P k)
+    go (inl (k, from, before, it)) _ = inl (k, from, omega, it)
+    go (inr none) (inl it) = inl (i + m, omega, omega, it)
+    go (inr none) (inr no) = inr (λ k from before. last none no k from omega)
+
+pub dual : (P Q : ℕ → Type 0) → ((i : ℕ) → P i ⊎ (¬ P i)) → ((i : ℕ) → Q i ⊎ (¬ Q i))
+    → (i : ℕ) → (¬ Until (λ k. ¬ P k) (λ k. ¬ Q k) i) ↔ Release P Q i
+dual P Q decide_p decide_q i = (to, back)
+  where
+    chosen : (¬ Until (λ k. ¬ P k) (λ k. ¬ Q k) i) → (j : ℕ) → i ≤ j → ¬ Q j
+        → ((k : ℕ) × (i ≤ k) × (k < i + (j - i)) × P k) ⊎ ((k : ℕ) → i ≤ k → k < i + (j - i) → ¬ P k)
+        → Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k)
+    chosen never j after no (inl (k, from, before, it)) = inr (k, from, omega, it)
+    chosen never j after no (inr none) =
+        absurd (never (j, after, no, λ k from before. none k from omega))
+    to : (¬ Until (λ k. ¬ P k) (λ k. ¬ Q k) i) → Release P Q i
+    to never j after = elim (decide_q j) [
+      | inl it ↦ inl it
+      | inr no ↦ chosen never j after no (find P decide_p i (j - i))
+    ]
+    clash : (j : ℕ) → ¬ Q j → ((k : ℕ) → i ≤ k → k < j → ¬ P k)
+        → Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k) → ⊥
+    clash j no none (inl it) = no it
+    clash j no none (inr (k, from, before, it)) = none k from before it
+    back : Release P Q i → ¬ Until (λ k. ¬ P k) (λ k. ¬ Q k) i
+    back release (j, after, no, none) = clash j no none (release j after)
+
+-- Columns
+
+pub decided : (size knot : ℕ) (column : List Bool) (P : ℕ → Type 0) → Column size knot column P
+    → (i : ℕ) → P i ⊎ (¬ P i)
+decided size knot column P told i = go (bit_or_not (bit column (place knot size i)))
+  where
+    go : Holds column (place knot size i) ⊎ (¬ Holds column (place knot size i)) → P i ⊎ (¬ P i)
+    go (inl is) = inl ((told.1 i).0 is)
+    go (inr no) = inr (λ it. no ((told.1 i).1 it))
+
+-- A column that is right at the places written down is right everywhere, if `P` speaks only of places.
+pub column_of : (size knot : ℕ) (column : List Bool) (P : ℕ → Type 0) (value : ℕ → Bool)
+    → knot < size → length column ≡ size
+    → ((i : ℕ) → i < size → bit column i ≡ value i)
+    → ((i : ℕ) → (value (place knot size i) ≡ true) ↔ P i)
+    → Column size knot column P
+column_of size knot column P value some long each means =
+    (long, λ i. chain (equal_bits (each (place knot size i) (place_bound knot size i some))) (means i))
+
+-- The two sweeps
+
+-- `f` until `g`, from `i` and before `size`.
+abbrev pub Within : (f g : List Bool) → (size i : ℕ) → Type 0
+Within f g size i = (j : ℕ) × (i ≤ j) × (j < size) × Holds g j × ((k : ℕ) → i ≤ k → k < j → Holds f k)
+
+pub within_none : (f g : List Bool) (size : ℕ) → (false ≡ true) ↔ Within f g size size
+within_none f g size = (λ is. absurd (grind_qf only (is)), λ it. absurd (omega only (it.1, it.2)))
+
+pub within_step : (f g : List Bool) (size i : ℕ) (later : Bool) → i < size
+    → (later ≡ true) ↔ Within f g size (suc i)
+    → ((bit g i || (bit f i && later)) ≡ true) ↔ Within f g size i
+within_step f g size i later small told =
+    chain (or_bit (bit g i) (bit f i && later))
+      (chain (either (λ it. it, λ it. it) (chain (and_bit (bit f i) later) (both (λ it. it, λ it. it) told)))
+        (to, back))
+  where
+    onward : Holds f i → (j : ℕ) → ((k : ℕ) → suc i ≤ k → k < j → Holds f k)
+        → (k : ℕ) → k < j → (k ≡ i) ⊎ (suc i ≤ k) → Holds f k
+    onward first j all k before (inl is) = subst (Holds f) (sym is) first
+    onward first j all k before (inr after) = all k after before
+    to : Holds g i ⊎ (Holds f i × Within f g size (suc i)) → Within f g size i
+    to (inl now) = (i, omega, small, now, λ k from before. absurd omega)
+    to (inr (first, j, after, less, then, all)) =
+        (j, omega, less, then, λ k from before. onward first j all k before omega)
+    split : (j : ℕ) → j < size → Holds g j → ((k : ℕ) → i ≤ k → k < j → Holds f k)
+        → (j ≡ i) ⊎ (suc i ≤ j) → Holds g i ⊎ (Holds f i × Within f g size (suc i))
+    split j less then all (inl is) = inl (subst (Holds g) is then)
+    split j less then all (inr after) =
+        inr (all i omega omega, (j, after, less, then, λ k from before. all k omega before))
+    back : Within f g size i → Holds g i ⊎ (Holds f i × Within f g size (suc i))
+    back (j, after, less, then, all) = split j less then all omega
+
+held : (f : List Bool) (knot i : ℕ) → i < length f → Holds_at f knot i ↔ Holds f i
+held f knot i small = equal_bits (ap (bit f) (place_small knot (length f) i small))
+
+abbrev pub Later : (f g : List Bool) → (knot i : ℕ) → Type 0
+Later f g knot i = Until (Holds_at f knot) (Holds_at g knot) i
+
+moves : (f : List Bool) (knot a b : ℕ) → knot < length f
+    → place knot (length f) a ≡ place knot (length f) b
+    → (m : ℕ) → Holds_at f knot (a + m) → Holds_at f knot (b + m)
+moves f knot a b some same m =
+    subst (Holds f)
+        (place_shift knot (length f) a m some
+          ∙ ap (λ p. place knot (length f) (p + m)) same
+          ∙ sym (place_shift knot (length f) b m some))
+
+pub later_moves : (f g : List Bool) (knot a b : ℕ) → knot < length f → length f ≡ length g
+    → place knot (length f) a ≡ place knot (length f) b → Later f g knot a → Later f g knot b
+later_moves f g knot a b some long same =
+    until_moves (Holds_at f knot) (Holds_at g knot) a b (moves f knot a b some same)
+      (moves g knot a b (omega only (some, long))
+        (subst (λ size. place knot size a ≡ place knot size b) long same))
+
+-- Whatever comes comes within one lap.
+soon : (f g : List Bool) (knot : ℕ) → knot < length f → length f ≡ length g
+    → (fuel j : ℕ) → j ≤ fuel → knot ≤ j → Holds_at g knot j
+    → ((k : ℕ) → knot ≤ k → k < j → Holds_at f knot k)
+    → Within f g (length f) knot
+soon f g knot some long zero j within after then all =
+    (j, after, omega, (held g knot j (omega (some, long))).0 then, λ k from before. absurd omega)
+soon f g knot some long (suc fuel) j within after then all = split omega
+  where
+    lap : ℕ
+    lap = length f - knot
+    earlier : length f ≤ j → Holds_at g knot (j - lap)
+    earlier large =
+        subst (Holds g)
+            (ap (place knot (length g)) (let is : j ≡ (j - lap) + (length g - knot) = omega in is)
+              ∙ place_lap knot (length g) (j - lap) (omega only (some, long)) omega)
+          then
+    split : (j < length f) ⊎ (length f ≤ j) → Within f g (length f) knot
+    split (inl small) =
+        (j, after, small, (held g knot j (omega only (small, long))).0 then,
+          λ k from before. (held f knot k omega).0 (all k from before))
+    split (inr large) =
+        soon f g knot some long fuel (j - lap) omega omega (earlier large)
+          (λ k from before. all k from omega)
+
+pub lap_enough : (f g : List Bool) (knot : ℕ) → knot < length f → length f ≡ length g
+    → Within f g (length f) knot ↔ Later f g knot (length f)
+lap_enough f g knot some long = (to, back)
+  where
+    round : place knot (length f) (length f) ≡ place knot (length f) knot
+    round = place_size knot (length f) some ∙ sym (place_small knot (length f) knot some)
+    to : Within f g (length f) knot → Later f g knot (length f)
+    to (j, after, small, then, all) =
+        later_moves f g knot knot (length f) some long (sym round)
+          (j, after, (held g knot j (omega only (small, long))).1 then,
+            λ k from before. (held f knot k omega).1 (all k from before))
+    back : Later f g knot (length f) → Within f g (length f) knot
+    back later =
+        let (j, after, then, all) = later_moves f g knot (length f) knot some long round later in
+        soon f g knot some long j j omega after then all
+
+pub later_step : (f g : List Bool) (knot i : ℕ) (later : Bool) → i < length f → length f ≡ length g
+    → (later ≡ true) ↔ Later f g knot (suc i)
+    → ((bit g i || (bit f i && later)) ≡ true) ↔ Later f g knot i
+later_step f g knot i later small long told =
+    chain (or_bit (bit g i) (bit f i && later))
+      (chain (either (flip (held g knot i (omega only (small, long))))
+            (chain (and_bit (bit f i) later) (both (flip (held f knot i small)) told)))
+        (until_step (Holds_at f knot) (Holds_at g knot) i))
+
+-- Filling the column backward.
+pub filled : (f g column : List Bool) (knot i : ℕ) (value : Bool)
+    → i < length column → (value ≡ true) ↔ Later f g knot i
+    → ((k : ℕ) → suc i ≤ k → k < length column → Holds column k ↔ Later f g knot k)
+    → (k : ℕ) → i ≤ k → k < length column → Holds (set column i value) k ↔ Later f g knot k
+filled f g column knot i value small told rest k from before = split omega
+  where
+    split : (k ≡ i) ⊎ (suc i ≤ k) → Holds (set column i value) k ↔ Later f g knot k
+    split (inl is) =
+        subst (λ n. Holds (set column i value) n ↔ Later f g knot n) (sym is)
+          (chain (equal_bits (get_or-set_same column i value false small)) told)
+    split (inr after) =
+        chain (equal_bits (get_or-set-ne column i k value false omega)) (rest k after before)
+
+-- One lemma for each kind of formula
+
+pub told_constant : (size knot : ℕ) (column : List Bool) (value : Bool) → knot < size
+    → length column ≡ size → ((i : ℕ) → i < size → bit column i ≡ value)
+    → Column size knot column (λ _. value ≡ true)
+told_constant size knot column value some long each =
+    column_of size knot column (λ _. value ≡ true) (λ _. value) some long each (λ _. (λ it. it, λ it. it))
+
+pub told_atom : (size knot : ℕ) (column : List Bool) (atoms : List (List Bool)) (a : ℕ) → knot < size
+    → length column ≡ size → ((i : ℕ) → i < size → bit column i ≡ entry atoms a i)
+    → Column size knot column (λ i. endless atoms size knot a i ≡ true)
+told_atom size knot column atoms a some long each =
+    column_of size knot column (λ i. endless atoms size knot a i ≡ true) (entry atoms a) some long each
+      (λ _. (λ it. it, λ it. it))
+
+pub told_not : (size knot : ℕ) (f column : List Bool) (P : ℕ → Type 0) → knot < size
+    → Column size knot f P
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ not (bit f i))
+    → Column size knot column (λ i. ¬ P i)
+told_not size knot f column P some told long each =
+    column_of size knot column (λ i. ¬ P i) (λ i. not (bit f i)) some (long ∙ told.0)
+      (λ i small. each i (omega only (small, told.0)))
+      (λ i. chain (not_bit (bit f (place knot size i))) (neither (told.1 i)))
+
+pub told_and : (size knot : ℕ) (f g column : List Bool) (P Q : ℕ → Type 0) → knot < size
+    → Column size knot f P → Column size knot g Q
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ (bit f i && bit g i))
+    → Column size knot column (λ i. P i × Q i)
+told_and size knot f g column P Q some one two long each =
+    column_of size knot column (λ i. P i × Q i) (λ i. bit f i && bit g i) some (long ∙ one.0)
+      (λ i small. each i (omega only (small, one.0)))
+      (λ i. let p = place knot size i in chain (and_bit (bit f p) (bit g p)) (both (one.1 i) (two.1 i)))
+
+pub told_or : (size knot : ℕ) (f g column : List Bool) (P Q : ℕ → Type 0) → knot < size
+    → Column size knot f P → Column size knot g Q
+    → length column ≡ length f → ((i : ℕ) → i < length f → bit column i ≡ (bit f i || bit g i))
+    → Column size knot column (λ i. P i ⊎ Q i)
+told_or size knot f g column P Q some one two long each =
+    column_of size knot column (λ i. P i ⊎ Q i) (λ i. bit f i || bit g i) some (long ∙ one.0)
+      (λ i small. each i (omega only (small, one.0)))
+      (λ i. let p = place knot size i in chain (or_bit (bit f p) (bit g p)) (either (one.1 i) (two.1 i)))
+
+pub told_next : (size knot : ℕ) (f column : List Bool) (P : ℕ → Type 0) → knot < size
+    → Column size knot f P
+    → length column ≡ length f
+    → ((i : ℕ) → i < length f → bit column i ≡ bit f (after (length f) knot i))
+    → Column size knot column (λ i. P (suc i))
+told_next size knot f column P some told long each =
+    column_of size knot column (λ i. P (suc i)) (λ i. bit f (after size knot i)) some (long ∙ told.0)
+      (λ i small. each i (omega only (small, told.0)) ∙ ap (λ n. bit f (after n knot i)) told.0)
+      (λ i. chain (equal_bits (ap (bit f) (sym (place_suc knot size i some)))) (told.1 (suc i)))
+
+pub told_until : (size knot : ℕ) (f g column : List Bool) (P Q : ℕ → Type 0) → knot < size
+    → Column size knot f P → Column size knot g Q
+    → length column ≡ length f
+    → ((i : ℕ) → i < length f → Holds column i ↔ Later f g knot i)
+    → Column size knot column (Until P Q)
+told_until size knot f g column P Q some one two long each = (long ∙ one.0, means)
+  where
+    as_told : (h : List Bool) (R : ℕ → Type 0) → Column size knot h R → (i : ℕ) → Holds_at h knot i ↔ R i
+    as_told h R told i =
+        chain (equal_bits (ap (λ n. bit h (place knot n i)) told.0)) (told.1 i)
+    same : length f ≡ length g
+    same = one.0 ∙ sym two.0
+    much : knot < length f
+    much = omega only (some, one.0)
+    here : (i : ℕ) → place knot (length f) (place knot size i) ≡ place knot (length f) i
+    here i = ap (λ n. place knot n (place knot size i)) one.0
+        ∙ place_small knot size (place knot size i) (place_bound knot size i some)
+        ∙ ap (λ n. place knot n i) (sym one.0)
+    means : (i : ℕ) → Holds column (place knot size i) ↔ Until P Q i
+    means i =
+        chain (each (place knot size i) (omega only (place_bound knot size i some, one.0)))
+          (chain
+            (later_moves f g knot (place knot size i) i much same (here i),
+              later_moves f g knot i (place knot size i) much same (sym (here i)))
+            (same_until (Holds_at f knot) (Holds_at g knot) P Q (as_told f P one) (as_told g Q two) i))
+
+pub told_release : (size knot : ℕ) (f g column : List Bool) (P Q : ℕ → Type 0)
+    → Column size knot f P → Column size knot g Q
+    → Column size knot column (λ i. ¬ Until (λ k. ¬ P k) (λ k. ¬ Q k) i)
+    → Column size knot column (Release P Q)
+told_release size knot f g column P Q one two told =
+    (told.0, λ i. chain (told.1 i) (dual P Q (decided size knot f P one) (decided size knot g Q two) i))
+
+-- Fairness
+
+-- A position in the loop comes again after any `i`.
+again : (knot size p : ℕ) → knot < size → knot ≤ p → p < size → (i : ℕ)
+    → (j : ℕ) × (i ≤ j) × (knot ≤ j) × (place knot size j ≡ p)
+again knot size p some after small zero = (p, omega, after, place_small knot size p small)
+again knot size p some after small (suc i) = go (again knot size p some after small i)
+  where
+    go : (j : ℕ) × (i ≤ j) × (knot ≤ j) × (place knot size j ≡ p)
+        → (j : ℕ) × (suc i ≤ j) × (knot ≤ j) × (place knot size j ≡ p)
+    go (j, from, past, is) = (j + (size - knot), omega, omega, place_lap knot size j some past ∙ is)
+
+place_past : (knot size i : ℕ) → knot < size → knot ≤ i → knot ≤ place knot size i
+place_past knot size i some after = omega (place_after knot size i after)
+
+-- Infinitely often is somewhere in the loop.
+pub often_in_loop : (column : List Bool) (knot : ℕ) → knot < length column
+    → ((i : ℕ) × (knot ≤ i) × Holds column i) ↔ Often (repeated column knot)
+often_in_loop column knot some = (to, back)
+  where
+    small : (i : ℕ) → Holds column i → (i < length column) ⊎ (length column ≤ i) → i < length column
+    small i is (inl less) = less
+    small i is (inr more) = absurd (grind_qf only (is, get_or-eq_default column false more))
+    to : (i : ℕ) × (knot ≤ i) × Holds column i → Often (repeated column knot)
+    to (p, after, is) i =
+        let (j, from, _, at) = again knot (length column) p some after (small p is omega) i in
+        (j, from, subst (Holds column) (sym at) is)
+    back : Often (repeated column knot) → (i : ℕ) × (knot ≤ i) × Holds column i
+    back often =
+        let (j, from, is) = often knot in
+        (place knot (length column) j, place_past knot (length column) j some from, is)
+
+-- Weak fairness holds if the loop has a position where the class is disabled or taken, and only then.
+pub weak_if : (enabled taken : List Bool) (knot i : ℕ) → knot < length enabled
+    → length taken ≡ length enabled → knot ≤ i → i < length enabled
+    → (bit enabled i ≡ false) ⊎ Holds taken i
+    → WeaklyFair (repeated enabled knot) (repeated taken knot)
+weak_if enabled taken knot i some long after small (inl off) (from, always) =
+    let (j, later, _, at) = again knot (length enabled) i some after small from in
+    absurd (grind_qf only (always j later, off, ap (bit enabled) at))
+weak_if enabled taken knot i some long after small (inr on) _ =
+    (often_in_loop taken knot (omega only (some, long))).0 (i, after, on)
+
+pub weak_only_if : (enabled taken : List Bool) (knot : ℕ) → knot < length enabled
+    → length taken ≡ length enabled
+    → ((i : ℕ) → knot ≤ i → i < length enabled → Holds enabled i × (bit taken i ≡ false))
+    → ¬ WeaklyFair (repeated enabled knot) (repeated taken knot)
+weak_only_if enabled taken knot some long all fair =
+    let much : knot < length taken = omega only (some, long) in
+    let (i, after, is) = (often_in_loop taken knot much).1 (fair (knot, always)) in
+    off i after is omega
+  where
+    always : (j : ℕ) → knot ≤ j → repeated enabled knot j ≡ true
+    always j from =
+        (all (place knot (length enabled) j) (place_past knot (length enabled) j some from)
+          (place_bound knot (length enabled) j some)).0
+    off : (i : ℕ) → knot ≤ i → Holds taken i → (i < length enabled) ⊎ (length enabled ≤ i) → ⊥
+    off i after is (inl small) = grind_qf only (is, (all i after small).1)
+    off i after is (inr large) =
+        grind_qf only (is, get_or-eq_default taken false (omega only (large, long)))

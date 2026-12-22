@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+//! Runs the proved checkers on small graphs. The proofs say what `true` means. This checks that good
+//! certificates get a `true`, which no theorem says, and samples bad ones.
+
+use sr_kernel::{complete, escapes, eventually, invariant, lasso, reaches, recovers, trapped};
+
+/// 0 -> 1 -> 2 -> 1, and 0 -> 3 with a loop. State 4 isn't reachable.
+fn graph() -> Vec<Vec<usize>> {
+    vec![vec![1, 3], vec![2], vec![1], vec![3], vec![0]]
+}
+
+fn main() {
+    let out = graph();
+    let roots = [0];
+    let (yes, no) = (true, false);
+
+    // Every reachable state, and what may go wrong with a certificate for it.
+    let inside = [yes, yes, yes, yes, no];
+    assert!(invariant(&out, &roots, &inside, &inside));
+    assert!(!invariant(&out, &roots, &inside, &[yes, yes, yes, no, yes]));
+    assert!(!invariant(&out, &roots, &[yes, yes, yes, no, no], &[yes; 5]));
+    assert!(!invariant(&out, &roots, &[no, yes, yes, yes, yes], &[yes; 5]));
+    assert!(!invariant(&out, &roots, &inside, &[yes; 3]));
+    assert!(!invariant(&out, &roots, &[], &[yes; 5]));
+    assert!(!invariant(&out, &[7], &inside, &inside));
+    assert!(invariant(&out, &[], &[], &[]));
+
+    assert!(reaches(&out, &roots, 0, &[(0, 0), (1, 0), (2, 0)], 1));
+    assert!(reaches(&out, &roots, 0, &[], 0));
+    assert!(!reaches(&out, &roots, 0, &[(0, 0), (1, 0)], 1));
+    assert!(!reaches(&out, &roots, 0, &[(0, 0), (2, 0)], 1));
+    assert!(!reaches(&out, &roots, 0, &[(0, 2)], 1));
+    assert!(!reaches(&out, &roots, 4, &[(4, 0)], 0));
+    assert!(!reaches(&out, &[9], 9, &[(9, 0)], 0));
+
+    assert!(complete(&out, &roots));
+    assert!(!complete(&[vec![1], vec![]], &roots));
+    assert!(!complete(&[vec![1]], &roots));
+    assert!(!complete(&[], &roots));
+
+    // Every path visits 1 or 3.
+    let goal = [no, yes, no, yes, no];
+    assert!(eventually(&out, &roots, &goal, &[1]));
+    assert!(eventually(&out, &roots, &goal, &[5, 0, 0, 0, 6]));
+    assert!(!eventually(&out, &roots, &goal, &[]));
+    assert!(!eventually(&out, &roots, &goal, &[usize::MAX]));
+    assert!(!eventually(&out, &roots, &[no, yes, no, no, no], &[2, 0, 0, 1]));
+    assert!(!eventually(&out, &roots, &[no; 5], &[3, 2, 1, 1, 4]));
+
+    assert!(lasso(&out, &roots, 0, &[(0, 0)], &[(1, 0), (2, 0)]));
+    assert!(lasso(&out, &roots, 0, &[(0, 1)], &[(3, 0)]));
+    assert!(lasso(&[vec![0]], &roots, 0, &[], &[(0, 0)]));
+    assert!(!lasso(&out, &roots, 0, &[(0, 0)], &[]));
+    assert!(!lasso(&out, &roots, 0, &[(0, 0)], &[(1, 0)]));
+    assert!(!lasso(&out, &roots, 0, &[(0, 1)], &[(1, 0), (2, 0)]));
+    assert!(!lasso(&out, &roots, 1, &[], &[(1, 0), (2, 0)]));
+    assert!(!lasso(&out, &roots, 0, &[(0, usize::MAX)], &[(3, 0)]));
+
+    assert!(escapes(&out, &roots, &[no, yes, yes, no, yes], 0, &[(0, 1)], &[(3, 0)]));
+    assert!(!escapes(&out, &roots, &goal, 0, &[(0, 1)], &[(3, 0)]));
+    assert!(!escapes(&out, &roots, &[yes], 0, &[(0, 1)], &[(3, 0)]));
+
+    // From each reachable state, 1 or 3 can be reached.
+    assert!(recovers(&out, &roots, &goal, &[2, 1, 2, 1, 0]));
+    assert!(!recovers(&out, &roots, &goal, &[2, 1, 2, 0, 0]));
+    assert!(!recovers(&out, &roots, &[no, yes, no, no, no], &[3, 1, 2, 1, 0]));
+    assert!(!recovers(&out, &roots, &goal, &[1, 1, 1, 1, 0]));
+    assert!(!recovers(&out, &roots, &goal, &[2, 1, 2, 1, 0, 1]));
+
+    let from_three = [no, no, no, yes, no];
+    let one = [no, yes, no, no, no];
+    assert!(trapped(&out, &roots, &one, 0, &[(0, 1)], 3, &from_three));
+    assert!(!trapped(&out, &roots, &goal, 0, &[(0, 1)], 3, &from_three));
+    assert!(!trapped(&out, &roots, &one, 0, &[(0, 0)], 1, &from_three));
+    assert!(!trapped(&out, &roots, &one, 0, &[], 0, &[yes, no, no, yes, no]));
+}

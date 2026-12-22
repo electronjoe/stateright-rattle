@@ -1,0 +1,53 @@
+-- What the answers claim. To audit them, read this file, `place` in the specs of `sr_kernel`, and the
+-- `ensures` clauses of the public functions in src/lib.rt.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel.specs.Claims use place
+from Rattle.sr_kernel_word.types use Formula
+from RattleGenerated.Prelude use Bool, List, [], false, length, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+
+-- An endless word: whether each atom is true at each position.
+abbrev pub Word : Type 0
+Word = (atom position : ℕ) → Bool
+
+-- `Q` holds at `i` or later, and `P` holds from `i` until then.
+abbrev pub Until : (P Q : ℕ → Type 0) → ℕ → Type 0
+Until P Q i = (j : ℕ) × (i ≤ j) × Q j × ((k : ℕ) → i ≤ k → k < j → P k)
+
+-- `Q` holds from `i` on, up to and including the first position where `P` holds, if there is one.
+abbrev pub Release : (P Q : ℕ → Type 0) → ℕ → Type 0
+Release P Q i = (j : ℕ) → i ≤ j → Q j ⊎ ((k : ℕ) × (i ≤ k) × (k < j) × P k)
+
+-- The usual meaning of linear temporal logic at a position of an endless word.
+abbrev pub Truth : Formula → Word → ℕ → Type 0
+Truth (Formula.Const value) word i = value ≡ true
+Truth (Formula.Atom a) word i = word a i ≡ true
+Truth (Formula.Not f) word i = ¬ Truth f word i
+Truth (Formula.And f g) word i = Truth f word i × Truth g word i
+Truth (Formula.Or f g) word i = Truth f word i ⊎ Truth g word i
+Truth (Formula.Next f) word i = Truth f word (suc i)
+Truth (Formula.Until f g) word i = Until (Truth f word) (Truth g word) i
+Truth (Formula.Release f g) word i = Release (Truth f word) (Truth g word) i
+
+-- The endless word that `atoms` describes: `size` positions, the last of them followed by `knot`.
+abbrev pub endless : (atoms : List (List Bool)) → (size knot : ℕ) → Word
+endless atoms size knot a i = get_or (get_or atoms a []) (place knot size i) false
+
+-- The same for one column of bits.
+abbrev pub repeated : (column : List Bool) → (knot : ℕ) → ℕ → Bool
+repeated column knot i = get_or column (place knot (length column) i) false
+
+abbrev pub Always_from : (ℕ → Bool) → ℕ → Type 0
+Always_from bits i = (j : ℕ) → i ≤ j → bits j ≡ true
+
+abbrev pub Often : (ℕ → Bool) → Type 0
+Often bits = (i : ℕ) → (j : ℕ) × (i ≤ j) × (bits j ≡ true)
+
+-- FG enabled → GF taken
+abbrev pub WeaklyFair : (enabled taken : ℕ → Bool) → Type 0
+WeaklyFair enabled taken = ((i : ℕ) × Always_from enabled i) → Often taken
+
+-- GF enabled → GF taken
+abbrev pub StronglyFair : (enabled taken : ℕ → Bool) → Type 0
+StronglyFair enabled taken = Often enabled → Often taken

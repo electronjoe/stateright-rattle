@@ -1,0 +1,167 @@
+-- Why the certificates suffice. Nothing here speaks of code.
+
+from Rattle.sr_kernel.specs.Claims use
+    Among, Avoidable, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    hop_at, move, place, slot_at, state_at, stay
+from Rattle.sr_kernel.specs.Parts use Closed, Falls_at, Goes_on, Lower, NoneVisits, Sinks_at, below, level, member
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use ltb-eq-true_iff
+from native.List use get_elem?, get_or, get_or-eq_default
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Finite paths
+
+pub lead_on : (out : Graph) (s t u : ℕ) → Step out s t → Leads out t u → Leads out s u
+lead_on out s t u first stay = move _ _ stay first
+lead_on out s t u first (move v w path step) = move v w (lead_on out s t v first path) step
+
+pub walk_leads : (out : Graph) (s : ℕ) (hops : List (ℕ × ℕ)) (end : ℕ) → Walk out s hops end → Leads out s end
+walk_leads out s [] end walk = subst (Leads out s) walk stay
+walk_leads out s (hop ∷ hops) end walk =
+    lead_on out s walk.1 end (hop.1, walk.2) (walk_leads out walk.1 hops end walk.3)
+
+pub stays_inside : (out : Graph) (inside : List Bool) (s t : ℕ)
+    → ((k l : ℕ) → In inside k → Step out k l → In inside l)
+    → In inside s → Leads out s t → In inside t
+stays_inside out inside s t keeps start stay = start
+stays_inside out inside s u keeps start (move t v path step) =
+    keeps t v (stays_inside out inside s t keeps start path) step
+
+pub closed_holds : (out : Graph) (roots : List ℕ) (inside : List Bool) (s : ℕ)
+    → Closed out roots inside → Reachable out roots s → In inside s
+closed_holds out roots inside s closed reached =
+    stays_inside out inside reached.0 s closed.1 (closed.0 reached.0 reached.1) reached.2
+
+-- Ranks
+
+in_or_not : (set : List Bool) (s : ℕ) → In set s ⊎ (member set s ≡ false)
+in_or_not set s = go (member set s) refl
+  where
+    go : (b : Bool) → member set s ≡ b → In set s ⊎ (member set s ≡ false)
+    go true is = inl is
+    go false is = inr is
+
+pub visits : (out : Graph) (goal : List Bool) (rank : List ℕ) (walk : ℕ → ℕ)
+    → ((s : ℕ) → Falls_at out goal rank s)
+    → ((i : ℕ) → Step out (walk i) (walk (suc i)))
+    → (fuel i : ℕ) → level rank (walk i) ≤ fuel
+    → In goal (walk i) ⊎ (0 < level rank (walk i))
+    → (j : ℕ) × In goal (walk j)
+visits out goal rank walk falls steps fuel i within (inl there) = (i, there)
+visits out goal rank walk falls steps zero i within (inr more) = absurd omega
+visits out goal rank walk falls steps (suc fuel) i within (inr more) =
+    go (visits out goal rank walk falls steps fuel (suc i)) (in_or_not goal (walk i))
+  where
+    next : (level rank (walk (suc i)) ≤ fuel
+              → In goal (walk (suc i)) ⊎ (0 < level rank (walk (suc i))) → (j : ℕ) × In goal (walk j))
+        → Lower goal rank (level rank (walk i)) (walk (suc i)) → (j : ℕ) × In goal (walk j)
+    next later (inl there) = (suc i, there)
+    next later (inr lower) = later omega (inr lower.0)
+    go : (level rank (walk (suc i)) ≤ fuel
+              → In goal (walk (suc i)) ⊎ (0 < level rank (walk (suc i))) → (j : ℕ) × In goal (walk j))
+        → In goal (walk i) ⊎ (member goal (walk i) ≡ false) → (j : ℕ) × In goal (walk j)
+    go later (inl there) = (i, there)
+    go later (inr not_yet) = next later (falls (walk i) more not_yet (walk (suc i)) (steps i))
+
+pub inevitable : (out : Graph) (roots : List ℕ) (goal : List Bool) (rank : List ℕ) (most : ℕ)
+    → ((s : ℕ) → Among roots s → Lower goal rank most s)
+    → ((s : ℕ) → Falls_at out goal rank s) → Inevitable out roots goal
+inevitable out roots goal rank most start falls walk run =
+    visits out goal rank walk falls run.1 (level rank (walk 0)) 0 omega (first (start (walk 0) run.0))
+  where
+    first : Lower goal rank most (walk 0) → In goal (walk 0) ⊎ (0 < level rank (walk 0))
+    first (inl there) = inl there
+    first (inr lower) = inr lower.0
+
+pub stays_ranked : (out : Graph) (goal : List Bool) (rank : List ℕ) (s t : ℕ)
+    → ((s : ℕ) → Sinks_at out goal rank s) → 0 < level rank s → Leads out s t → 0 < level rank t
+stays_ranked out goal rank s t sinks more stay = more
+stays_ranked out goal rank s u sinks more (move t v path step) =
+    (sinks t (stays_ranked out goal rank s t sinks more path)).0 v step
+
+pub sinks_down : (out : Graph) (goal : List Bool) (rank : List ℕ)
+    → ((s : ℕ) → Sinks_at out goal rank s) → (fuel s : ℕ) → level rank s ≤ fuel → 0 < level rank s
+    → (t : ℕ) × Leads out s t × In goal t
+sinks_down out goal rank sinks zero s within more = absurd omega
+sinks_down out goal rank sinks (suc fuel) s within more =
+    go (sinks_down out goal rank sinks fuel) (sinks s more)
+  where
+    go : ((t : ℕ) → level rank t ≤ fuel → 0 < level rank t → (u : ℕ) × Leads out t u × In goal u)
+        → ((t : ℕ) → Step out s t → 0 < level rank t)
+            × (In goal s ⊎ ((t : ℕ) × Step out s t × (level rank t < level rank s)))
+        → (t : ℕ) × Leads out s t × In goal t
+    go below (keeps, inl there) = (s, stay, there)
+    go below (keeps, inr (t, step, lower)) =
+        let rest = below t omega (keeps t step) in (rest.0, lead_on out s t rest.0 step rest.1, rest.2)
+
+pub recoverable : (out : Graph) (roots : List ℕ) (goal : List Bool) (rank : List ℕ)
+    → ((s : ℕ) → Among roots s → 0 < level rank s)
+    → ((s : ℕ) → Sinks_at out goal rank s) → Recoverable out roots goal
+recoverable out roots goal rank start sinks s reached =
+    sinks_down out goal rank sinks (level rank s) s omega
+      (stays_ranked out goal rank reached.0 s sinks (start reached.0 reached.1) reached.2)
+
+pub trapped_inside : (out : Graph) (goal inside : List Bool) (end : ℕ)
+    → Closed out [ end ] inside
+    → ((s : ℕ) → In inside s → ¬ In goal s)
+    → (t : ℕ) → Leads out end t → ¬ In goal t
+trapped_inside out goal inside end closed apart t path =
+    apart t (stays_inside out inside end t closed.1 (closed.0 end (0, refl)) path)
+
+pub not_recoverable : (out : Graph) (roots : List ℕ) (goal : List Bool) (end : ℕ)
+    → Reachable out roots end → ((t : ℕ) → Leads out end t → ¬ In goal t)
+    → ¬ Recoverable out roots goal
+not_recoverable out roots goal end reached never recovers =
+    let (t, path, there) = recovers end reached in never t path there
+
+pub goes_on : (out : Graph) (roots : List ℕ)
+    → ((s : ℕ) → Among roots s → below (length out) s ≡ true)
+    → ((s : ℕ) → s < length out → Goes_on out s)
+    → (s : ℕ) → Reachable out roots s → (t : ℕ) × Step out s t
+goes_on out roots start all s (root, among, path) = (all s (small s (inside s path))).0
+  where
+    small : (t : ℕ) → below (length out) t ≡ true → t < length out
+    small t is = (ltb-eq-true_iff t (length out)).0 is
+    inside : (t : ℕ) → Leads out root t → below (length out) t ≡ true
+    inside t stay = start root among
+    inside u (move t v path step) = (all t (small t (inside t path))).1 v step
+
+-- Loops over an index check one state at a time.
+pub one_more : (P : ℕ → Type 0) (s next : ℕ) → next ≡ s + 1
+    → ((k : ℕ) → k < s → P k) → P s → (k : ℕ) → k < next → P k
+one_more P s next is before here k small = split omega
+  where
+    split : (k < s) ⊎ (s ≡ k) → P k
+    split (inl less) = before k less
+    split (inr same) = subst P same here
+
+-- A state past the end has no rank.
+pub ranked_only : (P : ℕ → Type 0) (rank : List ℕ)
+    → ((s : ℕ) → s < length rank → 0 < level rank s → P s) → (s : ℕ) → 0 < level rank s → P s
+ranked_only P rank all s more = split omega
+  where
+    split : (s < length rank) ⊎ (length rank ≤ s) → P s
+    split (inl small) = all s small more
+    split (inr large) = absurd (omega only (more, get_or-eq_default rank 0 large))
+
+pub falls_everywhere : (out : Graph) (goal : List Bool) (rank : List ℕ)
+    → ((s : ℕ) → s < length rank → Falls_at out goal rank s) → (s : ℕ) → Falls_at out goal rank s
+falls_everywhere out goal rank all = ranked_only
+    (λ s. member goal s ≡ false → (t : ℕ) → Step out s t → Lower goal rank (level rank s) t) rank all
+
+pub sinks_everywhere : (out : Graph) (goal : List Bool) (rank : List ℕ)
+    → ((s : ℕ) → s < length rank → Sinks_at out goal rank s) → (s : ℕ) → Sinks_at out goal rank s
+sinks_everywhere out goal rank all = ranked_only
+    (λ s. ((t : ℕ) → Step out s t → 0 < level rank t)
+        × (In goal s ⊎ ((t : ℕ) × Step out s t × (level rank t < level rank s)))) rank all
+
+pub goes_if : (out : Graph) (s : ℕ) (targets : List ℕ) → targets ≡ get_or out s [] → 0 < length targets
+    → ((t : ℕ) → Among targets t → below (length out) t ≡ true) → Goes_on out s
+goes_if out s targets is some all = (first targets is some, λ t step. all t (subst (λ row. Among row t) (sym is) step))
+  where
+    first : (row : List ℕ) → row ≡ get_or out s [] → 0 < length row → (t : ℕ) × Step out s t
+    first [] is none = absurd omega
+    first (t ∷ rest) is some = (t, subst (λ row. Among row t) is (0, refl))
