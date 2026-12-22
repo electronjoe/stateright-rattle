@@ -106,8 +106,11 @@ fn hops<P: Peer>(g: &Graph<Remote<P>>, path: &[Hop]) -> Value {
     Value::List(out)
 }
 
-fn trace<P: Peer>(g: &Graph<Remote<P>>, t: &Trace) -> Result<Value, String> {
-    if !g.replay(t) {
+fn trace<P: Peer>(model: &Remote<P>, g: &Graph<Remote<P>>, t: &Trace) -> Result<Value, String> {
+    let replayed = g.replay(t);
+    // What went wrong with the client says more than that the replay failed.
+    model.result(())?;
+    if !replayed {
         return Err("Client transition replay failed".to_string());
     }
     Ok(Value::object(vec![
@@ -190,11 +193,11 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
             Verdict::Unreachable => fields.push(("verdict", Value::text("Unreachable"))),
             Verdict::Witness(t) => {
                 fields.push(("verdict", Value::text("Witness")));
-                fields.push(("trace", trace(&g, &t)?));
+                fields.push(("trace", trace(&model, &g, &t)?));
             }
             Verdict::Violated(t) => {
                 fields.push(("verdict", Value::text("Violated")));
-                fields.push(("trace", trace(&g, &t)?));
+                fields.push(("trace", trace(&model, &g, &t)?));
             }
             Verdict::Inconclusive(r) => {
                 results.push(undecided(&r));
