@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+use crate::fingerprint;
+use sr_util::HashableHashMap;
+
+pub fn different_hash_if_items_differ() {
+    let mut map = HashableHashMap::new();
+    map.insert("one", 1);
+    map.insert("two", 2);
+    map.insert("three", 3);
+    let fp1 = fingerprint(&map);
+
+    // Same keys as the first map (different values).
+    let mut map = HashableHashMap::new();
+    map.insert("one", 4);
+    map.insert("two", 5);
+    map.insert("three", 6);
+    let fp2 = fingerprint(&map);
+
+    // Same values as the first map (different keys).
+    let mut map = HashableHashMap::new();
+    map.insert("four", 1);
+    map.insert("five", 2);
+    map.insert("six", 3);
+    let fp3 = fingerprint(&map);
+
+    assert_ne!(fp1, fp2);
+    assert_ne!(fp1, fp3);
+    assert_ne!(fp2, fp3);
+}
+
+pub fn insertion_order_is_irrelevant() {
+    let mut map = HashableHashMap::new();
+    map.insert("one", 1);
+    map.insert("two", 2);
+    map.insert("three", 3);
+    let fp1 = fingerprint(&map);
+
+    let mut map = HashableHashMap::new();
+    map.insert("three", 3);
+    map.insert("one", 1);
+    map.insert("two", 2);
+    let fp2 = fingerprint(&map);
+
+    assert_eq!(fp1, fp2);
+}
+
+pub fn can_hash_map_of_maps() {
+    // This is a regression test for a case that used to cause `hash` to panic.
+    let mut map = HashableHashMap::new();
+    map.insert("key", {
+        let mut map = HashableHashMap::new();
+        map.insert("key", "value");
+        map
+    });
+    fingerprint(&map); // No assertion as this test is just checking for a panic.
+}

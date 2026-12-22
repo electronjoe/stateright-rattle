@@ -6,6 +6,7 @@
 //! example like a [`register::Register`]. A [`ConsistencyTester`] records the calls and returns of
 //! several threads and decides whether some total order of them explains what was returned.
 
+pub mod history;
 mod linearizability;
 pub mod register;
 mod sequential_consistency;

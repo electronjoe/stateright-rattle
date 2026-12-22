@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+//! Isolation anomalies of versioned transactions, from cycles in their dependency graph.
+
+use super::{MAX_OPERATIONS, Report, Transaction};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+
+const MAX_ACCESSES: usize = 64;
+
+/// The writer of each version of each item. Versions can have gaps, and aren't times.
+type Writers<'a> = BTreeMap<&'a str, BTreeMap<u64, usize>>;
+
+/// The successors of each transaction.
+type Graph = Vec<BTreeSet<usize>>;
+
+pub(super) fn check(tx: &[Transaction]) -> Result<Report, String> {
+    let mut large = tx.len() > MAX_OPERATIONS;
+    for t in tx {
+        large = large || t.reads.len() + t.writes.len() > MAX_ACCESSES;
+    }
+    if large {
+        return Ok(Report::limit("at most 64 transactions and 64 accesses per transaction"));
+    }
+
+    // Aborted writes are kept only to find G1a.
+    let mut writers: Writers<'_> = BTreeMap::new();
+    let mut committed: Writers<'_> = BTreeMap::new();
+    for (i, t) in tx.iter().enumerate() {
+        if t.reads.is_empty() && t.writes.is_empty() {
+            return Err(format!("empty transaction at {}", i));
+        }
+        for (key, &version) in &t.writes {
+            if version == 0
+                || writers.entry(key.as_str()).or_default().insert(version, i).is_some()
+            {
+                return Err(format!("initial or duplicate version at {} for {}", i, key));
+            }
+            if !t.aborted {
+                committed.entry(key.as_str()).or_default().insert(version, i);
+            }
+        }
+    }
+
+    let mut report = Report::clean();
+    // Dependencies (ww and wr), and antidependencies (rw).
+    let mut flow: Graph = vec![BTreeSet::new(); tx.len()];
+    let mut anti: Graph = vec![BTreeSet::new(); tx.len()];
+    for versions in committed.values() {
+        let mut last = None;
+        for &w in versions.values() {
+            if let Some(v) = last {
+                flow[v].insert(w); // ww
+            }
+            last = Some(w);
+        }
+    }
+    for (i, t) in tx.iter().enumerate() {
+        for (key, &version) in &t.reads {
+            if version != 0 {
+                let writer = match writers.get(key.as_str()) {
+                    Some(versions) => versions.get(&version).copied(),
+                    None => None,
+                };
+                let Some(w) = writer else {
+                    return Err(format!("unknown writer at {} for {} version {}", i, key, version));
+                };
+                if w == i {
+                    return Err(format!("read of own future write at {} for {}", i, key));
+                }
+                if !t.aborted {
+                    if tx[w].aborted {
+                        report.record("G1a", vec![w, i]);
+                        continue;
+                    }
+                    flow[w].insert(i); // wr
+                }
+            }
+            if t.aborted {
+                continue;
+            }
+            let Some(versions) = committed.get(key.as_str()) else {
+                continue;
+            };
+            let mut later = versions.range((Bound::Excluded(version), Bound::Unbounded));
+            if let Some((&next, &w)) = later.next() {
+                if w != i {
+                    anti[i].insert(w); // rw
+                    if let Some(&own) = t.writes.get(key) {
+                        if own > next {
+                            report.record("P4", vec![i, w]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all = flow.clone();
+    for (i, row) in anti.iter().enumerate() {
+        for &w in row {
+            all[i].insert(w);
+        }
+    }
+    find_cycle(&mut report, "G1c", &flow, &flow);
+    find_cycle(&mut report, "G-single", &anti, &flow);
+    find_cycle(&mut report, "G2-item", &anti, &all);
+    long_fork(tx, &committed, &mut report);
+    Ok(report)
+}
+
+/// Records the first edge of `first` that a path of `rest` closes to a cycle. The two are separate
+/// because an rw edge counts as one even if a ww or wr edge has the same ends.
+fn find_cycle(report: &mut Report, kind: &'static str, first: &Graph, rest: &Graph) {
+    for (from, row) in first.iter().enumerate() {
+        for &to in row {
+            if let Some(path) = shortest_path(rest, to, from) {
+                // From `from` along the edge, and back up to the node before it.
+                let mut cycle = vec![from];
+                cycle.extend_from_slice(&path[..path.len() - 1]);
+                report.record(kind, cycle);
+                return;
+            }
+        }
+    }
+}
+
+/// A breadth-first search for a path with both its ends.
+fn shortest_path(graph: &Graph, from: usize, to: usize) -> Option<Vec<usize>> {
+    let mut parent = vec![None; graph.len()];
+    parent[from] = Some(from);
+    let mut queue = VecDeque::new();
+    queue.push_back(from);
+    while let Some(node) = queue.pop_front() {
+        if node == to {
+            let mut path = vec![to];
+            let mut at = to;
+            while at != from {
+                at = parent[at]?;
+                path.push(at);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &next in &graph[node] {
+            if parent[next].is_none() {
+                parent[next] = Some(node);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+/// Two readers that see the updates of two writers in opposite orders. The writers have no item in
+/// common. Versions are compared, so there can be other committed writes in between.
+fn long_fork(tx: &[Transaction], committed: &Writers<'_>, report: &mut Report) {
+    for (i, a) in tx.iter().enumerate() {
+        for (j, b) in tx[..i].iter().enumerate() {
+            if a.aborted || b.aborted {
+                continue;
+            }
+            let mut newer = BTreeSet::new();
+            let mut older = BTreeSet::new();
+            for (key, &av) in &a.reads {
+                let (Some(&bv), Some(versions)) = (b.reads.get(key), committed.get(key.as_str()))
+                else {
+                    continue;
+                };
+                let known = |v: u64| v == 0 || versions.contains_key(&v);
+                if av == bv || !known(av) || !known(bv) {
+                    continue;
+                }
+                let w = versions[&av.max(bv)];
+                if w != i && w != j {
+                    if av > bv {
+                        newer.insert(w);
+                    } else {
+                        older.insert(w);
+                    }
+                }
+            }
+            for &x in &newer {
+                for &y in &older {
+                    if disjoint(&tx[x].writes, &tx[y].writes) {
+                        report.record("Long Fork", vec![x, i, y, j]);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn disjoint(a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>) -> bool {
+    for key in a.keys() {
+        if b.contains_key(key) {
+            return false;
+        }
+    }
+    true
+}

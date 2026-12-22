@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+//! The original's test of a panic on an insertion out of order is left out, since a panic ends the
+//! process. Its `can_rewrite` belongs with `Rewrite`.
+use sr_util::DenseNatMap;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Id(usize);
+
+impl From<usize> for Id {
+    fn from(n: usize) -> Id {
+        Id(n)
+    }
+}
+
+impl From<Id> for usize {
+    fn from(id: Id) -> usize {
+        id.0
+    }
+}
+
+pub fn can_construct_and_insert() {
+    let mut m = DenseNatMap::new();
+    assert_eq!(m.insert(Id(0), "first"), None);
+    assert_eq!(m.insert(Id(1), "second"), None);
+    let expected = vec![(Id(1), "second"), (Id(0), "first")];
+    assert_eq!(
+        m.clone().into_iter().collect::<BTreeSet<_>>(),
+        expected.clone().into_iter().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(m, expected.into_iter().collect::<DenseNatMap<Id, &str>>());
+    assert_eq!(m, ["first", "second"].into_iter().collect::<DenseNatMap<Id, &str>>());
+}
+
+pub fn can_look_up_and_replace() {
+    let mut m: DenseNatMap<Id, char> = DenseNatMap::from(vec!['a', 'b']);
+    assert_eq!(m.get(Id(1)), Some(&'b'));
+    assert_eq!(m.get(Id(2)), None);
+    assert_eq!(m.insert(Id(1), 'c'), Some('b'));
+    m[Id(0)] = 'd';
+    assert_eq!(m[Id(0)], 'd');
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.iter().collect::<Vec<_>>(), vec![(Id(0), &'d'), (Id(1), &'c')]);
+    assert_eq!(m.values().collect::<Vec<_>>(), vec![&'d', &'c']);
+}
