@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+//! Times LTL with strong fairness on a binary tree: `temporal-bench [STATES] [THREADS]`. The model and
+//! the formula are those of `examples/scale.rs` in Stateright-TL. With no arguments it is a quick test.
+
+use stateright::Model;
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Verdict};
+use std::time::Instant;
+
+struct Tree(usize);
+
+impl Model for Tree {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &usize, out: &mut Vec<usize>) {
+        for x in [2 * *s + 1, 2 * *s + 2] {
+            out.push(if x < self.0 { x } else { *s });
+        }
+    }
+
+    fn next_state(&self, _: &usize, a: usize) -> Option<usize> {
+        Some(a)
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |i: usize, default: usize| match args.get(i) {
+        Some(text) => text.parse::<usize>().unwrap(),
+        None => default,
+    };
+    let (n, threads) = (number(1, 1000), number(2, 1));
+    let goal = Formula::state("leaf", move |s: &usize| 2 * *s + 2 >= n).always().eventually();
+    let service = [Fairness::strong("descend", |s: &usize, _: &usize, t: &usize| s != t)];
+    let start = Instant::now();
+    let model = Tree(n);
+    let g = Graph::parallel(&model, Mode::Terminal, Limits::default(), threads).unwrap();
+    let built = start.elapsed().as_secs_f64();
+    assert_eq!((g.stats().states, g.stats().edges), (n, 2 * n));
+    assert_eq!(g.check_parallel(&goal, &service, threads), Verdict::Verified);
+    println!("states={} graph={:.3} sec={:.3}", n, built, start.elapsed().as_secs_f64());
+}
