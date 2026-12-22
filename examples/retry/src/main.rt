@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+//! A sender whose link can drop the same packet forever, unless delivery is fair.
+
+use sr_frontend::*;
+
+fn main() {
+    let sender = Model::new(vec![false], |done| {
+        if *done { vec![] } else { vec![("lose".to_string(), false), ("deliver".to_string(), true)] }
+    });
+    let done = atom("received", |s| *s);
+    let send = step("delivery", |_, action, _| action == "deliver");
+    let properties = vec![
+        ltl("always arrives", done.eventually(), &[]),
+        ltl("fair delivery", done.eventually(), &[weak(&send)]),
+        ctlstar("can always arrive", done.eventually().exists().always().forall()),
+    ];
+    let report = sender.check(&properties, &Options::new()).unwrap();
+    for (name, verdict) in &report.results {
+        println!("{}: {}", name, verdict.name());
+        if let Some(trace) = verdict.trace() {
+            println!("    then forever: {:?}", trace.cycle);
+        }
+    }
+}
