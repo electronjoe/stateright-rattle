@@ -52,6 +52,7 @@ impl<M: Model> CheckerBuilder<M> {
     /// for liveness counterexamples ignores it, which is sound.
     pub fn symmetry(self) -> Self
     where
+        M: 'static,
         M::State: Representative,
     {
         self.symmetry_fn(|s| s.representative())
@@ -90,7 +91,10 @@ impl<M: Model> CheckerBuilder<M> {
     }
 
     /// Runs on each state that is evaluated.
-    pub fn visitor(mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) -> Self {
+    pub fn visitor(mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) -> Self
+    where
+        M: 'static,
+    {
         self.options.visitor = Some(Box::new(move |model: &M, path: Path<M::State, M::Action>| {
             visitor.visit(model, path)
         }));

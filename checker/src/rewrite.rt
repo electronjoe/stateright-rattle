@@ -24,7 +24,7 @@ impl<R, S> RewritePlan<R, S> {
     }
 }
 
-impl<R: Copy + From<usize>> RewritePlan<R, Vec<R>>
+impl<R: Copy + From<usize> + 'static> RewritePlan<R, Vec<R>>
 where
     usize: From<R>,
 {
