@@ -1,0 +1,49 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      prove:
+        description: Check every proof
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libjson-c-dev zlib1g-dev zstd
+      - run: npm install -g typescript@5.9.3
+      - run: tools/setup.sh
+      - run: tools/build.py -O
+      - run: tools/test.py
+      - run: tests/reference.sh
+      - run: tests/clients.py
+
+  # The proofs take long and need most of the runner's memory, so they run on request.
+  prove:
+    if: github.event_name == 'workflow_dispatch' && inputs.prove
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/stateright-rattle/disk
+          key: proofs-${{ hashFiles('tools/setup.sh', '**/*.rt', '**/*.antt', '**/BUILD.bazel') }}
+          restore-keys: proofs-
+      - run: sudo apt-get update && sudo apt-get install -y zstd
+      - run: tools/setup.sh
+      - run: tools/prove.sh
