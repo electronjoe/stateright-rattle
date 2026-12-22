@@ -1,0 +1,30 @@
+-- What the parts of the evaluator promise each other. No public clause uses these.
+
+from Prim.Native.Nat use suc
+from Rattle.sr_kernel.specs.Claims use place
+from Rattle.sr_kernel_word.specs.Claims use repeated
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, ltb, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌↔◌
+from native.List use get_or
+
+abbrev pub bit : List Bool → ℕ → Bool
+bit column i = get_or column i false
+
+abbrev pub Holds : List Bool → ℕ → Type 0
+Holds column i = bit column i ≡ true
+
+abbrev pub Holds_at : List Bool → (knot : ℕ) → ℕ → Type 0
+Holds_at column knot i = repeated column knot i ≡ true
+
+abbrev pub entry : (atoms : List (List Bool)) → (a i : ℕ) → Bool
+entry atoms a i = get_or (get_or atoms a []) i false
+
+abbrev pub long : (columns : List (List Bool)) → ℕ → ℕ
+long columns a = length (get_or columns a [])
+
+abbrev pub after : (size knot i : ℕ) → ℕ
+after size knot i = cond (ltb (suc i) size) (suc i) knot
+
+-- The column says of each position of the endless word whether `P` holds there.
+abbrev pub Column : (size knot : ℕ) → List Bool → (P : ℕ → Type 0) → Type 0
+Column size knot column P =
+    (length column ≡ size) × ((i : ℕ) → (bit column (place knot size i) ≡ true) ↔ P i)

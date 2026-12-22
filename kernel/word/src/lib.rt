@@ -1,0 +1,241 @@
+#![targets("x86_64-linux")]
+#![total]
+//! Proved evaluation of linear temporal logic and of fairness on a lasso: an endless word of which
+//! `size` positions are written down, the last of them followed by position `knot`. What the answers
+//! mean is in `specs/Claims.antt`.
+//!
+//! The two-sweep evaluation is that of Stateright-TL (`src/temporal/ltl.rs`).
+
+#[derive(Drop)]
+#[total]
+pub enum Formula {
+    Const(bool),
+    /// An atomic proposition, by its number.
+    Atom(usize),
+    Not(Box<Formula>),
+    And(Box<Formula>, Box<Formula>),
+    Or(Box<Formula>, Box<Formula>),
+    Next(Box<Formula>),
+    Until(Box<Formula>, Box<Formula>),
+    Release(Box<Formula>, Box<Formula>),
+}
+
+/// Whether the endless word satisfies the formula at its start. `atoms[a][i]` is the truth of atom `a`
+/// at position `i`. `None` means that the word is malformed.
+pub fn satisfies(formula: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize) -> Option<bool>
+    ensures sound {
+        (answer : Bool) → result ≡ Some answer
+        → (answer ≡ true ↔ specs.Truth formula.now (specs.endless atoms.now size knot) 0)
+    }
+{
+    if knot >= size || !all_long(atoms, size) {
+        return None;
+    }
+    let column = evaluate(formula, atoms, size, knot);
+    Some(column[0])
+}
+
+/// Whether a class of actions is weakly fair on the endless word: if it is enabled at every position from
+/// some point on, then it is taken infinitely often.
+pub fn weakly_fair(enabled: &[bool], taken: &[bool], knot: usize) -> Option<bool>
+    ensures sound {
+        (answer : Bool) → result ≡ Some answer
+        → (answer ≡ true ↔ specs.WeaklyFair (specs.repeated enabled.now knot) (specs.repeated taken.now knot))
+    }
+{
+    if knot >= enabled.len() || taken.len() != enabled.len() {
+        return None;
+    }
+    let mut i = knot;
+    while i < enabled.len() {
+        if !enabled[i] || taken[i] {
+            return Some(true);
+        }
+        i += 1;
+    }
+    Some(false)
+}
+
+/// Whether it is strongly fair: if it is enabled infinitely often, then it is taken infinitely often.
+pub fn strongly_fair(enabled: &[bool], taken: &[bool], knot: usize) -> Option<bool>
+    ensures sound {
+        (answer : Bool) → result ≡ Some answer
+        → (answer ≡ true
+            ↔ specs.StronglyFair (specs.repeated enabled.now knot) (specs.repeated taken.now knot))
+    }
+{
+    if knot >= enabled.len() || taken.len() != enabled.len() {
+        return None;
+    }
+    Some(!any_from(enabled, knot) || any_from(taken, knot))
+}
+
+// The parts.
+
+fn any_from(column: &[bool], from: usize) -> bool
+    ensures { result ≡ true ↔ (i : ℕ) × (from ≤ i) × specs.Holds column.now i }
+{
+    let mut i = from;
+    while i < column.len() {
+        if column[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn all_long(columns: &[Vec<bool>], size: usize) -> bool
+    ensures { result ≡ true → (a : ℕ) → a < length columns.now → specs.long columns.now a ≡ size }
+{
+    let mut a = 0;
+    while a < columns.len() {
+        if columns[a].len() != size {
+            return false;
+        }
+        a += 1;
+    }
+    true
+}
+
+/// The formula's truth at each position that is written down.
+fn evaluate(formula: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize) -> Vec<bool>
+    requires { knot < size }
+    ensures sound {
+        specs.Column size knot result (specs.Truth formula.now (specs.endless atoms.now size knot))
+    }
+{
+    match formula {
+        Formula::Const(value) => return constant(*value, size),
+        Formula::Atom(a) => return atom(atoms, *a, size),
+        Formula::Not(f) => return not(&evaluate(f, atoms, size, knot)),
+        Formula::And(f, g) => {
+            return and(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot));
+        }
+        Formula::Or(f, g) => {
+            return or(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot));
+        }
+        Formula::Next(f) => return next(&evaluate(f, atoms, size, knot), knot),
+        Formula::Until(f, g) => {
+            return until(&evaluate(f, atoms, size, knot), &evaluate(g, atoms, size, knot), knot);
+        }
+        // Release is the dual of until.
+        Formula::Release(f, g) => {
+            let f = not(&evaluate(f, atoms, size, knot));
+            let g = not(&evaluate(g, atoms, size, knot));
+            return not(&until(&f, &g, knot));
+        }
+    }
+}
+
+fn constant(value: bool, size: usize) -> Vec<bool>
+    ensures long { length result ≡ size }
+    ensures each { (i : ℕ) → i < size → specs.bit result i ≡ value }
+{
+    let mut column = Vec::new();
+    while column.len() < size {
+        column.push(value);
+    }
+    column
+}
+
+fn atom(atoms: &[Vec<bool>], a: usize, size: usize) -> Vec<bool>
+    ensures long { length result ≡ size }
+    ensures each { (i : ℕ) → i < size → specs.bit result i ≡ specs.entry atoms.now a i }
+{
+    let mut column = Vec::new();
+    while column.len() < size {
+        let i = column.len();
+        column.push(a < atoms.len() && i < atoms[a].len() && atoms[a][i]);
+    }
+    column
+}
+
+fn not(f: &[bool]) -> Vec<bool>
+    ensures long { length result ≡ length f.now }
+    ensures each { (i : ℕ) → i < length f.now → specs.bit result i ≡ not (specs.bit f.now i) }
+{
+    let mut column = Vec::new();
+    while column.len() < f.len() {
+        let i = column.len();
+        column.push(!f[i]);
+    }
+    column
+}
+
+fn and(f: &[bool], g: &[bool]) -> Vec<bool>
+    requires { length f.now ≡ length g.now }
+    ensures long { length result ≡ length f.now }
+    ensures each { (i : ℕ) → i < length f.now → specs.bit result i ≡ (specs.bit f.now i && specs.bit g.now i) }
+{
+    let mut column = Vec::new();
+    while column.len() < f.len() {
+        let i = column.len();
+        column.push(f[i] && g[i]);
+    }
+    column
+}
+
+fn or(f: &[bool], g: &[bool]) -> Vec<bool>
+    requires { length f.now ≡ length g.now }
+    ensures long { length result ≡ length f.now }
+    ensures each { (i : ℕ) → i < length f.now → specs.bit result i ≡ (specs.bit f.now i || specs.bit g.now i) }
+{
+    let mut column = Vec::new();
+    while column.len() < f.len() {
+        let i = column.len();
+        column.push(f[i] || g[i]);
+    }
+    column
+}
+
+fn next(f: &[bool], knot: usize) -> Vec<bool>
+    requires { knot < length f.now }
+    ensures long { length result ≡ length f.now }
+    ensures each {
+        (i : ℕ) → i < length f.now → specs.bit result i ≡ specs.bit f.now (specs.after (length f.now) knot i)
+    }
+{
+    let mut column = Vec::new();
+    while column.len() < f.len() {
+        let i = column.len();
+        column.push(f[if i + 1 < f.len() { i + 1 } else { knot }]);
+    }
+    column
+}
+
+/// One step back: `f` until `g` at a position, from its truth `later` at the next one.
+#[inline]
+fn unroll(f: &[bool], g: &[bool], i: usize, later: bool) -> bool
+    requires { i < length f.now × length f.now ≡ length g.now }
+    ensures { result ≡ (specs.bit g.now i || (specs.bit f.now i && later)) }
+{
+    g[i] || (f[i] && later)
+}
+
+/// Least solution of the equation of `f` until `g`. The first sweep, over the loop alone, finds the truth
+/// at `knot`, which is also the truth after the last position. The second fills the column.
+fn until(f: &[bool], g: &[bool], knot: usize) -> Vec<bool>
+    requires { knot < length f.now × length f.now ≡ length g.now }
+    ensures long { length result ≡ length f.now }
+    ensures each {
+        (i : ℕ) → i < length f.now
+        → (specs.Holds result i
+            ↔ specs.Until (specs.Holds_at f.now knot) (specs.Holds_at g.now knot) i)
+    }
+{
+    let mut later = false;
+    let mut i = f.len();
+    'lap: while i > knot {
+        i -= 1;
+        later = unroll(f, g, i, later);
+    }
+    let mut column = constant(false, f.len());
+    let mut i = f.len();
+    'fill: while i > 0 {
+        i -= 1;
+        later = unroll(f, g, i, later);
+        column[i] = later;
+    }
+    column
+}

@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+//! Compares the proved evaluator with one that follows the definitions, on every lasso of up to four
+//! positions with two atoms.
+
+use sr_kernel_word::{Formula, satisfies, strongly_fair, weakly_fair};
+
+fn both(f: Formula, g: Formula) -> Formula {
+    Formula::And(Box::new(f), Box::new(g))
+}
+
+/// Truth at position `i`, by looking `2 * size` positions ahead.
+fn truth(f: &Formula, atoms: &[Vec<bool>], size: usize, knot: usize, i: usize) -> bool {
+    let at = |i: usize| if i < size { i } else { knot + (i - knot) % (size - knot) };
+    let sub = |f: &Formula, i: usize| truth(f, atoms, size, knot, at(i));
+    let far = i + 2 * size;
+    match f {
+        Formula::Const(value) => *value,
+        Formula::Atom(a) => atoms[*a][i],
+        Formula::Not(f) => !sub(f, i),
+        Formula::And(f, g) => sub(f, i) && sub(g, i),
+        Formula::Or(f, g) => sub(f, i) || sub(g, i),
+        Formula::Next(f) => sub(f, i + 1),
+        Formula::Until(f, g) => (i..far).any(|j| sub(g, j) && (i..j).all(|k| sub(f, k))),
+        Formula::Release(f, g) => (i..far).all(|j| sub(g, j) || (i..j).any(|k| sub(f, k))),
+    }
+}
+
+fn formulas() -> Vec<Formula> {
+    use Formula::*;
+    let a = || Box::new(Atom(0));
+    let b = || Box::new(Atom(1));
+    vec![
+        Const(true),
+        Const(false),
+        Atom(1),
+        Not(a()),
+        And(a(), b()),
+        Or(a(), b()),
+        Next(a()),
+        Next(Box::new(Next(b()))),
+        Until(a(), b()),
+        Release(a(), b()),
+        Release(Box::new(Const(false)), Box::new(Until(Box::new(Const(true)), a()))),
+        Until(Box::new(Const(true)), Box::new(Release(Box::new(Const(false)), a()))),
+        Until(Box::new(Next(a())), Box::new(Release(b(), a()))),
+        Release(Box::new(Until(a(), b())), Box::new(Or(b(), Box::new(Next(Box::new(Not(b()))))))),
+    ]
+}
+
+fn main() {
+    let formulas = formulas();
+    let mut checked = 0;
+    for size in 1..5 {
+        for word in 0..1usize << (2 * size) {
+            let bit = |i: usize| word >> i & 1 == 1;
+            let atoms = vec![(0..size).map(bit).collect::<Vec<_>>(), (size..2 * size).map(bit).collect()];
+            for knot in 0..size {
+                for f in &formulas {
+                    assert_eq!(satisfies(f, &atoms, size, knot), Some(truth(f, &atoms, size, knot, 0)));
+                    checked += 1;
+                }
+                let (enabled, taken) = (&atoms[0], &atoms[1]);
+                let often = |column: &Vec<bool>| column[knot..].iter().any(|&x| x);
+                let weak = !enabled[knot..].iter().all(|&x| x) || often(taken);
+                assert_eq!(weakly_fair(enabled, taken, knot), Some(weak));
+                assert_eq!(strongly_fair(enabled, taken, knot), Some(!often(enabled) || often(taken)));
+            }
+        }
+    }
+    assert_eq!(checked, 14 * (4 + 2 * 16 + 3 * 64 + 4 * 256));
+
+    let atoms = [vec![true, false]];
+    let f = both(Formula::Atom(0), Formula::Next(Box::new(Formula::Not(Box::new(Formula::Atom(0))))));
+    assert_eq!(satisfies(&f, &atoms, 2, 1), Some(true));
+    assert_eq!(satisfies(&f, &atoms, 2, 2), None);
+    assert_eq!(satisfies(&f, &atoms, 3, 1), None);
+    assert_eq!(satisfies(&f, &atoms, 0, 0), None);
+    assert_eq!(weakly_fair(&[true], &[], 0), None);
+    assert_eq!(strongly_fair(&[], &[], 0), None);
+}
