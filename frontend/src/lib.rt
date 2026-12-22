@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+//! Finite-state verification of models written in Rattle, with the API of the Stateright Frontends.
+//!
+//! The engine is linked in, so there is no executable to install. Requests, replies and reports have the
+//! shape of `stateright/1`, and every trace is replayed on the model before it is returned.
+//!
+//! ```
+//! let model = Model::new(vec![0i64], |i| if *i < 3 { vec![("send".to_string(), i + 1)] } else { vec![] });
+//! let done = atom("done", |i| *i == 3);
+//! let report = model.check(&[ltl("live", done.eventually(), &[])], &Options::new())?;
+//! ```
+
+mod formula;
+mod host;
+mod plan;
+
+pub use formula::{
+    Fairness, Formula, Property, always_reachable, atom, ctlstar, invariant, ltl, reachable, step, strong,
+    weak,
+};
+pub use host::{Hop, Model, Options, Report, Stats, Trace, Verdict};
+pub use sr_both::Options as Comparison;
+pub use sr_protocol::Budget;
+
+/// Which engine answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// The exact engine of Stateright-TL.
+    Tl,
+    /// The fingerprinting checker of Stateright. It answers fewer temporal queries.
+    Upstream,
+    /// Both, with an error if they disagree.
+    Both,
+}
+
+impl Backend {
+    /// The backend with a name of the protocol.
+    pub fn parse(name: &str) -> Option<Backend> {
+        match name {
+            "stateright-tl" => Some(Backend::Tl),
+            "stateright" => Some(Backend::Upstream),
+            "both" => Some(Backend::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Where a run stutters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Only at dead ends.
+    Terminal,
+    /// At every state, like TLC.
+    Tlc,
+}

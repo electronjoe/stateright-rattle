@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "retry",
+    deps = [
+        "//frontend:sr_frontend",
+        "@rattle//library/std",
+    ],
+)

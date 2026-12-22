@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+//! Search that expands a state only when asked to. From Stateright's `on_demand.rs`.
+
+use crate::bits::Bits;
+use crate::builder::Options;
+use crate::control::Command;
+use crate::fingerprint::fingerprint;
+use crate::market::Market;
+use crate::shared::{Shared, start};
+use crate::table::Place;
+use crate::{Checker, Fingerprint};
+use std::collections::VecDeque;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use stateright::Model;
+
+const BLOCK: usize = 1500;
+
+struct Job<State> {
+    state: State,
+    key: Fingerprint,
+    place: Place,
+    depth: usize,
+    /// The `eventually` properties that this path has yet to satisfy.
+    owed: Bits,
+}
+
+pub(crate) fn spawn<M>(model: M, mut options: Options<M>) -> Checker<M>
+where
+    M: Model + Send + Sync + 'static,
+    M::State: Hash + Clone + Send + 'static,
+    M::Action: Clone,
+{
+    options.symmetry = None;
+    let threads = options.threads;
+    let shared = Arc::new(Shared::new(model, options, threads));
+    let owed = shared.owed_at_first();
+    let mut first = VecDeque::new();
+    for (i, state) in shared.inits() {
+        let key = fingerprint(&state);
+        let place = Place::initial(i);
+        shared.table.add(key, place, 0);
+        shared.states.fetch_add(1, Ordering::Relaxed);
+        first.push_back(Job { state, key, place, depth: 1, owed: owed.clone() });
+    }
+    let market = Arc::new(Market::new(threads, first));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let market = Arc::clone(&market);
+        handles.push(start(&shared, move |c| {
+            work(c, &market);
+            market.close();
+        }));
+    }
+    Checker::new(shared, handles, false)
+}
+
+fn work<M>(c: &Shared<M>, market: &Market<Job<M::State>>)
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    let mut pending = VecDeque::new();
+    let mut chosen = VecDeque::new();
+    let mut position = 0;
+    let mut running = false;
+    loop {
+        if pending.is_empty() {
+            pending = market.pop();
+            if pending.is_empty() {
+                return;
+            }
+        }
+        while !running && chosen.is_empty() {
+            match c.control.next(&mut position) {
+                Command::Check(wanted) => {
+                    if let Some(i) = pending.iter().position(|job| job.key == wanted) {
+                        if let Some(job) = pending.remove(i) {
+                            chosen.push_back(job);
+                        }
+                    }
+                }
+                Command::Run => running = true,
+                Command::Stop => return,
+            }
+        }
+        if running {
+            chosen.append(&mut pending);
+        }
+        check_block(c, &mut chosen);
+        pending.append(&mut chosen);
+        if c.complete() || c.over() {
+            return;
+        }
+        if let Some(target) = c.options.target_state_count {
+            if c.count_states() >= target {
+                return;
+            }
+        }
+        if c.options.threads > 1 && pending.len() > 1 {
+            market.share(&mut pending);
+        }
+    }
+}
+
+/// Checks up to a block of the states that are pending now, and adds what they lead to in front.
+fn check_block<M>(c: &Shared<M>, pending: &mut VecDeque<Job<M::State>>)
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    let model = &c.model;
+    let mut actions = Vec::new();
+    let later = pending.split_off(pending.len().min(BLOCK));
+    let mut block = std::mem::replace(pending, later);
+    while let Some(Job { state, place, depth, mut owed, .. }) = block.pop_back() {
+        c.reach_depth(depth);
+        c.visit(place);
+        if !c.check_on_path(&state, &mut owed, || c.table.trail(place)) {
+            return;
+        }
+        let mut ends = true;
+        model.actions(&state, &mut actions);
+        let mut index = 0;
+        for action in actions.drain(..) {
+            if let Some(next) = model.next_state(&state, action) {
+                if model.within_boundary(&next) {
+                    ends = false;
+                    c.states.fetch_add(1, Ordering::Relaxed);
+                    let key = fingerprint(&next);
+                    if c.table.add(key, place, index) {
+                        let place = Place::at(key);
+                        pending.push_front(Job { state: next, key, place, depth: depth + 1, owed: owed.clone() });
+                    }
+                }
+            }
+            index += 1;
+        }
+        if ends && !owed.is_empty() {
+            let path = c.table.trail(place);
+            for i in 0..c.properties.len() {
+                if owed.contains(i) {
+                    c.replace(c.properties[i].name, (path.clone(), None));
+                }
+            }
+        }
+    }
+}

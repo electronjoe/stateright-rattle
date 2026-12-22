@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+//! A register where the last write wins: a [state-based
+//! CRDT](https://www.bartoszsypytkowski.com/the-state-of-a-state-based-crdts/#lastwritewinsregister).
+//! Each node writes and changes its clock as it likes. Ported from Stateright's
+//! `examples/lww-register.rs`.
+
+use sr_actors::{Actor, ActorModel, Id, Network, Out};
+use stateright::Expectation;
+use std::borrow::Cow;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LwwRegister {
+    pub value: Value,
+    pub timestamp: u128,
+    pub updater_id: usize,
+}
+
+impl LwwRegister {
+    fn merge(&mut self, other: LwwRegister) {
+        if (self.timestamp, self.updater_id) <= (other.timestamp, other.updater_id) {
+            *self = other;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Value {
+    A,
+    B,
+    C,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LwwActorActions {
+    SetValue(Value),
+    SetTime(u128),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LwwActorState {
+    pub register: Option<LwwRegister>,
+    pub local_clock: u128,
+    pub maximum_used_clock: u128,
+}
+
+pub struct LwwActor {
+    /// All nodes, including this one.
+    pub peers: Vec<Id>,
+}
+
+impl LwwActor {
+    fn populate_choices(&self, o: &mut Out<Self>, time: u128) {
+        o.choose_random(
+            "node_action",
+            vec![
+                LwwActorActions::SetValue(Value::A),
+                LwwActorActions::SetValue(Value::B),
+                LwwActorActions::SetValue(Value::C),
+                LwwActorActions::SetTime(time.saturating_add(1)),
+                LwwActorActions::SetTime(time.saturating_sub(1)),
+            ],
+        );
+    }
+}
+
+impl Actor for LwwActor {
+    type Msg = LwwRegister;
+    type Timer = ();
+    type State = LwwActorState;
+    type Storage = ();
+    type Random = LwwActorActions;
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) -> LwwActorState {
+        self.populate_choices(o, 1000);
+        LwwActorState { register: None, local_clock: 1000, maximum_used_clock: 1000 }
+    }
+
+    fn on_random(
+        &self,
+        id: Id,
+        state: &mut Cow<LwwActorState>,
+        random: &LwwActorActions,
+        o: &mut Out<Self>,
+    ) {
+        let state = state.to_mut();
+        match random {
+            LwwActorActions::SetValue(value) => {
+                let mut timestamp = state.local_clock;
+                if state.register.is_some() {
+                    // A node never uses a time twice.
+                    timestamp = timestamp.max(state.maximum_used_clock + 1);
+                    state.maximum_used_clock = timestamp;
+                }
+                let register = LwwRegister { value: *value, timestamp, updater_id: id.into() };
+                o.broadcast(&self.peers, &register);
+                state.register = Some(register);
+            }
+            LwwActorActions::SetTime(time) => state.local_clock = *time,
+        }
+        self.populate_choices(o, state.local_clock);
+    }
+
+    fn on_msg(
+        &self,
+        _: Id,
+        state: &mut Cow<LwwActorState>,
+        _: Id,
+        msg: LwwRegister,
+        _: &mut Out<Self>,
+    ) {
+        match &mut state.to_mut().register {
+            Some(register) => register.merge(msg),
+            empty => *empty = Some(msg),
+        }
+    }
+}
+
+/// The clocks have no bound, so nor has the model. Limit the depth.
+pub fn model(num_actors: usize) -> ActorModel<LwwActor> {
+    let mut model = ActorModel::new((), ()).init_network(Network::unordered_nonduplicating());
+    for _ in 0..num_actors {
+        model = model.actor(LwwActor { peers: Id::first(num_actors) });
+    }
+    // It isn't an `Eventually`, since that would be met by passing through a consistent state. The
+    // nodes have to agree whenever no message is on its way.
+    model.property(Expectation::Always, "eventually consistent", |_, state| {
+        let nodes = &state.actor_states;
+        !state.network.is_empty() || nodes.iter().all(|s| s.register == nodes[0].register)
+    })
+}

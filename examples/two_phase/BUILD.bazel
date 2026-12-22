@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "two_phase_model",
+    deps = [
+        "//checker:sr_checker",
+        "//stateright",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "two_phase",
+    deps = [
+        ":two_phase_model",
+        "//checker:sr_checker",
+        "//examples/cli:example_cli",
+        "@rattle//library/std",
+    ],
+)

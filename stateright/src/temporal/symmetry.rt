@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+//! Exploration up to a permutation of interchangeable processes.
+
+use super::{Graph, Limits, Mode, Reason};
+use crate::Model;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+/// A model that replaces each initial state and each target with a representative of its class.
+/// Actions keep their slots, even if several lead to one representative.
+///
+/// [`audit`](Symmetry::audit) checks that this preserves what your queries observe. Exploring the
+/// adapter directly assumes it. Never merge processes that a predicate or a fairness class names.
+/// The model's own properties and fairness aren't copied. Traces are of the quotient, so an action
+/// may name another process than the one that moves in a concrete run.
+pub struct Symmetry<'m, M, F> {
+    model: &'m M,
+    canonical: F,
+}
+
+impl<'m, M: Model, F: Fn(&M::State) -> M::State> Symmetry<'m, M, F> {
+    /// `canonical` has to be deterministic and idempotent.
+    pub fn new(model: &'m M, canonical: F) -> Self {
+        Symmetry { model, canonical }
+    }
+
+    /// Leaves an excluded state as it is, so that the exploration sees and refuses it.
+    fn normalize(&self, s: M::State) -> M::State {
+        if self.model.within_boundary(&s) { (self.canonical)(&s) } else { s }
+    }
+}
+
+impl<'m, M: Model, F: Fn(&M::State) -> M::State> Model for Symmetry<'m, M, F>
+where
+    M::State: Eq,
+{
+    type State = M::State;
+    type Action = M::Action;
+
+    fn init_states(&self) -> Vec<M::State> {
+        let mut out = Vec::new();
+        for s in self.model.init_states() {
+            out.push(self.normalize(s));
+        }
+        out
+    }
+
+    fn actions(&self, s: &M::State, out: &mut Vec<M::Action>) {
+        self.model.actions(s, out);
+    }
+
+    fn next_state(&self, s: &M::State, a: M::Action) -> Option<M::State> {
+        match self.model.next_state(s, a) {
+            Some(t) => Some(self.normalize(t)),
+            None => None,
+        }
+    }
+
+    fn within_boundary(&self, s: &M::State) -> bool {
+        self.model.within_boundary(s) && (self.canonical)(s) == *s
+    }
+
+    fn format_action(&self, a: &M::Action) -> String {
+        self.model.format_action(a)
+    }
+}
+
+impl<'m, M: Model, F: Fn(&M::State) -> M::State> Symmetry<'m, M, F>
+where
+    M::State: Eq + Clone + Hash,
+    M::Action: Clone,
+{
+    /// Explores both graphs and checks that `canonical` is a bisimulation for the observations.
+    /// `state` has to give all that queries see of a state, with any explicit enabledness, and
+    /// `step` all that they see of a step, with its fairness classes. The limits hold for each
+    /// graph. Returns the reduced graph.
+    pub fn audit<S: Eq, T: Eq + Hash>(
+        &self,
+        mode: Mode,
+        limits: Limits,
+        state: impl Fn(&M::State) -> S,
+        step: impl Fn(&M::State, Option<&M::Action>, &M::State) -> T,
+    ) -> Result<Graph<'_, Self>, Reason> {
+        let full = Graph::explore(self.model, mode, limits.clone())?;
+        let reduced = Graph::explore(self, mode, limits.clone())?;
+        let mut ids: HashMap<&M::State, usize> = HashMap::new();
+        for i in 0..reduced.states.len() {
+            ids.insert(&reduced.states[i], i);
+        }
+        let mut image = Vec::with_capacity(full.states.len());
+        for i in 0..full.states.len() {
+            limits.poll()?;
+            let s = &full.states[i];
+            let Some(j) = ids.get(&(self.canonical)(s)).copied() else {
+                return Err(Reason::Invalid(format!("missing representative for state {}", i)));
+            };
+            if state(s) != state(&reduced.states[j]) {
+                return Err(Reason::Invalid(format!("state observation changed at state {}", i)));
+            }
+            image.push(j);
+        }
+        let mut concrete = HashSet::new();
+        for &i in &full.roots {
+            concrete.insert(image[i]);
+        }
+        let mut merged = HashSet::new();
+        for &i in &reduced.roots {
+            merged.insert(i);
+        }
+        if concrete != merged {
+            return Err(Reason::Invalid("initial classes differ".to_string()));
+        }
+        // Compares sets, since several concrete edges may become one. A real step still differs
+        // from a stutter.
+        for i in 0..image.len() {
+            let mut concrete = HashSet::new();
+            for e in &full.out[i] {
+                limits.poll()?;
+                let seen = step(&full.states[i], e.action.as_ref(), &full.states[e.to]);
+                concrete.insert((image[e.to], e.action.is_some(), seen));
+            }
+            let mut merged = HashSet::new();
+            let j = image[i];
+            for e in &reduced.out[j] {
+                limits.poll()?;
+                let seen = step(&reduced.states[j], e.action.as_ref(), &reduced.states[e.to]);
+                merged.insert((e.to, e.action.is_some(), seen));
+            }
+            if concrete != merged {
+                return Err(Reason::Invalid(format!("outgoing observations or targets changed at state {}", i)));
+            }
+        }
+        limits.poll()?;
+        Ok(reduced)
+    }
+}

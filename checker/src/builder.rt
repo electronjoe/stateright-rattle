@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+use crate::simulation::Chooser;
+use crate::{Checker, CheckerVisitor, HasDiscoveries, Path, Representative, on_demand, search, simulation};
+use std::hash::Hash;
+use std::time::Duration;
+use stateright::Model;
+
+/// Lets you write `model.checker()`.
+pub trait Check: Model {
+    fn checker(self) -> CheckerBuilder<Self>;
+}
+
+impl<M: Model> Check for M {
+    fn checker(self) -> CheckerBuilder<M> {
+        CheckerBuilder::new(self)
+    }
+}
+
+pub(crate) struct Options<M: Model> {
+    pub symmetry: Option<fn(&M::State) -> M::State>,
+    pub target_state_count: Option<usize>,
+    pub target_max_depth: Option<usize>,
+    pub threads: usize,
+    /// A closure, since Rattle can't call a `dyn CheckerVisitor<M>`, whose method takes an `M::State`.
+    pub visitor: Option<Box<dyn Fn(&M, Path<M::State, M::Action>) + Send + Sync>>,
+    pub finish_when: HasDiscoveries,
+    pub timeout: Option<Duration>,
+}
+
+/// How to check a model. Each `spawn` method starts threads and returns at once.
+pub struct CheckerBuilder<M: Model> {
+    model: M,
+    options: Options<M>,
+}
+
+impl<M: Model> CheckerBuilder<M> {
+    pub fn new(model: M) -> Self {
+        let options = Options {
+            symmetry: None,
+            target_state_count: None,
+            target_max_depth: None,
+            threads: 1,
+            visitor: None,
+            finish_when: HasDiscoveries::All,
+            timeout: None,
+        };
+        CheckerBuilder { model, options }
+    }
+
+    /// Treats equivalent states as one. Only `spawn_dfs` and `spawn_simulation` do this. The search
+    /// for liveness counterexamples ignores it, which is sound.
+    pub fn symmetry(self) -> Self
+    where
+        M::State: Representative,
+    {
+        self.symmetry_fn(|s| s.representative())
+    }
+
+    pub fn symmetry_fn(mut self, representative: fn(&M::State) -> M::State) -> Self {
+        self.options.symmetry = Some(representative);
+        self
+    }
+
+    /// When to stop before every state has been seen. The default is once each property has a
+    /// discovery, which is at once if there are no properties.
+    pub fn finish_when(mut self, has_discoveries: HasDiscoveries) -> Self {
+        self.options.finish_when = has_discoveries;
+        self
+    }
+
+    /// Stops once about this many states have been generated, repeats included. 0 means no target.
+    pub fn target_state_count(mut self, count: usize) -> Self {
+        self.options.target_state_count = if count == 0 { None } else { Some(count) };
+        self
+    }
+
+    /// Doesn't look at states of this depth or beyond, where initial states have depth 1. 0 means
+    /// no target. Search on demand ignores it.
+    pub fn target_max_depth(mut self, depth: usize) -> Self {
+        self.options.target_max_depth = if depth == 0 { None } else { Some(depth) };
+        self
+    }
+
+    /// The number of threads that check states, 1 by default. With 1, results and counts are the
+    /// same every time.
+    pub fn threads(mut self, count: usize) -> Self {
+        self.options.threads = count.max(1);
+        self
+    }
+
+    /// Runs on each state that is evaluated.
+    pub fn visitor(mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) -> Self {
+        self.options.visitor = Some(Box::new(move |model: &M, path: Path<M::State, M::Action>| {
+            visitor.visit(model, path)
+        }));
+        self
+    }
+
+    /// Stops soon after this time, at the end of a block of states.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.options.timeout = Some(duration);
+        self
+    }
+}
+
+impl<M> CheckerBuilder<M>
+where
+    M: Model + Send + Sync + 'static,
+    M::State: Hash + Clone + PartialEq + Send + 'static,
+    M::Action: Clone + PartialEq,
+{
+    /// Searches breadth first. With one thread it finds a shortest path for each `always` and
+    /// `sometimes` property.
+    pub fn spawn_bfs(self) -> Checker<M> {
+        search::spawn(self.model, self.options, search::Order::Breadth)
+    }
+
+    /// Searches depth first, which holds fewer pending states and doesn't find shortest paths.
+    pub fn spawn_dfs(self) -> Checker<M> {
+        search::spawn(self.model, self.options, search::Order::Depth)
+    }
+
+    /// Only expands the states that `Checker::check_fingerprint` asks for, until
+    /// `Checker::run_to_completion`. It ignores `target_max_depth`, `symmetry` and `finish_when`,
+    /// doesn't check `always_reachable`, and only finds `eventually` failures that end in a dead end.
+    pub fn spawn_on_demand(self) -> Checker<M> {
+        on_demand::spawn(self.model, self.options)
+    }
+
+    /// Follows random paths until something else stops it, so give a target or a timeout unless
+    /// each property has a discovery to find. It doesn't check `always_reachable`.
+    pub fn spawn_simulation<C: Chooser<M>>(self, seed: u64, chooser: C) -> Checker<M> {
+        simulation::spawn(self.model, self.options, seed, chooser)
+    }
+}

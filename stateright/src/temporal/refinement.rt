@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+//! Forward simulation of an abstract graph, and its fairness as a formula.
+
+use super::rows::has;
+use super::{Fairness, Formula, Graph, Reason, Verdict};
+use crate::Model;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Checks that `map` takes initial states to initial states, and each completed edge to an edge
+    /// of `spec` with the action that `action` gives. A hidden step maps to `None`, which only a
+    /// stutter that the completion mode added to `spec` matches. `observe` compares the states.
+    pub fn simulates<B: Model>(
+        &self,
+        spec: &Graph<'_, B>,
+        map: impl Fn(&M::State) -> B::State,
+        action: impl Fn(&M::State, Option<&M::Action>, &M::State) -> Option<B::Action>,
+        observe: impl Fn(&M::State, &B::State) -> bool,
+    ) -> Verdict
+    where
+        B::State: Hash + Eq,
+        B::Action: PartialEq,
+    {
+        let mut ids: HashMap<&B::State, usize> = HashMap::new();
+        for i in 0..spec.states.len() {
+            ids.insert(&spec.states[i], i);
+        }
+        let mut mapped: Vec<Option<usize>> = Vec::with_capacity(self.states.len());
+        for s in &self.states {
+            mapped.push(ids.get(&map(s)).copied());
+        }
+        for &r in &self.roots {
+            let initial = match mapped[r] {
+                Some(i) => spec.roots.contains(&i),
+                None => false,
+            };
+            if !initial {
+                return Verdict::Violated(self.path(r));
+            }
+        }
+        for i in 0..self.states.len() {
+            if let Err(r) = self.limits.poll() {
+                return Verdict::Inconclusive(r);
+            }
+            let s = &self.states[i];
+            let u = match mapped[i] {
+                Some(u) if observe(s, &spec.states[u]) => u,
+                _ => return Verdict::Violated(self.path(i)),
+            };
+            for k in 0..self.out[i].len() {
+                let e = &self.out[i][k];
+                let label = action(s, e.action.as_ref(), &self.states[e.to]);
+                let mut matched = false;
+                for a in &spec.out[u] {
+                    matched = matched || (Some(a.to) == mapped[e.to] && a.action == label);
+                }
+                if !matched {
+                    let mut t = self.path(i);
+                    t.prefix.push((i, k));
+                    return Verdict::Violated(t);
+                }
+            }
+        }
+        Verdict::Verified
+    }
+
+    /// The assumptions as a formula that uses this graph's enabledness, even where a concrete model
+    /// has no such step. Pull it back along the map after [`simulates`](Self::simulates).
+    pub fn fairness_formula(
+        &self,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Formula<M::State, M::Action>, Reason>
+    where
+        M::State: Hash + Eq + Clone + 'static,
+        M::Action: PartialEq + Clone + 'static,
+    {
+        let g = self.classes(fs)?;
+        let mut parts = Vec::new();
+        for j in 0..fs.len() {
+            let mut enabled = HashSet::new();
+            let mut taken: HashMap<M::State, Vec<(Option<M::Action>, M::State)>> = HashMap::new();
+            for i in 0..self.states.len() {
+                if has(g.enabled(i), j) {
+                    enabled.insert(self.states[i].clone());
+                }
+                let mut steps = Vec::new();
+                for k in 0..self.out[i].len() {
+                    if has(g.taken(g.rows.start[i] + k), j) {
+                        let e = &self.out[i][k];
+                        steps.push((e.action.clone(), self.states[e.to].clone()));
+                    }
+                }
+                if !steps.is_empty() {
+                    taken.insert(self.states[i].clone(), steps);
+                }
+            }
+            let on = Formula::state(format!("enabled {}", fs[j].name), move |s: &M::State| enabled.contains(s));
+            let step = Formula::step(
+                format!("taken {}", fs[j].name),
+                move |s: &M::State, a: Option<&M::Action>, t: &M::State| {
+                    let Some(steps) = taken.get(s) else {
+                        return false;
+                    };
+                    for (b, u) in steps {
+                        if a == b.as_ref() && t == u {
+                            return true;
+                        }
+                    }
+                    false
+                },
+            );
+            let premise = if fs[j].strong { on.eventually().always() } else { on.always().eventually() };
+            parts.push(premise.implies(step.eventually().always()));
+        }
+        Ok(Formula::all(parts))
+    }
+}

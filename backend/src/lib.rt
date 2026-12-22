@@ -2,12 +2,17 @@
 //! The TL backend: explores a client's graph through a [`Peer`] and answers its queries. The engine
 //! executable and the in-process client library share it.
 
+mod formulas;
+mod labels;
+
+use formulas::{branching, discard, fairness, linear};
+use labels::{Labels, Truth};
 use sr_json::Value;
 use sr_protocol::{Action, Kind, Peer, Request, Row, Schema, VERSION, hop, inconclusive};
 use stateright::Model;
 use stateright::temporal::{Graph, Hop, Limits, Mode, Reason, Trace, Verdict};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const BACKEND: &str = "stateright-tl";
 
@@ -17,8 +22,9 @@ struct Remote<P: Peer> {
     peer: RefCell<P>,
     schema: Schema,
     initial: Vec<usize>,
-    labels: RefCell<HashMap<usize, Vec<usize>>>,
-    explored: Cell<bool>,
+    labels: RefCell<Labels>,
+    /// All labels, once the graph is complete. Later rows have to agree with them.
+    truth: RefCell<Option<Rc<Truth>>>,
     error: RefCell<Option<String>>,
 }
 
@@ -26,15 +32,13 @@ impl<P: Peer> Remote<P> {
     fn expand(&self, id: usize) -> Result<Row, String> {
         let row = self.peer.borrow_mut().row(id)?;
         self.schema.check(&row)?;
-        let mut labels = self.labels.borrow_mut();
-        if let Some(old) = labels.get(&id) {
-            if *old != row.truth {
-                return Err("state labels changed during replay".to_string());
-            }
-        } else if self.explored.get() {
-            return Err("unknown state during replay".to_string());
-        } else {
-            labels.insert(id, row.truth.clone());
+        match &*self.truth.borrow() {
+            None => self.labels.borrow_mut().push(id, &row.truth),
+            Some(truth) => match truth.of(id) {
+                Some(old) if old == row.truth.as_slice() => (),
+                Some(_) => return Err("state labels changed during replay".to_string()),
+                None => return Err("unknown state during replay".to_string()),
+            },
         }
         Ok(row)
     }
@@ -47,13 +51,6 @@ impl<P: Peer> Remote<P> {
         match &*self.error.borrow() {
             Some(e) => Err(e.clone()),
             None => Ok(v),
-        }
-    }
-
-    fn holds(&self, state: usize, atom: usize) -> bool {
-        match self.labels.borrow().get(&state) {
-            Some(truth) => truth.contains(&atom),
-            None => false,
         }
     }
 }
@@ -109,8 +106,11 @@ fn hops<P: Peer>(g: &Graph<Remote<P>>, path: &[Hop]) -> Value {
     Value::List(out)
 }
 
-fn trace<P: Peer>(g: &Graph<Remote<P>>, t: &Trace) -> Result<Value, String> {
-    if !g.replay(t) {
+fn trace<P: Peer>(model: &Remote<P>, g: &Graph<Remote<P>>, t: &Trace) -> Result<Value, String> {
+    let replayed = g.replay(t);
+    // What went wrong with the client says more than that the replay failed.
+    model.result(())?;
+    if !replayed {
         return Err("Client transition replay failed".to_string());
     }
     Ok(Value::object(vec![
@@ -138,8 +138,8 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
         peer: RefCell::new(peer),
         schema: Schema::new(&request.nodes),
         initial: request.initial.clone(),
-        labels: RefCell::new(HashMap::new()),
-        explored: Cell::new(false),
+        labels: RefCell::new(Labels::new()),
+        truth: RefCell::new(None),
         error: RefCell::new(None),
     };
     let mode = if request.tlc { Mode::Tlc } else { Mode::Terminal };
@@ -155,15 +155,37 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
             return Ok(report(None, results));
         }
     };
-    model.explored.set(true);
+    let truth = Rc::new(Truth::new(model.labels.replace(Labels::new()), &request.nodes));
+    model.truth.replace(Some(truth.clone()));
+    let mut formulas = Vec::new();
+    let mut stars = Vec::new();
+    for q in &request.queries {
+        if q.kind == Kind::Ltl && formulas.is_empty() {
+            formulas = linear(&request.nodes, &truth);
+        }
+        if q.kind == Kind::CtlStar && stars.is_empty() {
+            stars = branching(&request.nodes, &truth);
+        }
+    }
     let mut results = Vec::new();
     for q in &request.queries {
-        let p = |s: &usize| model.holds(*s, q.root);
+        let p = |s: &usize| truth.holds(*s, q.root);
         let verdict = match q.kind {
             Kind::Invariant => g.invariant(p),
             Kind::Reach => g.reach(p),
             Kind::Recover => g.always_reachable(p),
-            Kind::Ltl | Kind::CtlStar => Verdict::Inconclusive(Reason::Unsupported("not ported yet".to_string())),
+            Kind::Ltl => {
+                let f = &formulas[q.root];
+                let fs = fairness(&request.nodes, &q.fair);
+                let verdict = g.check(f, &fs);
+                if let Verdict::Violated(t) = &verdict {
+                    if !g.fair(t, &fs) || g.holds(t, f) != Some(false) {
+                        return Err("failed independent lasso check".to_string());
+                    }
+                }
+                verdict
+            }
+            Kind::CtlStar => g.check_ctl_star(&stars[q.root]),
         };
         let mut fields = Vec::new();
         match verdict {
@@ -171,11 +193,11 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
             Verdict::Unreachable => fields.push(("verdict", Value::text("Unreachable"))),
             Verdict::Witness(t) => {
                 fields.push(("verdict", Value::text("Witness")));
-                fields.push(("trace", trace(&g, &t)?));
+                fields.push(("trace", trace(&model, &g, &t)?));
             }
             Verdict::Violated(t) => {
                 fields.push(("verdict", Value::text("Violated")));
-                fields.push(("trace", trace(&g, &t)?));
+                fields.push(("trace", trace(&model, &g, &t)?));
             }
             Verdict::Inconclusive(r) => {
                 results.push(undecided(&r));
@@ -184,6 +206,8 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
         }
         results.push(Value::object(fields));
     }
+    discard(formulas);
+    discard(stars);
     model.result(())?;
     let stats = g.stats();
     let complete = Value::object(vec![

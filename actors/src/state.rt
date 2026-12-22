@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+use crate::{Actor, Network};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Debug, Formatter};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+/// A snapshot of the whole system. Each list has an element per actor.
+pub struct ActorModelState<A: Actor, H = ()> {
+    /// Shared between snapshots, since a step changes few of them.
+    pub actor_states: Vec<Arc<A::State>>,
+    pub network: Network<A::Msg>,
+    pub timers_set: Vec<BTreeSet<A::Timer>>,
+    /// What each actor may still choose, by key.
+    pub random_choices: Vec<BTreeMap<String, Vec<A::Random>>>,
+    pub crashed: Vec<bool>,
+    pub history: H,
+    pub actor_storages: Vec<Option<A::Storage>>,
+}
+
+// Derives would also ask for bounds on `A` itself.
+
+impl<A: Actor, H: Clone> Clone for ActorModelState<A, H> {
+    fn clone(&self) -> Self {
+        ActorModelState {
+            actor_states: self.actor_states.clone(),
+            network: self.network.clone(),
+            timers_set: self.timers_set.clone(),
+            random_choices: self.random_choices.clone(),
+            crashed: self.crashed.clone(),
+            history: self.history.clone(),
+            actor_storages: self.actor_storages.clone(),
+        }
+    }
+}
+
+impl<A: Actor, H: Debug> Debug for ActorModelState<A, H> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActorModelState")
+            .field("actor_states", &self.actor_states)
+            .field("history", &self.history)
+            .field("timers_set", &self.timers_set)
+            .field("random_choices", &self.random_choices)
+            .field("network", &self.network)
+            .field("crashed", &self.crashed)
+            .field("storages", &self.actor_storages)
+            .finish()
+    }
+}
+
+impl<A: Actor, H: PartialEq> PartialEq for ActorModelState<A, H> {
+    fn eq(&self, other: &Self) -> bool {
+        self.actor_states == other.actor_states
+            && self.history == other.history
+            && self.timers_set == other.timers_set
+            && self.random_choices == other.random_choices
+            && self.network == other.network
+            && self.crashed == other.crashed
+            && self.actor_storages == other.actor_storages
+    }
+}
+
+impl<A: Actor, H: Eq> Eq for ActorModelState<A, H> {}
+
+impl<A: Actor, H: Hash> Hash for ActorModelState<A, H> {
+    fn hash<S: Hasher>(&self, state: &mut S) {
+        self.actor_states.hash(state);
+        self.history.hash(state);
+        self.timers_set.hash(state);
+        self.random_choices.hash(state);
+        self.network.hash(state);
+        self.crashed.hash(state);
+        self.actor_storages.hash(state);
+    }
+}

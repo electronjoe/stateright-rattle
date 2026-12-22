@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+//! The original unit tests of `semantics`.
+
+mod register;
+mod write_once_register;
+mod vec;
+mod linearizability;
+mod sequential_consistency;
+
+fn main() {
+    if let Err(e) = run() {
+        panic!("{}", e);
+    }
+}
+
+fn run() -> Result<(), String> {
+    register::models_expected_semantics();
+    register::accepts_valid_histories();
+    register::rejects_invalid_histories();
+    write_once_register::models_expected_semantics();
+    write_once_register::accepts_valid_histories();
+    write_once_register::rejects_invalid_histories();
+    vec::models_expected_semantics();
+    vec::accepts_valid_histories();
+    vec::rejects_invalid_histories();
+    linearizability::rejects_invalid_history()?;
+    linearizability::identifies_linearizable_register_history()?;
+    linearizability::identifies_unlinearizable_register_history()?;
+    linearizability::identifies_linearizable_vec_history()?;
+    linearizability::identifies_unlinearizable_vec_history()?;
+    sequential_consistency::rejects_invalid_history()?;
+    sequential_consistency::identifies_serializable_register_history()?;
+    sequential_consistency::identifies_unserializable_register_history()?;
+    sequential_consistency::identifies_serializable_vec_history()?;
+    sequential_consistency::identifies_unserializable_vec_history()?;
+    Ok(())
+}

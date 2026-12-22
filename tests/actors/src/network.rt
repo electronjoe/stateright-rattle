@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+use sr_actors::{ActorModel, Envelope, Id, Network, Script, majority, model_peers};
+use stateright::Property;
+use test_support::graph;
+
+pub fn test() {
+    helpers();
+    names();
+    lists();
+    script();
+}
+
+fn helpers() {
+    assert!(majority(1) == 1);
+    assert!(majority(2) == 2);
+    assert!(majority(3) == 2);
+    assert!(majority(4) == 3);
+    assert!(majority(5) == 3);
+    assert!(model_peers(1, 3) == vec![Id(0), Id(2)]);
+    assert!(Id::first(2) == vec![Id(0), Id(1)]);
+    assert!(format!("{:#?}", Id(3)) == "Id(3)");
+}
+
+fn names() {
+    let expected: [Network<()>; 3] =
+        [Network::ordered(), Network::unordered_duplicating(), Network::unordered_nonduplicating()];
+    let names = Network::<()>::names();
+    for i in 0..3 {
+        assert!(names[i].parse::<Network<()>>() == Ok(expected[i].clone()));
+    }
+    assert!("tcp".parse::<Network<()>>().is_err());
+}
+
+fn values(list: Vec<Envelope<&char>>) -> String {
+    let mut text = String::new();
+    for e in list {
+        text.push(*e.msg);
+    }
+    text
+}
+
+/// The original's `iter_all` repeats an ordered message forever, and counts a duplicate once more.
+fn lists() {
+    let sent = || {
+        let e = |msg| Envelope { src: Id(0), dst: Id(1), msg };
+        vec![e('B'), e('A'), e('B')]
+    };
+    let n = Network::ordered().with(sent());
+    assert!(n.len() == 3 && values(n.all()) == "BAB" && values(n.deliverable()) == "B");
+    let n = Network::unordered_duplicating().with(sent());
+    assert!(n.len() == 2 && values(n.all()) == "AB" && values(n.deliverable()) == "AB");
+    let n = Network::unordered_nonduplicating().with(sent());
+    assert!(n.len() == 3 && values(n.all()) == "ABB" && values(n.deliverable()) == "AB");
+}
+
+fn script() {
+    let model = ActorModel::<Script<char>>::new((), ())
+        .actor(Script(vec![(Id(1), 'A'), (Id(1), 'B')]))
+        .actor(Script(vec![(Id(0), 'C'), (Id(0), 'D')]));
+    let mut found = Vec::new();
+    for s in graph(&model).states() {
+        let mut messages = Vec::new();
+        for e in s.network.deliverable() {
+            messages.push(*e.msg);
+        }
+        messages.sort();
+        found.push((messages.len(), messages));
+    }
+    found.sort();
+    let mut texts = Vec::new();
+    for (_, messages) in found {
+        let mut text = String::new();
+        for c in messages {
+            text.push(c);
+        }
+        texts.push(text);
+    }
+    assert!(texts == ["AC", "ABC", "ACD", "ABCD", "ABCD", "ABCD", "ABCD"]);
+}

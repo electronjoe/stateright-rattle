@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+/// Writes an enum of actors that is itself an [`Actor`](crate::Actor), and the enum of their
+/// states. The actors need the same `Msg`, `Timer`, `Random` and `Storage`.
+///
+/// ```
+/// any_actor! {
+///     #[derive(Clone)]
+///     pub enum Node;
+///     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///     pub enum NodeState;
+///     Client(ClientActor),
+///     Server(ServerActor),
+/// }
+///
+/// let model = ActorModel::new((), ())
+///     .actor(Node::Server(ServerActor))
+///     .actor(Node::Client(ClientActor { server: Id(0) }));
+/// ```
+#[macro_export]
+macro_rules! any_actor {
+    (
+        $(#[$on_actor:meta])* $actor_vis:vis enum $Any:ident;
+        $(#[$on_state:meta])* $state_vis:vis enum $State:ident;
+        $First:ident($first:ty) $(, $Rest:ident($rest:ty))* $(,)?
+    ) => {
+        $(#[$on_actor])*
+        $actor_vis enum $Any { $First($first) $(, $Rest($rest))* }
+
+        $(#[$on_state])*
+        $state_vis enum $State {
+            $First(<$first as $crate::Actor>::State)
+            $(, $Rest(<$rest as $crate::Actor>::State))*
+        }
+
+        impl $crate::Actor for $Any {
+            type Msg = <$first as $crate::Actor>::Msg;
+            type Timer = <$first as $crate::Actor>::Timer;
+            type State = $State;
+            type Storage = <$first as $crate::Actor>::Storage;
+            type Random = <$first as $crate::Actor>::Random;
+
+            fn on_start(
+                &self,
+                id: $crate::Id,
+                storage: &Option<Self::Storage>,
+                o: &mut $crate::Out<Self>,
+            ) -> $State {
+                match self {
+                    $Any::$First(a) => $State::$First(o.nest(|o| a.on_start(id, storage, o))),
+                    $($Any::$Rest(a) => $State::$Rest(o.nest(|o| a.on_start(id, storage, o))),)*
+                }
+            }
+
+            fn on_msg(
+                &self,
+                id: $crate::Id,
+                state: &mut std::borrow::Cow<$State>,
+                src: $crate::Id,
+                msg: Self::Msg,
+                o: &mut $crate::Out<Self>,
+            ) {
+                $crate::any_actor!(@react self, state, o,
+                    |a, s, o| a.on_msg(id, s, src, msg, o), $Any, $State, $First $($Rest)*)
+            }
+
+            fn on_timeout(
+                &self,
+                id: $crate::Id,
+                state: &mut std::borrow::Cow<$State>,
+                timer: &Self::Timer,
+                o: &mut $crate::Out<Self>,
+            ) {
+                $crate::any_actor!(@react self, state, o,
+                    |a, s, o| a.on_timeout(id, s, timer, o), $Any, $State, $First $($Rest)*)
+            }
+
+            fn on_random(
+                &self,
+                id: $crate::Id,
+                state: &mut std::borrow::Cow<$State>,
+                random: &Self::Random,
+                o: &mut $crate::Out<Self>,
+            ) {
+                $crate::any_actor!(@react self, state, o,
+                    |a, s, o| a.on_random(id, s, random, o), $Any, $State, $First $($Rest)*)
+            }
+
+            fn name(&self) -> String {
+                match self {
+                    $Any::$First(a) => a.name(),
+                    $($Any::$Rest(a) => a.name(),)*
+                }
+            }
+        }
+    };
+    (@react $self:ident, $state:ident, $o:ident, |$a:ident, $s:ident, $out:ident| $call:expr,
+        $Any:ident, $State:ident, $($Case:ident)+) => {
+        // A model never pairs an actor with another's state.
+        match ($self, &**$state) {
+            $(($Any::$Case($a), $State::$Case(s)) => {
+                if let Some(s) = $crate::react(s, |$s| $o.nest(|$out| $call)) {
+                    *$state = std::borrow::Cow::Owned($State::$Case(s));
+                }
+            })+
+            _ => (),
+        }
+    };
+}

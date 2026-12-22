@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+//! Not in the original, which tests these through its examples, and the write-once one not at all.
+
+use sr_actors::register::{RegisterActor, RegisterActorState, RegisterMsg};
+use sr_actors::write_once_register::{WORegisterActor, WORegisterActorState, WORegisterMsg};
+use sr_actors::{Actor, ActorModel, ClientState, Id, Network, Out};
+use sr_checker::{Rewrite, RewritePlan};
+use sr_semantics::LinearizabilityTester;
+use sr_semantics::register::Register;
+use sr_semantics::write_once_register::WORegister;
+use stateright::Expectation;
+use stateright::Model;
+use std::borrow::Cow;
+use test_support::{assert_safety, graph};
+
+struct Server;
+
+impl Actor for Server {
+    type Msg = RegisterMsg<u64, char, ()>;
+    type State = char;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> char {
+        '?'
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<char>, src: Id, msg: Self::Msg, o: &mut Out<Self>) {
+        match msg {
+            RegisterMsg::Put(id, value) => {
+                *state.to_mut() = value;
+                o.send(src, RegisterMsg::PutOk(id));
+            }
+            RegisterMsg::Get(id) => o.send(src, RegisterMsg::GetOk(id, **state)),
+            _ => (),
+        }
+    }
+}
+
+struct OnceServer;
+
+impl Actor for OnceServer {
+    type Msg = WORegisterMsg<u64, char, ()>;
+    type State = Option<char>;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> Option<char> {
+        None
+    }
+
+    fn on_msg(
+        &self,
+        _: Id,
+        state: &mut Cow<Option<char>>,
+        src: Id,
+        msg: Self::Msg,
+        o: &mut Out<Self>,
+    ) {
+        match (msg, **state) {
+            (WORegisterMsg::Put(id, value), old) => {
+                if old.is_none() {
+                    *state.to_mut() = Some(value);
+                }
+                let ok = old.is_none() || old == Some(value);
+                let answer = if ok { WORegisterMsg::PutOk(id) } else { WORegisterMsg::PutFail(id) };
+                o.send(src, answer);
+            }
+            (WORegisterMsg::Get(id), Some(value)) => o.send(src, WORegisterMsg::GetOk(id, value)),
+            _ => (),
+        }
+    }
+}
+
+pub fn test() {
+    client_requests();
+    write_once();
+    renames();
+}
+
+fn client_requests() {
+    let model = ActorModel::new((), LinearizabilityTester::<Id, Register<char>>::new(Register('?')))
+        .actor(RegisterActor::Server(Server))
+        .actor(RegisterActor::Client { put_count: 2, server_count: 1 })
+        .actor(RegisterActor::Client { put_count: 0, server_count: 1 })
+        .init_network(Network::unordered_nonduplicating())
+        .record_msg_in(RegisterMsg::record_returns)
+        .record_msg_out(RegisterMsg::record_invocations)
+        .property(Expectation::Always, "linearizable", |_, s| {
+            s.history.serialized_history().is_some()
+        });
+    assert!(model.actors[0].name() == "Server" && model.actors[1].name() == "Client");
+    let g = graph(&model);
+    // Put A, its answer, Put Z, its answer, Get, its answer.
+    assert!(g.stats().states == 7);
+    assert_safety(&g, &model);
+    let last = &g.states()[6];
+    assert!(*last.actor_states[0] == RegisterActorState::Server('Z'));
+    let done = ClientState { awaiting: None, op_count: 4 };
+    assert!(*last.actor_states[1] == RegisterActorState::Client(done));
+}
+
+fn write_once() {
+    let model =
+        ActorModel::new((), LinearizabilityTester::<Id, WORegister<char>>::new(WORegister(None)))
+            .actor(WORegisterActor::Server(OnceServer))
+            .actors([1, 1].map(|put_count| WORegisterActor::Client { put_count, server_count: 1 }))
+            .init_network(Network::unordered_nonduplicating())
+            .record_msg_in(WORegisterMsg::record_returns)
+            .record_msg_out(WORegisterMsg::record_invocations)
+            .property(Expectation::Always, "linearizable", |_, s| {
+                s.history.serialized_history().is_some()
+            })
+            .property(Expectation::Sometimes, "refused", |_, s| {
+                s.network
+                    .deliverable()
+                    .iter()
+                    .any(|e| matches!(e.msg, WORegisterMsg::PutFail(_)))
+            });
+    let g = graph(&model);
+    assert!(g.stats().states == 71);
+    assert_safety(&g, &model);
+}
+
+fn renames() {
+    let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&['b', 'a']);
+    let msg = WORegisterMsg::<u64, char, Id>::Internal(Id(0));
+    assert!(msg.rewrite(&plan) == WORegisterMsg::Internal(Id(1)));
+    let state = WORegisterActorState::Server(vec![Id(1), Id(0)]);
+    assert!(state.rewrite(&plan) == WORegisterActorState::Server(vec![Id(0), Id(1)]));
+}

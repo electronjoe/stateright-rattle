@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+//! Scheduling: one thread repeats itself, several agree on verdicts, and nothing hangs.
+
+use checker_models::{DGraph, Lcg, LinearEquation, TwoPhaseSys};
+use sr_checker::{Check, UniformChooser};
+use std::time::Duration;
+use stateright::{Fairness, Model, Property};
+
+pub fn run() {
+    one_thread_repeats_itself();
+    threads_agree();
+    dropping_stops();
+}
+
+/// A ring with a shortcut, large enough that the search and the liveness check take many turns.
+#[derive(Clone)]
+struct Ring;
+
+impl Model for Ring {
+    type State = u32;
+    type Action = u32;
+
+    fn init_states(&self) -> Vec<u32> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &u32, out: &mut Vec<u32>) {
+        out.push((*s + 1) % 20_000);
+        out.push((*s * 7 + 3) % 20_000);
+    }
+
+    fn next_state(&self, _: &u32, a: u32) -> Option<u32> {
+        Some(a)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::leads_to("back", |_, s| *s == 12_345, |_, s| *s == 0),
+            Property::always_reachable("start", |_, s| *s == 0),
+            Property::always("small", |_, s| *s < 19_000),
+            Property::sometimes("big", |_, s| *s == 19_999),
+        ]
+    }
+
+    fn fairness(&self) -> Vec<Fairness<Self>> {
+        vec![Fairness::weak(|_, a| *a % 2 == 0)]
+    }
+}
+
+fn one_thread_repeats_itself() {
+    let summary = || {
+        let bfs = Ring.checker().spawn_bfs().join();
+        let dfs = Ring.checker().spawn_dfs().join();
+        let limited = Ring.checker().target_state_count(9_000).spawn_bfs().join();
+        let random = Ring.checker().target_state_count(3_000).spawn_simulation(5, UniformChooser).join();
+        let mut out = String::new();
+        for done in [bfs, dfs, limited, random] {
+            out.push_str(&format!("{} {} {}\n", done.state_count(), done.unique_state_count(), done.max_depth()));
+            for (name, path) in done.discoveries() {
+                out.push_str(&format!("{} {:?} {:?}\n", name, path.loop_start(), path.into_actions()));
+            }
+        }
+        out
+    };
+    let first = summary();
+    for _ in 0..5 {
+        assert_eq!(summary(), first);
+    }
+}
+
+fn threads_agree() {
+    let mut random = Lcg(3);
+    for round in 0..300 {
+        let mut graph = DGraph::with_properties(vec![
+            Property::eventually("odd", |_, s| *s % 2 == 1),
+            Property::leads_to("three", |_, s| *s == 2, |_, s| *s % 3 == 0),
+            Property::always_reachable("five", |_, s| *s == 5),
+            Property::always("small", |_, s| *s < 11),
+            Property::sometimes("seven", |_, s| *s == 7),
+        ]);
+        for _ in 0..1 + random.below(4) {
+            let mut path = Vec::new();
+            for _ in 0..1 + random.below(8) {
+                path.push(random.below(12) as u8);
+            }
+            graph = graph.with_path(path);
+        }
+        if random.below(2) == 0 {
+            graph = graph.with_fairness(|_, a| *a % 4 == 1);
+        }
+        let one = graph.clone().checker().spawn_bfs().join();
+        let builder = graph.checker().threads(4);
+        let many = if round % 2 == 0 { builder.spawn_bfs() } else { builder.spawn_dfs() }.join();
+        for name in ["odd", "three", "five", "small", "seven"] {
+            assert_eq!(one.discovery(name).is_some(), many.discovery(name).is_some());
+        }
+        for (name, path) in many.discoveries() {
+            many.assert_discovery(name, &path.into_actions());
+        }
+    }
+    for _ in 0..5 {
+        let done = TwoPhaseSys(4).checker().threads(4).spawn_bfs().join();
+        assert_eq!((done.state_count(), done.unique_state_count()), (8_258, 1_568));
+        done.assert_properties();
+    }
+}
+
+/// These would otherwise run for minutes, or wait forever.
+fn dropping_stops() {
+    for threads in [1, 3] {
+        drop(TwoPhaseSys(12).checker().threads(threads).spawn_bfs());
+        drop(LinearEquation { a: 2, b: 4, c: 7 }.checker().threads(threads).spawn_on_demand());
+        let simulation = LinearEquation { a: 2, b: 4, c: 7 }.checker().threads(threads);
+        drop(simulation.spawn_simulation(0, UniformChooser));
+    }
+    let simulation = LinearEquation { a: 2, b: 4, c: 7 }.checker().timeout(Duration::from_millis(20));
+    let done = simulation.spawn_simulation(0, UniformChooser).join();
+    assert!(done.state_count() > 0 && done.discovery("solvable").is_none());
+}

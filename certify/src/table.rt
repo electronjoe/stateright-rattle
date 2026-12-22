@@ -1,0 +1,169 @@
+#![dialect(Rust)]
+use crate::search;
+use sr_json::Value;
+use sr_protocol::{Request, Row};
+use std::collections::HashMap;
+
+/// The client's graph as the kernel sees it: the targets of each state's slots, where a stutter is one
+/// more slot at the end. States are numbered in the order in which their rows arrived. That is the order
+/// of the client's IDs if they are dense, as the protocol asks, but the TL engine takes any.
+pub struct Table {
+    out: Vec<Vec<usize>>,
+    roots: Vec<usize>,
+    truth: Vec<Vec<usize>>,
+    /// The number of each ID, once one differs from its number.
+    numbers: Option<HashMap<usize, usize>>,
+    /// Whether the last slot is a stutter.
+    stutters: Vec<bool>,
+    tlc: bool,
+}
+
+/// The finite part of a reported trace, as states and slots.
+pub struct Path {
+    pub start: usize,
+    pub hops: Vec<(usize, usize)>,
+    pub end: usize,
+}
+
+impl Table {
+    pub fn new(request: &Request) -> Table {
+        Table {
+            out: Vec::new(),
+            roots: request.initial.clone(),
+            truth: Vec::new(),
+            numbers: None,
+            stutters: Vec::new(),
+            tlc: request.tlc,
+        }
+    }
+
+    /// The number of an ID. One without a row gets a number that no state has, which the kernel refuses.
+    fn number(&self, id: usize) -> usize {
+        match &self.numbers {
+            Some(map) => match map.get(&id) {
+                Some(n) => *n,
+                None => usize::MAX,
+            },
+            None => id,
+        }
+    }
+
+    /// Keeps a state's first row, whose targets stay IDs until `finish`. A backend asks for more when it
+    /// replays a trace.
+    pub fn record(&mut self, id: usize, row: &Row) {
+        let n = self.out.len();
+        if self.numbers.is_none() && id > n {
+            let mut map = HashMap::new();
+            for k in 0..n {
+                map.insert(k, k);
+            }
+            self.numbers = Some(map);
+        }
+        match &mut self.numbers {
+            Some(map) => {
+                if map.contains_key(&id) {
+                    return;
+                }
+                map.insert(id, n);
+            }
+            None => {
+                if id < n {
+                    return;
+                }
+            }
+        }
+        let mut targets = Vec::with_capacity(row.actions.len() + 1);
+        for a in &row.actions {
+            targets.push(a.to);
+        }
+        let stutters = self.tlc || targets.is_empty();
+        if stutters {
+            targets.push(id);
+        }
+        self.out.push(targets);
+        self.truth.push(row.truth.clone());
+        self.stutters.push(stutters);
+    }
+
+    /// Turns the IDs into numbers, once all rows are here.
+    pub fn finish(&mut self) {
+        if self.numbers.is_none() {
+            return;
+        }
+        for i in 0..self.roots.len() {
+            self.roots[i] = self.number(self.roots[i]);
+        }
+        for s in 0..self.out.len() {
+            for k in 0..self.out[s].len() {
+                self.out[s][k] = self.number(self.out[s][k]);
+            }
+        }
+    }
+
+    /// Whether every root and target has a row of its own.
+    fn whole(&self) -> bool {
+        sr_kernel::complete(&self.out, &self.roots)
+    }
+
+    pub fn holds(&self, state: usize, atom: usize) -> bool {
+        state < self.truth.len() && self.truth[state].contains(&atom)
+    }
+
+    /// The states where an atom has the value `value`.
+    pub fn set(&self, atom: usize, value: bool) -> Vec<bool> {
+        let mut out = Vec::with_capacity(self.truth.len());
+        for truth in &self.truth {
+            out.push(truth.contains(&atom) == value);
+        }
+        out
+    }
+
+    pub fn path(&self, result: &Value) -> Result<Path, String> {
+        let bad = "the backend sent a malformed trace";
+        let trace = result.get("trace").ok_or(bad)?;
+        let start = self.number(trace.get("start").and_then(|v| v.as_usize()).ok_or(bad)?);
+        let (hops, end) = self.hops(trace.get("prefix"), start).ok_or(bad)?;
+        Ok(Path { start, hops, end })
+    }
+
+    fn hops(&self, part: Option<&Value>, start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+        let mut at = start;
+        let mut hops = Vec::new();
+        for h in part?.as_list()? {
+            let slot = h.get("slot")?.as_i64()?;
+            let slots = self.out.get(at)?.len();
+            let stutter = *self.stutters.get(at)?;
+            // Slot -1 is the stutter, which is the last one here.
+            let real = slot >= 0 && ((slot as usize) + 1 < slots || !stutter);
+            if !real && !(slot == -1 && stutter) {
+                return None;
+            }
+            hops.push((at, if real { slot as usize } else { slots - 1 }));
+            at = self.number(h.get("to")?.as_usize()?);
+        }
+        Some((hops, at))
+    }
+
+    pub fn invariant(&self, holds: &[bool]) -> bool {
+        self.whole() && sr_kernel::invariant(&self.out, &self.roots, &vec![true; self.out.len()], holds)
+    }
+
+    pub fn reaches(&self, p: &Path) -> bool {
+        sr_kernel::reaches(&self.out, &self.roots, p.start, &p.hops, p.end)
+    }
+
+    pub fn eventually(&self, goal: &[bool]) -> bool {
+        self.whole()
+            && sr_kernel::eventually(&self.out, &self.roots, goal, &search::falling(&self.out, goal))
+    }
+
+    pub fn recovers(&self, goal: &[bool]) -> bool {
+        self.whole() && sr_kernel::recovers(&self.out, &self.roots, goal, &search::distance(&self.out, goal))
+    }
+
+    pub fn trapped(&self, goal: &[bool], p: &Path) -> bool {
+        let inside = search::closure(&self.out, p.end);
+        self.whole()
+            && sr_kernel::trapped(&self.out, &self.roots, goal, p.start, &p.hops, p.end, &inside)
+    }
+}

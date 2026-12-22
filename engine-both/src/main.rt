@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+//! `stateright-both`: runs both checkers behind the `stateright/1` protocol and compares them.
+
+fn main() {
+    if let Err(e) = serve() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn serve() -> Result<(), String> {
+    sr_protocol::deadline()?;
+    let request = sr_protocol::decode_request(&sr_protocol::receive()?)?;
+    let options = sr_both::Options::from_env();
+    let report =
+        sr_certify::run(&request, sr_protocol::Stdio, |r, p| sr_both::run(r, p, &options))?;
+    sr_protocol::send(&report)
+}

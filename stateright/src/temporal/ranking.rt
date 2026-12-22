@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+//! A proof of `eventually` that is easy to check: a number per state that falls on every step.
+
+use super::{Graph, Reason, Verdict};
+use crate::Model;
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Ranks the states that are reachable without meeting `p`, so that each step between two of
+    /// them leads to a lower rank. The others have `None`. If some path avoids `p` forever, the
+    /// error is the verdict of [`eventually`](Self::eventually).
+    pub fn ranking(&self, p: impl Fn(&M::State) -> bool) -> Result<Vec<Option<usize>>, Verdict> {
+        match self.ranks(&p) {
+            Ok(Some(rank)) => Ok(rank),
+            Ok(None) => Err(self.eventually(p)),
+            Err(r) => Err(Verdict::Inconclusive(r)),
+        }
+    }
+
+    fn ranks(&self, p: &impl Fn(&M::State) -> bool) -> Result<Option<Vec<Option<usize>>>, Reason> {
+        let mut g = self.classes(&[])?;
+        g.restrict(&self.truth(p)?, &self.limits)?;
+        let n = g.nodes();
+        let mut rank = vec![None; n];
+        // How many of a state's edges lead to a state without its final rank.
+        let mut waiting = vec![0; n];
+        let mut ready = Vec::new();
+        let mut left = 0;
+        for v in 0..n {
+            if g.hidden[v] {
+                continue;
+            }
+            left += 1;
+            rank[v] = Some(0);
+            for &w in g.rows.row(v) {
+                if !g.hidden[w as usize] {
+                    waiting[v] += 1;
+                }
+            }
+            if waiting[v] == 0 {
+                ready.push(v);
+            }
+        }
+        let reverse = g.rows.reversed();
+        while let Some(v) = ready.pop() {
+            self.limits.poll()?;
+            left -= 1;
+            let above = match rank[v] {
+                Some(r) => r + 1,
+                None => 0,
+            };
+            for &u in reverse.row(v) {
+                let u = u as usize;
+                if let Some(r) = rank[u] {
+                    rank[u] = Some(above.max(r));
+                    waiting[u] -= 1;
+                    if waiting[u] == 0 {
+                        ready.push(u);
+                    }
+                }
+            }
+        }
+        Ok(if left == 0 { Some(rank) } else { None })
+    }
+}

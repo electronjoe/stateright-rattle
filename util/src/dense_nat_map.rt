@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+//! Port of Stateright's `DenseNatMap`.
+
+use std::marker::PhantomData;
+use std::ops::{Index, IndexMut};
+
+/// A `Vec` that is indexed by one type of key, such as an actor's ID. The keys are `0..len`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DenseNatMap<K, V> {
+    values: Vec<V>,
+    _key: PhantomData<K>,
+}
+
+impl<K, V> DenseNatMap<K, V> {
+    pub fn new() -> Self {
+        DenseNatMap::from(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn values(&self) -> std::slice::Iter<'_, V> {
+        self.values.iter()
+    }
+
+    pub fn get(&self, key: K) -> Option<&V>
+    where
+        usize: From<K>,
+    {
+        self.values.get(usize::from(key))
+    }
+
+    /// Returns the value that it replaces. Panics if the key is neither present nor the next one.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        usize: From<K>,
+    {
+        let index = usize::from(key);
+        let len = self.values.len();
+        if index > len {
+            panic!("Out of bounds. index={}, len={}", index, len);
+        }
+        if index == len {
+            self.values.push(value);
+            return None;
+        }
+        Some(std::mem::replace(&mut self.values[index], value))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)>
+    where
+        K: From<usize>,
+    {
+        self.values.iter().enumerate().map(|(i, v)| (K::from(i), v))
+    }
+}
+
+impl<K, V> Default for DenseNatMap<K, V> {
+    fn default() -> Self {
+        DenseNatMap::new()
+    }
+}
+
+impl<K, V> From<Vec<V>> for DenseNatMap<K, V> {
+    fn from(values: Vec<V>) -> Self {
+        DenseNatMap { values, _key: PhantomData }
+    }
+}
+
+/// From pairs in any order. Panics if the keys aren't `0..len`.
+impl<K, V> FromIterator<(K, V)> for DenseNatMap<K, V>
+where
+    usize: From<K>,
+{
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(items: I) -> Self {
+        let mut pairs = Vec::new();
+        for (key, value) in items {
+            pairs.push((usize::from(key), value));
+        }
+        pairs.sort_by_key(|(i, _)| *i);
+        let mut values = Vec::with_capacity(pairs.len());
+        for (index, value) in pairs {
+            if index != values.len() {
+                panic!("Invalid key at index. index={}, expected_index={}", index, values.len());
+            }
+            values.push(value);
+        }
+        DenseNatMap::from(values)
+    }
+}
+
+impl<K, V> FromIterator<V> for DenseNatMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = V>>(items: I) -> Self {
+        DenseNatMap::from(Vec::from_iter(items))
+    }
+}
+
+impl<K, V> Index<K> for DenseNatMap<K, V>
+where
+    usize: From<K>,
+{
+    type Output = V;
+
+    fn index(&self, key: K) -> &V {
+        &self.values[usize::from(key)]
+    }
+}
+
+impl<K, V> IndexMut<K> for DenseNatMap<K, V>
+where
+    usize: From<K>,
+{
+    fn index_mut(&mut self, key: K) -> &mut V {
+        &mut self.values[usize::from(key)]
+    }
+}
+
+impl<K: From<usize>, V> IntoIterator for DenseNatMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V>;
+
+    fn into_iter(self) -> IntoIter<K, V> {
+        IntoIter { values: self.values.into_iter().enumerate(), _key: PhantomData }
+    }
+}
+
+pub struct IntoIter<K, V> {
+    values: std::iter::Enumerate<std::vec::IntoIter<V>>,
+    _key: PhantomData<K>,
+}
+
+impl<K: From<usize>, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        let (i, value) = self.values.next()?;
+        Some((K::from(i), value))
+    }
+}

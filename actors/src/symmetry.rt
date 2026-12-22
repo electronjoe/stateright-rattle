@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+//! Renaming actors, for models where some of them are interchangeable.
+
+use crate::{Actor, ActorModelState, Envelope, Id, Network};
+use sr_checker::{Representative, Rewrite, RewritePlan};
+
+impl Rewrite<Id> for Id {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        plan.rewrite(self)
+    }
+}
+
+impl<Msg: Rewrite<Id>> Rewrite<Id> for Envelope<Msg> {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        Envelope {
+            src: self.src.rewrite(plan),
+            dst: self.dst.rewrite(plan),
+            msg: self.msg.rewrite(plan),
+        }
+    }
+}
+
+impl<Msg: Ord + Rewrite<Id>> Rewrite<Id> for Network<Msg> {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        match self {
+            Network::UnorderedDuplicating(set, last) => {
+                Network::UnorderedDuplicating(set.rewrite(plan), last.rewrite(plan))
+            }
+            Network::UnorderedNonDuplicating(counts) => {
+                Network::UnorderedNonDuplicating(counts.rewrite(plan))
+            }
+            Network::Ordered(flows) => Network::Ordered(flows.rewrite(plan)),
+        }
+    }
+}
+
+/// Sorts the actors by their states. Timers move with their actor, but an `Id` in one isn't
+/// renamed.
+impl<A: Actor, H> Representative for ActorModelState<A, H>
+where
+    A::Msg: Rewrite<Id>,
+    A::State: Ord + Rewrite<Id>,
+    A::Random: Rewrite<Id>,
+    A::Storage: Rewrite<Id>,
+    H: Rewrite<Id>,
+{
+    fn representative(&self) -> Self {
+        let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&self.actor_states);
+        let mut timers_set = self.timers_set.clone();
+        for i in 0..timers_set.len() {
+            let new = usize::from(plan.rewrite(&Id::from(i)));
+            timers_set[new] = self.timers_set[i].clone();
+        }
+        ActorModelState {
+            actor_states: plan.reindex(&self.actor_states),
+            network: self.network.rewrite(&plan),
+            timers_set,
+            random_choices: plan.reindex(&self.random_choices),
+            crashed: plan.reindex(&self.crashed),
+            history: self.history.rewrite(&plan),
+            actor_storages: plan.reindex(&self.actor_storages),
+        }
+    }
+}

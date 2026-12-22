@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+//! Threads that increment a shared counter without a lock. Ported from Stateright's
+//! `examples/increment.rs`. Each thread runs two atomic instructions:
+//!
+//! ```text
+//! 1: thread_local = SHARED;
+//! 2: SHARED = thread_local + 1;
+//! 3:
+//! ```
+//!
+//! One might expect `SHARED` to equal the number of threads that are done. That fails if two of them
+//! read before either writes.
+//!
+//! Two threads have 13 states. The threads are alike, so symmetry reduction leaves 8 of those. Their
+//! local values and program counters are:
+//!
+//! ```text
+//! SHARED  states                          reduced to
+//! 0       (0,1) (0,1)
+//! 0       (0,2) (0,1)  (0,1) (0,2)        one
+//! 0       (0,2) (0,2)
+//! 1       (0,3) (0,1)  (0,1) (0,3)        one
+//! 1       (0,3) (1,2)  (1,2) (0,3)        one
+//! 2       (0,3) (1,3)  (1,3) (0,3)        one
+//! 1       (0,3) (0,2)  (0,2) (0,3)        one, where the write is stale
+//! 1       (0,3) (0,3)                     breaks the invariant
+//! ```
+
+use sr_checker::Representative;
+use stateright::{Model, Property};
+
+/// The number of threads.
+pub struct Increment(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Read(usize),
+    Write(usize),
+}
+
+/// A thread's local value and program counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Thread {
+    pub t: u8,
+    pub pc: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct State {
+    pub shared: u8,
+    pub threads: Vec<Thread>,
+}
+
+impl Representative for State {
+    fn representative(&self) -> Self {
+        let mut state = self.clone();
+        state.threads.sort();
+        state
+    }
+}
+
+impl Model for Increment {
+    type State = State;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<State> {
+        vec![State { shared: 0, threads: vec![Thread { t: 0, pc: 1 }; self.0] }]
+    }
+
+    fn actions(&self, state: &State, actions: &mut Vec<Action>) {
+        for i in 0..self.0 {
+            match state.threads[i].pc {
+                1 => actions.push(Action::Read(i)),
+                2 => actions.push(Action::Write(i)),
+                _ => (),
+            }
+        }
+    }
+
+    fn next_state(&self, last_state: &State, action: Action) -> Option<State> {
+        let mut state = last_state.clone();
+        match action {
+            Action::Read(i) => state.threads[i] = Thread { t: state.shared, pc: 2 },
+            Action::Write(i) => {
+                state.threads[i].pc = 3;
+                state.shared = state.threads[i].t + 1;
+            }
+        }
+        Some(state)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::always("fin", |_, state| {
+            state.threads.iter().filter(|t| t.pc == 3).count() == state.shared as usize
+        })]
+    }
+}

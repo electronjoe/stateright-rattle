@@ -1,0 +1,233 @@
+#![dialect(Rust)]
+//! Actor systems as models, ported from Stateright's `actor` module.
+//!
+//! Implement [`Actor`], add the actors to an [`ActorModel`] and choose a [`Network`]. An actor
+//! reacts to messages, timers and random choices by changing its state and pushing commands to
+//! [`Out`]. A reaction that does neither is no transition, so take care to call `to_mut` on the
+//! state only when it changes.
+//!
+//! The actors of a model have one type. [`any_actor!`] writes an enum for a system of several.
+
+mod any;
+mod client;
+mod model;
+mod network;
+pub mod ordered_reliable_link;
+pub mod register;
+mod state;
+mod symmetry;
+pub mod write_once_register;
+
+pub use client::ClientState;
+pub use model::{ActorModel, ActorModelAction, model_peers, model_timeout};
+pub use network::{Envelope, Network};
+pub use state::ActorModelState;
+
+use std::borrow::Cow;
+use std::fmt::{self, Debug, Formatter};
+use std::hash::Hash;
+use std::ops::Range;
+use std::time::Duration;
+
+/// An actor's position in its model.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Id(pub u64);
+
+impl Id {
+    /// The first `n` identifiers.
+    pub fn first(n: usize) -> Vec<Id> {
+        let mut ids = Vec::new();
+        for i in 0..n {
+            ids.push(Id::from(i));
+        }
+        ids
+    }
+}
+
+impl Debug for Id {
+    // On one line even in `{:#?}`.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "Id({})", self.0)
+    }
+}
+
+impl From<Id> for usize {
+    fn from(id: Id) -> usize {
+        id.0 as usize
+    }
+}
+
+impl From<usize> for Id {
+    fn from(i: usize) -> Id {
+        Id(i as u64)
+    }
+}
+
+/// What an actor asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command<Msg, Timer, Random, Storage> {
+    CancelTimer(Timer),
+    SetTimer(Timer, Range<Duration>),
+    Send(Id, Msg),
+    /// Replaces the choices under the same key. None at all removes the key.
+    ChooseRandom(String, Vec<Random>),
+    /// Replaces what survives a crash.
+    Save(Storage),
+}
+
+/// The commands of one reaction, in order.
+pub struct Out<A: Actor> {
+    pub commands: Vec<Command<A::Msg, A::Timer, A::Random, A::Storage>>,
+}
+
+impl<A: Actor> Out<A> {
+    pub fn new() -> Self {
+        Out { commands: Vec::new() }
+    }
+
+    /// Lets an actor inside this one add its commands, if it has the same types of them.
+    pub fn nest<B, T>(&mut self, react: impl FnOnce(&mut Out<B>) -> T) -> T
+    where
+        B: Actor<Msg = A::Msg, Timer = A::Timer, Random = A::Random, Storage = A::Storage>,
+    {
+        let mut inner = Out { commands: std::mem::take(&mut self.commands) };
+        let result = react(&mut inner);
+        self.commands = inner.commands;
+        result
+    }
+
+    /// Sets the timer, or sets it again. See [`Actor::on_timeout`].
+    pub fn set_timer(&mut self, timer: A::Timer, duration: Range<Duration>) {
+        self.commands.push(Command::SetTimer(timer, duration));
+    }
+
+    pub fn cancel_timer(&mut self, timer: A::Timer) {
+        self.commands.push(Command::CancelTimer(timer));
+    }
+
+    /// See [`Actor::on_msg`].
+    pub fn send(&mut self, recipient: Id, msg: A::Msg) {
+        self.commands.push(Command::Send(recipient, msg));
+    }
+
+    pub fn broadcast(&mut self, recipients: &[Id], msg: &A::Msg) {
+        for &recipient in recipients {
+            self.send(recipient, msg.clone());
+        }
+    }
+
+    /// Branches over `choices`, and replaces an earlier choice under `key` that wasn't taken yet.
+    /// See [`Actor::on_random`].
+    pub fn choose_random(&mut self, key: &str, choices: Vec<A::Random>) {
+        self.commands.push(Command::ChooseRandom(key.to_string(), choices));
+    }
+
+    pub fn remove_random(&mut self, key: &str) {
+        self.choose_random(key, Vec::new());
+    }
+
+    /// Keeps `storage` for [`Actor::on_start`] after a crash.
+    pub fn save(&mut self, storage: A::Storage) {
+        self.commands.push(Command::Save(storage));
+    }
+
+    /// Whether the only command renews `timer`.
+    fn only_renews(&self, timer: &A::Timer) -> bool {
+        match self.commands.as_slice() {
+            [Command::SetTimer(t, _)] => t == timer,
+            _ => false,
+        }
+    }
+}
+
+/// A participant that starts, and then reacts to events. The default reactions ignore them.
+pub trait Actor: Sized {
+    type Msg: Clone + Debug + Ord + Hash;
+    /// Tells an actor's timers apart.
+    type Timer: Clone + Debug + Ord + Hash;
+    type State: Clone + Debug + Eq + Hash;
+    /// The part of the state that survives a crash.
+    type Storage: Clone + Debug + Eq + Hash;
+    type Random: Clone + Debug + Ord + Hash;
+
+    /// The initial state, also after a crash. `storage` is what the actor last saved.
+    fn on_start(&self, id: Id, storage: &Option<Self::Storage>, o: &mut Out<Self>) -> Self::State;
+
+    fn on_msg(
+        &self,
+        _id: Id,
+        _state: &mut Cow<Self::State>,
+        _src: Id,
+        _msg: Self::Msg,
+        _o: &mut Out<Self>,
+    ) {
+    }
+
+    /// The timer isn't set any more.
+    fn on_timeout(
+        &self,
+        _id: Id,
+        _state: &mut Cow<Self::State>,
+        _timer: &Self::Timer,
+        _o: &mut Out<Self>,
+    ) {
+    }
+
+    fn on_random(
+        &self,
+        _id: Id,
+        _state: &mut Cow<Self::State>,
+        _random: &Self::Random,
+        _o: &mut Out<Self>,
+    ) {
+    }
+
+    fn name(&self) -> String {
+        String::new()
+    }
+}
+
+/// Runs a reaction on a borrowed state. Gives the new state if the reaction took ownership.
+pub fn react<S: Clone>(state: &S, reaction: impl FnOnce(&mut Cow<S>)) -> Option<S> {
+    let mut state = Cow::Borrowed(state);
+    reaction(&mut state);
+    match state {
+        Cow::Owned(s) => Some(s),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// Sends its messages in order, and waits for any message between them. Useful in tests.
+#[derive(Clone, Debug)]
+pub struct Script<Msg>(pub Vec<(Id, Msg)>);
+
+impl<Msg: Clone + Debug + Ord + Hash> Actor for Script<Msg> {
+    type Msg = Msg;
+    /// How many messages were sent.
+    type State = usize;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, _id: Id, _storage: &Option<()>, o: &mut Out<Self>) -> usize {
+        match self.0.first() {
+            Some((dst, msg)) => {
+                o.send(*dst, msg.clone());
+                1
+            }
+            None => 0,
+        }
+    }
+
+    fn on_msg(&self, _id: Id, state: &mut Cow<usize>, _src: Id, _msg: Msg, o: &mut Out<Self>) {
+        if let Some((dst, msg)) = self.0.get(**state) {
+            o.send(*dst, msg.clone());
+            *state.to_mut() += 1;
+        }
+    }
+}
+
+/// How many nodes make a majority of a cluster.
+pub fn majority(cluster_size: usize) -> usize {
+    cluster_size / 2 + 1
+}

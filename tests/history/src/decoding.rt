@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+use crate::run;
+use sr_semantics::history::{History, Verdict};
+
+pub fn bad_inputs_do_not_pass() {
+    for ops in [
+        r#"[{"writes":{"x":1}},{"writes":{"x":1}}]"#,
+        r#"[{"reads":{"y":3}}]"#,
+        r#"[{"writes":{"x":0}}]"#,
+        r#"[{"reads":{"x":2},"writes":{"x":2}}]"#,
+        r#"[{"write":{"x":1}}]"#,
+        r#"[{}]"#,
+    ] {
+        assert!(run(&format!("{{\"kind\":\"transactions\",\"operations\":{}}}", ops)).is_err());
+    }
+    let op = r#"{"client":1,"op":"read","value":0,"start":0,"end":1}"#;
+    let twice = |tail: &str| {
+        run(&format!("{{\"kind\":\"register\",\"initial\":0,\"operations\":[{}{}]}}", op, tail))
+    };
+    assert!(twice("").is_ok());
+    assert!(twice(&format!(",{}", op)).is_err());
+}
+
+pub fn reject_duplicate_items_before_overwriting_evidence() {
+    for text in [
+        r#"{"kind":"transactions","operations":[{"reads":{"x":5,"x":0}}]}"#,
+        r#"{"kind":"transactions","operations":[],"operations":[]}"#,
+        r#"{"kind":"transactions","kind":"transactions","operations":[]}"#,
+        r#"{"kind":"transactions","initial":0,"operations":[]}"#,
+        r#"{"kind":"register","operations":[]}"#,
+        r#"{"kind":"registers","initial":0,"operations":[]}"#,
+        r#"{"initial":0,"operations":[]}"#,
+        r#"{"kind":"register","initial":0.0,"operations":[]}"#,
+        r#"{"kind":"register","initial":-1,"operations":[]}"#,
+        r#"{"kind":"transactions","operations":[{"reads":null,"writes":{"x":1}}]}"#,
+        r#"{"kind":"transactions","operations":[{"writes":{"x":1},"aborted":0}]}"#,
+        "",
+    ] {
+        assert!(History::parse(text).is_err(), "{}", text);
+    }
+}
+
+/// The derived decoders of the original allow this, so this port does too.
+pub fn records_can_be_arrays() {
+    let r = run(r#"["register",0,[[1,0,2,{"write":null},7],[2,1,3,"read",7]]]"#).unwrap();
+    assert_eq!(r.order, Some(vec![0, 1]));
+    let r = run(r#"["transactions",[[{},{"x":1},true],[{"x":1}]]]"#).unwrap();
+    assert_eq!(r.verdict, Verdict::Violated);
+    assert!(run(r#"["transactions",[[{},{"x":1},true,0]]]"#).is_err());
+    assert!(run("[]").is_err());
+}
+
+pub fn encodes_what_it_decodes() {
+    for text in [
+        r#"{"kind":"register","initial":0,"operations":[{"client":1,"start":0,"end":2,"op":"write","value":18446744073709551615}]}"#,
+        r#"{"kind":"session","initial":3,"operations":[{"client":1,"start":0,"end":2,"op":"read","value":4}]}"#,
+        r#"{"kind":"transactions","operations":[{"reads":{"a":0,"b":1},"writes":{},"aborted":true}]}"#,
+    ] {
+        assert_eq!(History::parse(text).unwrap().to_json().render(), text);
+    }
+    let r = run(r#"{"kind":"register","initial":0,"operations":[]}"#).unwrap();
+    assert_eq!(
+        r.to_json().render(),
+        r#"{"verdict":"Verified","findings":[],"order":[],"reason":null}"#
+    );
+}

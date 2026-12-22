@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "test_certify",
+    deps = [
+        "//backend:sr_engine",
+        "//backend-upstream:sr_upstream",
+        "//certify:sr_certify",
+        "//json:sr_json",
+        "//protocol:sr_protocol",
+        "@rattle//library/std",
+    ],
+)

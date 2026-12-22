@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+//! Stable 64-bit state fingerprints, and maps keyed by them.
+//!
+//! The Rust original seeds aHash. This hasher is our own, so fingerprints differ from the original's,
+//! but like those they are the same in every run and on every thread.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// Identifies a state, and is never 0. Two states that share one count as a single state.
+pub type Fingerprint = u64;
+
+pub fn fingerprint<T: Hash>(value: &T) -> Fingerprint {
+    let mut hasher = StableHasher::new();
+    value.hash(&mut hasher);
+    let word = hasher.finish();
+    if word == 0 { 1 } else { word }
+}
+
+const START: u64 = 0x243f_6a88_85a3_08d3;
+const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Every number is mixed in as a word. Each step permutes the word for a given state, and the state
+/// for a given word, so a state that hashes as one number collides with no other, except that one
+/// number gets the fingerprint 1 in place of 0.
+pub struct StableHasher {
+    state: u64,
+}
+
+impl StableHasher {
+    pub fn new() -> StableHasher {
+        StableHasher { state: START }
+    }
+}
+
+impl Default for StableHasher {
+    fn default() -> Self {
+        StableHasher::new()
+    }
+}
+
+/// The finalizer of MurmurHash3 with the constants of SplitMix64, by David Stafford.
+fn scramble(word: u64) -> u64 {
+    let a = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b = (a ^ (a >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    b ^ (b >> 31)
+}
+
+impl Hasher for StableHasher {
+    fn finish(&self) -> u64 {
+        scramble(self.state)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut word = 0u64;
+        let mut held = 0u32;
+        for &b in bytes {
+            word |= (b as u64) << (8 * held);
+            held += 1;
+            if held == 8 {
+                self.write_u64(word);
+                word = 0;
+                held = 0;
+            }
+        }
+        // The length tells apart texts that differ in trailing zeros.
+        self.write_u64(word);
+        self.write_u64(bytes.len() as u64);
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        let word = number.wrapping_mul(ODD);
+        self.state = (self.state ^ word ^ (word >> 32)).rotate_left(27).wrapping_mul(ODD).wrapping_add(START);
+    }
+
+    fn write_u8(&mut self, number: u8) {
+        self.write_u64(number as u64);
+    }
+
+    fn write_u16(&mut self, number: u16) {
+        self.write_u64(number as u64);
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        self.write_u64(number as u64);
+    }
+
+    fn write_u128(&mut self, number: u128) {
+        self.write_u64(number as u64);
+        self.write_u64((number >> 64) as u64);
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        self.write_u64(number as u64);
+    }
+}
+
+/// Passes a fingerprint on, since it is already well mixed.
+#[derive(Default)]
+pub(crate) struct Same {
+    word: u64,
+}
+
+impl Hasher for Same {
+    fn finish(&self) -> u64 {
+        self.word
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.word = (self.word << 8) ^ b as u64;
+        }
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.word = number;
+    }
+}
+
+pub(crate) type Prints<V> = HashMap<Fingerprint, V, BuildHasherDefault<Same>>;

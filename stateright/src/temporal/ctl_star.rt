@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+//! CTL* by replacing each innermost path quantifier with a state label. One product serves all the
+//! states from which its path formula may start.
+
+use super::product::Tableau;
+use super::{Formula, Graph, Reason, Verdict};
+use crate::Model;
+use std::collections::HashMap;
+use std::ops::Not;
+use std::rc::Rc;
+
+enum Expr<S> {
+    Atom(String, Box<dyn Fn(&S) -> bool>),
+    Not(CtlStar<S>),
+    And(CtlStar<S>, CtlStar<S>),
+    Or(CtlStar<S>, CtlStar<S>),
+    Next(CtlStar<S>),
+    Until(CtlStar<S>, CtlStar<S>),
+    Release(CtlStar<S>, CtlStar<S>),
+    Exists(CtlStar<S>),
+}
+
+/// CTL* over state predicates. Each temporal operator has to occur within
+/// [`exists`](CtlStar::exists) or [`forall`](CtlStar::forall). Clones share subformulas, and
+/// predicates have to be pure.
+pub struct CtlStar<S>(Rc<Expr<S>>);
+
+impl<S> Clone for CtlStar<S> {
+    fn clone(&self) -> Self {
+        CtlStar(self.0.clone())
+    }
+}
+
+impl<S> Not for CtlStar<S> {
+    type Output = Self;
+    fn not(self) -> Self {
+        CtlStar::new(Expr::Not(self))
+    }
+}
+
+impl<S> CtlStar<S> {
+    fn new(e: Expr<S>) -> Self {
+        CtlStar(Rc::new(e))
+    }
+
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+
+    pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self {
+        CtlStar::new(Expr::Atom(name.into(), Box::new(p)))
+    }
+
+    pub fn constant(value: bool) -> Self {
+        CtlStar::state(if value { "true" } else { "false" }, move |_| value)
+    }
+
+    pub fn and(self, other: Self) -> Self {
+        CtlStar::new(Expr::And(self, other))
+    }
+
+    pub fn or(self, other: Self) -> Self {
+        CtlStar::new(Expr::Or(self, other))
+    }
+
+    pub fn implies(self, other: Self) -> Self {
+        (!self).or(other)
+    }
+
+    pub fn next(self) -> Self {
+        CtlStar::new(Expr::Next(self))
+    }
+
+    pub fn until(self, goal: Self) -> Self {
+        CtlStar::new(Expr::Until(self, goal))
+    }
+
+    pub fn release(self, other: Self) -> Self {
+        CtlStar::new(Expr::Release(self, other))
+    }
+
+    pub fn weak_until(self, goal: Self) -> Self {
+        goal.clone().release(self.or(goal))
+    }
+
+    pub fn always(self) -> Self {
+        CtlStar::constant(false).release(self)
+    }
+
+    pub fn eventually(self) -> Self {
+        CtlStar::constant(true).until(self)
+    }
+
+    pub fn leads_to(self, goal: Self) -> Self {
+        self.implies(goal.eventually()).always()
+    }
+
+    /// Some infinite path from the current state satisfies this.
+    pub fn exists(self) -> Self {
+        CtlStar::new(Expr::Exists(self))
+    }
+
+    /// Every infinite path from the current state satisfies this.
+    pub fn forall(self) -> Self {
+        !(!self).exists()
+    }
+}
+
+/// A path formula over states by number.
+type Path = Formula<usize, ()>;
+
+struct Evaluator<'a, 'm, M: Model> {
+    graph: &'a Graph<'m, M>,
+    labels: HashMap<usize, Rc<Vec<bool>>>,
+    paths: HashMap<usize, Path>,
+}
+
+impl<'a, 'm, M: Model> Evaluator<'a, 'm, M> {
+    fn enter(&self, depth: usize) -> Result<(), Reason> {
+        self.graph.limits.poll()?;
+        if depth > 256 {
+            return Err(Reason::Unsupported("CTL* depth exceeds 256".to_string()));
+        }
+        Ok(())
+    }
+
+    fn state(&mut self, f: &CtlStar<M::State>, depth: usize) -> Result<Rc<Vec<bool>>, Reason> {
+        self.enter(depth)?;
+        if let Some(labels) = self.labels.get(&f.address()) {
+            return Ok(labels.clone());
+        }
+        let mut out = Vec::with_capacity(self.graph.states.len());
+        match &*f.0 {
+            Expr::Atom(_, p) => out = self.graph.truth(p)?,
+            Expr::Not(a) => {
+                for v in &*self.state(a, depth + 1)? {
+                    out.push(!*v);
+                }
+            }
+            Expr::And(a, b) => {
+                let (a, b) = (self.state(a, depth + 1)?, self.state(b, depth + 1)?);
+                for i in 0..a.len() {
+                    out.push(a[i] && b[i]);
+                }
+            }
+            Expr::Or(a, b) => {
+                let (a, b) = (self.state(a, depth + 1)?, self.state(b, depth + 1)?);
+                for i in 0..a.len() {
+                    out.push(a[i] || b[i]);
+                }
+            }
+            Expr::Exists(a) => {
+                let path = self.path(a, depth + 1)?;
+                out = self.graph.starts(path)?;
+            }
+            _ => return Err(Reason::Invalid("unquantified CTL* path formula".to_string())),
+        }
+        let labels = Rc::new(out);
+        self.labels.insert(f.address(), labels.clone());
+        Ok(labels)
+    }
+
+    fn path(&mut self, f: &CtlStar<M::State>, depth: usize) -> Result<Path, Reason> {
+        self.enter(depth)?;
+        if let Some(path) = self.paths.get(&f.address()) {
+            return Ok(path.clone());
+        }
+        let d = depth + 1;
+        let path = match &*f.0 {
+            Expr::Atom(_, _) | Expr::Exists(_) => {
+                let labels = self.state(f, depth)?;
+                let name = if let Expr::Atom(name, _) = &*f.0 { name.as_str() } else { "exists" };
+                Path::state(name, move |i: &usize| labels[*i])
+            }
+            Expr::Not(a) => !self.path(a, d)?,
+            Expr::And(a, b) => self.path(a, d)?.and(self.path(b, d)?),
+            Expr::Or(a, b) => self.path(a, d)?.or(self.path(b, d)?),
+            Expr::Next(a) => self.path(a, d)?.next(),
+            Expr::Until(a, b) => self.path(a, d)?.until(self.path(b, d)?),
+            Expr::Release(a, b) => self.path(a, d)?.release(self.path(b, d)?),
+        };
+        self.paths.insert(f.address(), path.clone());
+        Ok(path)
+    }
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// The truth of a CTL* state formula at each state, in the order of [`states`](Self::states).
+    /// Paths need not be fair. The product limits apply to each distinct quantifier.
+    pub fn ctl_star_labels(&self, f: &CtlStar<M::State>) -> Result<Vec<bool>, Reason> {
+        let mut e = Evaluator { graph: self, labels: HashMap::new(), paths: HashMap::new() };
+        let labels = e.state(f, 0)?;
+        Ok(labels.to_vec())
+    }
+
+    /// Checks a CTL* state formula at all initial states. A violation only names a failing initial
+    /// state, since no trace can prove a branching claim wrong.
+    pub fn check_ctl_star(&self, f: &CtlStar<M::State>) -> Verdict {
+        match self.ctl_star_labels(f) {
+            Ok(labels) => self.holds_initially(&labels),
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    /// The states from which some path satisfies the formula.
+    fn starts(&self, path: Path) -> Result<Vec<bool>, Reason> {
+        // The tableau accepts violations.
+        let negated = !path;
+        let tableau = Tableau::negated(&negated)?;
+        let base = self.classes(&[])?;
+        let mut seeds = Vec::with_capacity(self.states.len());
+        for s in 0..self.states.len() {
+            seeds.push(s as u32);
+        }
+        let product = self.product(&tableau, &base, &seeds, |test, s, k| test(&s, None, &self.out[s][k].to))?;
+        let mut good = product.graph.accepting(&self.limits)?;
+        // The seeds come first.
+        good.truncate(self.states.len());
+        Ok(good)
+    }
+}

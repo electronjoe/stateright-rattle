@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+//! The counter of the `increment` example, with a lock around both instructions. Ported from
+//! Stateright's `examples/increment_lock.rs`.
+
+use sr_checker::Representative;
+use stateright::{Model, Property};
+
+/// The number of threads.
+pub struct IncrementLock(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Lock(usize),
+    Read(usize),
+    Write(usize),
+    Release(usize),
+}
+
+/// A thread's local value and program counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Thread {
+    pub t: u8,
+    pub pc: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct State {
+    pub shared: u8,
+    pub lock: bool,
+    pub threads: Vec<Thread>,
+}
+
+impl Representative for State {
+    fn representative(&self) -> Self {
+        let mut state = self.clone();
+        state.threads.sort();
+        state
+    }
+}
+
+impl Model for IncrementLock {
+    type State = State;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<State> {
+        vec![State { shared: 0, lock: false, threads: vec![Thread { t: 0, pc: 0 }; self.0] }]
+    }
+
+    fn actions(&self, state: &State, actions: &mut Vec<Action>) {
+        for i in 0..self.0 {
+            match state.threads[i].pc {
+                0 if !state.lock => actions.push(Action::Lock(i)),
+                1 => actions.push(Action::Read(i)),
+                2 => actions.push(Action::Write(i)),
+                3 if state.lock => actions.push(Action::Release(i)),
+                _ => (),
+            }
+        }
+    }
+
+    fn next_state(&self, last_state: &State, action: Action) -> Option<State> {
+        let mut state = last_state.clone();
+        match action {
+            Action::Lock(i) => {
+                state.threads[i].pc = 1;
+                state.lock = true;
+            }
+            Action::Read(i) => state.threads[i] = Thread { t: state.shared, pc: 2 },
+            Action::Write(i) => {
+                state.threads[i].pc = 3;
+                state.shared = state.threads[i].t + 1;
+            }
+            Action::Release(i) => {
+                state.threads[i].pc = 4;
+                state.lock = false;
+            }
+        }
+        Some(state)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("fin", |_, state| {
+                state.threads.iter().filter(|t| t.pc >= 3).count() == state.shared as usize
+            }),
+            Property::always("mutex", |_, state| {
+                state.threads.iter().filter(|t| t.pc >= 1 && t.pc < 4).count() <= 1
+            }),
+        ]
+    }
+}

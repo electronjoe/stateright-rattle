@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "sr_semantics",
+    deps = [
+        "//json:sr_json",
+        "@rattle//library/std",
+    ],
+)

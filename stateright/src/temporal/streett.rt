@@ -1,0 +1,553 @@
+#![dialect(Rust)]
+//! Fair cycles: does a finite graph have an infinite run that meets every weak and strong class?
+//! The usual refinement of strongly connected components for Streett acceptance, written for this
+//! crate. A negative answer can be exported as a [`Certificate`], which is far easier to check.
+
+use super::rows::{Rows, has};
+use super::{Limits, Reason};
+
+/// Class `j` asks that a run takes edges with bit `j` of `taken` infinitely often, if nodes with
+/// bit `j` of `enabled` occur infinitely often (strong), or always from some point on (weak).
+pub struct Streett {
+    /// Every node that isn't `hidden` has to be reachable from here.
+    pub roots: Vec<u32>,
+    pub rows: Rows,
+    pub strong: Vec<bool>,
+    /// Words per node of `enabled` and per edge of `taken`.
+    pub words: usize,
+    pub enabled: Vec<u64>,
+    pub taken: Vec<u64>,
+    /// Nodes that no run may visit. Empty if there are none.
+    pub hidden: Vec<bool>,
+}
+
+/// A node and the index of one of its edges.
+pub type Step = (u32, usize);
+
+pub struct Lasso {
+    pub prefix: Vec<Step>,
+    pub cycle: Vec<Step>,
+}
+
+/// Why no run can stay among the nodes of one rank and be accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missing {
+    /// No edge joins two nodes of this rank.
+    Cycle,
+    /// No edge within this rank takes the class. So its nodes that enable the class can occur only
+    /// finitely often. If the class is weak, all of them enable it.
+    Class(u32),
+}
+
+/// In a round, no edge between two nodes with the same history of ranks leads to a higher rank, so
+/// each run settles on one. The nodes of a `Class` rank that don't enable the class go on to the
+/// next round.
+#[derive(Clone, Debug)]
+pub struct Round {
+    /// By node. [`GONE`] if an earlier round has excluded it.
+    pub rank: Vec<u32>,
+    /// By rank.
+    pub missing: Vec<Missing>,
+}
+
+pub const GONE: u32 = u32::MAX;
+
+/// Shows that there is no accepting run: the last round lets no node through.
+#[derive(Clone, Debug)]
+pub struct Certificate {
+    pub rounds: Vec<Round>,
+}
+
+/// Tarjan's algorithm without recursion. Edges between different regions are ignored, and each
+/// finished component becomes a region of its own.
+pub(super) struct Components<'g> {
+    rows: &'g Rows,
+    pub region: Vec<u32>,
+    fresh: u32,
+    /// The least index known to be reachable, or 0 for a new node.
+    low: Vec<u32>,
+    count: u32,
+    /// A node, its next edge and its index.
+    path: Vec<(u32, usize, u32)>,
+    /// Visited nodes with no component yet. A finished component is left at the end.
+    pub open: Vec<u32>,
+}
+
+impl<'g> Components<'g> {
+    /// `fresh` has to be above every region but [`GONE`].
+    pub fn new(rows: &'g Rows, region: Vec<u32>, fresh: u32) -> Components<'g> {
+        let low = vec![0; region.len()];
+        Components { rows, region, fresh, low, count: 0, path: Vec::new(), open: Vec::new() }
+    }
+
+    /// Starts over on nodes that finished components have left behind.
+    fn again(&mut self, todo: &[u32]) {
+        for &v in todo {
+            self.low[v as usize] = 0;
+        }
+        self.count = 0;
+    }
+
+    fn visit(&mut self, v: u32) {
+        self.count += 1;
+        self.low[v as usize] = self.count;
+        self.path.push((v, self.rows.start[v as usize], self.count));
+        self.open.push(v);
+    }
+
+    /// The next component of the nodes `todo[*at..]`, after all those that it leads to. Returns
+    /// where it begins in `open`, and the caller has to cut it off there.
+    pub fn next(&mut self, todo: &[u32], at: &mut usize, limits: &Limits) -> Result<Option<usize>, Reason> {
+        loop {
+            if self.path.is_empty() {
+                while *at < todo.len() && self.low[todo[*at] as usize] != 0 {
+                    *at += 1;
+                }
+                if *at == todo.len() {
+                    return Ok(None);
+                }
+                self.visit(todo[*at]);
+            }
+            limits.poll()?;
+            let top = self.path.len() - 1;
+            let (node, mut e, index) = self.path[top];
+            let v = node as usize;
+            let end = self.rows.start[v + 1];
+            let region = self.region[v];
+            let mut low = self.low[v];
+            let mut child = GONE;
+            while e < end {
+                let w = self.rows.target[e] as usize;
+                e += 1;
+                if self.region[w] == region {
+                    if self.low[w] == 0 {
+                        child = w as u32;
+                        break;
+                    }
+                    low = low.min(self.low[w]);
+                }
+            }
+            self.low[v] = low;
+            if child != GONE {
+                self.path[top].1 = e;
+                self.visit(child);
+                continue;
+            }
+            self.path.pop();
+            if let Some(last) = self.path.last() {
+                let parent = last.0 as usize;
+                self.low[parent] = self.low[parent].min(low);
+            }
+            if low == index {
+                if self.fresh == GONE {
+                    return Err(Reason::Product);
+                }
+                let mut base = self.open.len();
+                loop {
+                    base -= 1;
+                    self.region[self.open[base] as usize] = self.fresh;
+                    if self.open[base] == node {
+                        break;
+                    }
+                }
+                self.fresh += 1;
+                return Ok(Some(base));
+            }
+        }
+    }
+}
+
+/// A component that some accepting run can stay in.
+pub(super) struct Found {
+    region: Vec<u32>,
+    id: u32,
+    nodes: Vec<u32>,
+}
+
+/// A breadth-first tree that can be reused without clearing all of it.
+struct Tree {
+    from: Vec<Step>,
+    seen: Vec<bool>,
+    queue: Vec<u32>,
+}
+
+impl Tree {
+    fn new(n: usize) -> Tree {
+        Tree { from: vec![(GONE, 0); n], seen: vec![false; n], queue: Vec::new() }
+    }
+}
+
+impl Streett {
+    pub fn nodes(&self) -> usize {
+        self.rows.nodes()
+    }
+
+    pub fn enabled(&self, v: usize) -> &[u64] {
+        &self.enabled[v * self.words..(v + 1) * self.words]
+    }
+
+    pub fn taken(&self, e: usize) -> &[u64] {
+        &self.taken[e * self.words..(e + 1) * self.words]
+    }
+
+    /// Hides the nodes that can only be reached through a `blocked` one.
+    pub(super) fn restrict(&mut self, blocked: &[bool], limits: &Limits) -> Result<(), Reason> {
+        let seen = super::rows::reached(&self.rows, &self.roots, blocked, limits)?;
+        let mut roots = Vec::new();
+        for &r in &self.roots {
+            if seen[r as usize] {
+                roots.push(r);
+            }
+        }
+        self.roots = roots;
+        self.hidden = Vec::with_capacity(seen.len());
+        for s in seen {
+            self.hidden.push(!s);
+        }
+        Ok(())
+    }
+
+    fn is_hidden(&self, v: usize) -> bool {
+        !self.hidden.is_empty() && self.hidden[v]
+    }
+
+    fn start(&self) -> (Components<'_>, Vec<u32>) {
+        let mut region = vec![0; self.nodes()];
+        let mut todo = Vec::with_capacity(self.nodes());
+        for v in 0..self.nodes() {
+            if self.is_hidden(v) {
+                region[v] = GONE;
+            } else {
+                todo.push(v as u32);
+            }
+        }
+        (Components::new(&self.rows, region, 1), todo)
+    }
+
+    /// What keeps runs from staying in a component, if anything does.
+    fn missing(&self, nodes: &[u32], region: &[u32]) -> Option<Missing> {
+        let id = region[nodes[0] as usize];
+        let mut cyclic = false;
+        if nodes.len() == 1 && !self.rows.row(nodes[0] as usize).contains(&nodes[0]) {
+            return Some(Missing::Cycle);
+        }
+        let mut taken = vec![0; self.words];
+        let mut always = vec![u64::MAX; self.words];
+        let mut ever = vec![0; self.words];
+        for &v in nodes {
+            let v = v as usize;
+            for e in self.rows.start[v]..self.rows.start[v + 1] {
+                if region[self.rows.target[e] as usize] == id {
+                    cyclic = true;
+                    for i in 0..self.words {
+                        taken[i] |= self.taken[e * self.words + i];
+                    }
+                }
+            }
+            for i in 0..self.words {
+                always[i] &= self.enabled[v * self.words + i];
+                ever[i] |= self.enabled[v * self.words + i];
+            }
+        }
+        if !cyclic {
+            return Some(Missing::Cycle);
+        }
+        for j in 0..self.strong.len() {
+            let asked = if self.strong[j] { &ever } else { &always };
+            if has(asked, j) && !has(&taken, j) {
+                return Some(Missing::Class(j as u32));
+            }
+        }
+        None
+    }
+
+    /// Looks for an accepting component among `todo`. Records why there is none in `rounds`.
+    pub(super) fn search(
+        &self,
+        mut parts: Components<'_>,
+        mut todo: Vec<u32>,
+        mut rounds: Option<&mut Vec<Round>>,
+        limits: &Limits,
+    ) -> Result<Option<Found>, Reason> {
+        while !todo.is_empty() {
+            let mut left = Vec::new();
+            if let Some(rounds) = &mut rounds {
+                rounds.push(Round { rank: vec![GONE; self.nodes()], missing: Vec::new() });
+            }
+            let mut at = 0;
+            while let Some(base) = parts.next(&todo, &mut at, limits)? {
+                let nodes = &parts.open[base..];
+                let Some(missing) = self.missing(nodes, &parts.region) else {
+                    let nodes = nodes.to_vec();
+                    let id = parts.region[nodes[0] as usize];
+                    return Ok(Some(Found { region: parts.region, id, nodes }));
+                };
+                if let Some(rounds) = &mut rounds {
+                    let last = rounds.len() - 1;
+                    let round = &mut rounds[last];
+                    for &v in nodes {
+                        round.rank[v as usize] = round.missing.len() as u32;
+                    }
+                    round.missing.push(missing);
+                }
+                if let Missing::Class(j) = missing {
+                    if self.strong[j as usize] {
+                        for &v in nodes {
+                            if has(self.enabled(v as usize), j as usize) {
+                                parts.region[v as usize] = GONE;
+                            } else {
+                                left.push(v);
+                            }
+                        }
+                    }
+                }
+                parts.open.truncate(base);
+            }
+            parts.again(&left);
+            todo = left;
+        }
+        limits.poll()?;
+        Ok(None)
+    }
+
+    /// An accepting run, if there is one.
+    pub fn find(&self, limits: &Limits) -> Result<Option<Lasso>, Reason> {
+        let (parts, todo) = self.start();
+        match self.search(parts, todo, None, limits)? {
+            Some(found) => Ok(Some(self.lasso(&found, limits)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Why there is no accepting run, or `None` if there is one.
+    pub fn certificate(&self, limits: &Limits) -> Result<Option<Certificate>, Reason> {
+        let (parts, todo) = self.start();
+        let mut rounds = Vec::new();
+        let found = self.search(parts, todo, Some(&mut rounds), limits)?;
+        Ok(if found.is_some() { None } else { Some(Certificate { rounds }) })
+    }
+
+    /// Whether the certificate shows that no run is accepted. This doesn't rely on the search.
+    pub fn certifies(&self, c: &Certificate) -> bool {
+        let n = self.nodes();
+        let mut group = vec![0u32; n];
+        for v in 0..n {
+            if self.is_hidden(v) {
+                group[v] = GONE;
+            }
+        }
+        for round in &c.rounds {
+            if round.rank.len() != n {
+                return false;
+            }
+            let mut next = vec![GONE; n];
+            for v in 0..n {
+                if group[v] == GONE {
+                    continue;
+                }
+                let rank = round.rank[v];
+                if rank as usize >= round.missing.len() {
+                    return false;
+                }
+                let missing = round.missing[rank as usize];
+                for e in self.rows.start[v]..self.rows.start[v + 1] {
+                    let w = self.rows.target[e] as usize;
+                    if group[w] != group[v] {
+                        continue;
+                    }
+                    if round.rank[w] > rank {
+                        return false;
+                    }
+                    if round.rank[w] == rank {
+                        match missing {
+                            Missing::Cycle => return false,
+                            Missing::Class(j) => {
+                                if j as usize >= self.strong.len() || has(self.taken(e), j as usize) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Missing::Class(j) = missing {
+                    if j as usize >= self.strong.len() {
+                        return false;
+                    }
+                    if !has(self.enabled(v), j as usize) {
+                        if !self.strong[j as usize] {
+                            return false;
+                        }
+                        next[v] = rank;
+                    }
+                }
+            }
+            // Ranks of different groups may coincide, so number the pairs.
+            let mut pairs = super::rows::Ids::new();
+            for v in 0..n {
+                if next[v] != GONE {
+                    match pairs.id(super::rows::pair(group[v] as usize, next[v] as usize), None) {
+                        Ok(id) => next[v] = id as u32,
+                        Err(_) => return false,
+                    }
+                }
+            }
+            group = next;
+        }
+        for g in group {
+            if g != GONE {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The nodes from which some run is accepted. No class may be strong.
+    pub fn accepting(&self, limits: &Limits) -> Result<Vec<bool>, Reason> {
+        if self.strong.contains(&true) {
+            return Err(Reason::Internal("labels need weak classes".to_string()));
+        }
+        let (mut parts, todo) = self.start();
+        let mut good = vec![false; self.nodes()];
+        let mut at = 0;
+        // A component comes after those that it leads to, so their labels are final.
+        while let Some(base) = parts.next(&todo, &mut at, limits)? {
+            let nodes = &parts.open[base..];
+            let mut any = false;
+            for &v in nodes {
+                for &w in self.rows.row(v as usize) {
+                    any = any || good[w as usize];
+                }
+            }
+            if any || self.missing(nodes, &parts.region).is_none() {
+                for &v in nodes {
+                    good[v as usize] = true;
+                }
+            }
+            parts.open.truncate(base);
+        }
+        Ok(good)
+    }
+
+    /// A shortest path from `seeds` through nodes that are `inside`, up to its first edge that is `last`.
+    fn walk(
+        &self,
+        tree: &mut Tree,
+        seeds: &[u32],
+        inside: impl Fn(usize) -> bool,
+        last: impl Fn(usize, usize) -> bool,
+        limits: &Limits,
+    ) -> Result<Vec<Step>, Reason> {
+        for &v in &tree.queue {
+            tree.seen[v as usize] = false;
+        }
+        tree.queue.clear();
+        for &s in seeds {
+            if !tree.seen[s as usize] {
+                tree.seen[s as usize] = true;
+                tree.from[s as usize] = (GONE, 0);
+                tree.queue.push(s);
+            }
+        }
+        let mut i = 0;
+        while i < tree.queue.len() {
+            limits.poll()?;
+            let node = tree.queue[i];
+            let v = node as usize;
+            i += 1;
+            for e in self.rows.start[v]..self.rows.start[v + 1] {
+                let w = self.rows.target[e] as usize;
+                if !inside(w) {
+                    continue;
+                }
+                if last(e, w) {
+                    let mut steps = vec![(node, e)];
+                    let mut from = tree.from[v];
+                    while from.0 != GONE {
+                        steps.push(from);
+                        from = tree.from[from.0 as usize];
+                    }
+                    steps.reverse();
+                    return Ok(steps);
+                }
+                if !tree.seen[w] {
+                    tree.seen[w] = true;
+                    tree.from[w] = (node, e);
+                    tree.queue.push(w as u32);
+                }
+            }
+        }
+        Err(Reason::Internal("no path within a component".to_string()))
+    }
+
+    /// Whether an edge `e` to `v` answers class `j`, which asks for a step or, if it is weak, for a
+    /// node that doesn't enable it.
+    fn answers(&self, j: usize, v: usize, e: Option<usize>) -> bool {
+        if !self.strong[j] && !has(self.enabled(v), j) {
+            return true;
+        }
+        match e {
+            Some(e) => has(self.taken(e), j),
+            None => false,
+        }
+    }
+
+    fn answer(&self, open: &mut Vec<usize>, v: usize, e: Option<usize>) {
+        open.retain(|j| !self.answers(*j, v, e));
+    }
+
+    /// The shortest path to the component, and then a cycle that always goes to the nearest answer
+    /// to an open class.
+    pub(super) fn lasso(&self, found: &Found, limits: &Limits) -> Result<Lasso, Reason> {
+        let inside = |v: usize| found.region[v] == found.id;
+        let mut tree = Tree::new(self.nodes());
+        let mut prefix = Vec::new();
+        let mut entry = GONE;
+        for &r in &self.roots {
+            if inside(r as usize) {
+                entry = r;
+                break;
+            }
+        }
+        if entry == GONE {
+            prefix = self.walk(&mut tree, &self.roots, |v| !self.is_hidden(v), |_, w| inside(w), limits)?;
+            entry = self.rows.target[prefix[prefix.len() - 1].1];
+        }
+
+        // Every weak class has to be answered, and the strong ones that the component enables.
+        let mut open = Vec::new();
+        for j in 0..self.strong.len() {
+            let mut asked = !self.strong[j];
+            for &v in &found.nodes {
+                asked = asked || has(self.enabled(v as usize), j);
+            }
+            if asked {
+                open.push(j);
+            }
+        }
+        self.answer(&mut open, entry as usize, None);
+        let mut cycle: Vec<Step> = Vec::new();
+        let mut at = entry;
+        loop {
+            if open.is_empty() && at == entry && !cycle.is_empty() {
+                return Ok(Lasso { prefix, cycle });
+            }
+            let useful = |e: usize, w: usize| {
+                if open.is_empty() {
+                    return w == entry as usize;
+                }
+                for &j in &open {
+                    if self.answers(j, w, Some(e)) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let steps = self.walk(&mut tree, &[at], inside, useful, limits)?;
+            for (v, e) in steps {
+                at = self.rows.target[e];
+                self.answer(&mut open, at as usize, Some(e));
+                cycle.push((v, e));
+            }
+        }
+    }
+}

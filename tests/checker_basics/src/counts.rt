@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+use checker_models::{BinaryClock, Guess, LinearEquation, Net, TwoPhaseSys};
+use sr_checker::{Check, HasDiscoveries};
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+pub fn run() {
+    two_phase_commit();
+    all_states();
+    first_solution();
+    limits();
+    boundary_before_an_initial_state();
+}
+
+fn two_phase_commit() {
+    let done = TwoPhaseSys(3).checker().spawn_bfs().join();
+    assert_eq!(done.unique_state_count(), 288);
+    done.assert_properties();
+    let done = TwoPhaseSys(5).checker().spawn_dfs().join();
+    assert_eq!(done.unique_state_count(), 8_832);
+    done.assert_properties();
+    let done = TwoPhaseSys(5).checker().symmetry().spawn_dfs().join();
+    assert_eq!(done.unique_state_count(), 665);
+    done.assert_properties();
+    let done = TwoPhaseSys(5).checker().threads(4).spawn_dfs().join();
+    assert_eq!(done.unique_state_count(), 8_832);
+    done.assert_properties();
+}
+
+fn all_states() {
+    let unsolvable = || LinearEquation { a: 2, b: 4, c: 7 };
+    let checkers = [
+        unsolvable().checker().spawn_bfs(),
+        unsolvable().checker().spawn_dfs(),
+        unsolvable().checker().threads(3).spawn_bfs(),
+        unsolvable().checker().threads(3).spawn_dfs(),
+    ];
+    for checker in checkers {
+        let done = checker.join();
+        assert!(done.is_done());
+        done.assert_no_discovery("solvable");
+        assert_eq!(done.unique_state_count(), 256 * 256);
+        assert_eq!(done.state_count(), 2 * 256 * 256 + 1);
+    }
+    let checker = unsolvable().checker().threads(2).spawn_on_demand();
+    checker.run_to_completion();
+    let done = checker.join();
+    done.assert_no_discovery("solvable");
+    assert_eq!(done.unique_state_count(), 256 * 256);
+    let done = BinaryClock.checker().spawn_bfs().join();
+    assert_eq!((done.state_count(), done.unique_state_count(), done.max_depth()), (4, 2, 1));
+    done.assert_properties();
+}
+
+fn first_solution() {
+    let solvable = || LinearEquation { a: 2, b: 10, c: 14 };
+    let done = solvable().checker().spawn_bfs().join();
+    done.assert_properties();
+    assert_eq!(done.unique_state_count(), 12);
+    // (2*2 + 10*1) % 256 == 14
+    assert_eq!(
+        done.discovery("solvable").unwrap().into_actions(),
+        vec![Guess::IncreaseX, Guess::IncreaseX, Guess::IncreaseY]
+    );
+    // (2*0 + 10*27) % 256 == 14
+    done.assert_discovery("solvable", &vec![Guess::IncreaseY; 27]);
+    assert!(done.verify_discovery("solvable", &vec![Guess::IncreaseY; 26]).is_err());
+    let done = solvable().checker().spawn_dfs().join();
+    done.assert_properties();
+    assert_eq!(done.unique_state_count(), 55);
+    assert_eq!(done.discovery("solvable").unwrap().into_actions(), vec![Guess::IncreaseY; 27]);
+    done.assert_discovery("solvable", &[Guess::IncreaseX, Guess::IncreaseY, Guess::IncreaseX]);
+}
+
+/// Not in the original's tests.
+fn limits() {
+    let done = TwoPhaseSys(5).checker().target_state_count(2_000).spawn_bfs().join();
+    assert!(done.state_count() >= 2_000 && done.unique_state_count() < 8_832);
+    let done = TwoPhaseSys(5).checker().target_max_depth(4).spawn_bfs().join();
+    assert_eq!(done.max_depth(), 4);
+    assert!(done.verify_properties().is_err());
+    let mut names = BTreeSet::new();
+    names.insert("abort agreement");
+    let stop = |when: HasDiscoveries| {
+        TwoPhaseSys(7).checker().finish_when(when).spawn_bfs().join().unique_state_count()
+    };
+    let partial = stop(HasDiscoveries::Any);
+    assert!(partial < 296_448);
+    assert_eq!(stop(HasDiscoveries::AnyOf(names.clone())), partial);
+    assert_eq!(stop(HasDiscoveries::AllOf(names)), partial);
+    // This works with one thread too, where the original only looks once it runs out of states.
+    let done = TwoPhaseSys(12).checker().timeout(Duration::from_millis(100)).spawn_bfs().join();
+    assert!(done.unique_state_count() > 0 && done.is_done());
+    let done = TwoPhaseSys(12).checker().threads(3).timeout(Duration::from_millis(100)).spawn_dfs().join();
+    assert!(done.unique_state_count() > 0);
+}
+
+/// The original numbers the initial states without those that the boundary leaves out, but looks the
+/// number up among all of them. So here it would report a path from 9.
+fn boundary_before_an_initial_state() {
+    let net = Net(vec![9, 0], vec![(0, 2)], Some(9));
+    for done in [net.clone().checker().spawn_bfs().join(), net.checker().spawn_dfs().join()] {
+        assert_eq!(done.discovery("hit").unwrap().into_states(), vec![0, 2]);
+    }
+}

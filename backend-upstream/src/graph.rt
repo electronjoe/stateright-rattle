@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+use sr_json::Value;
+use sr_protocol::{Action, Op, Peer, Request, Row, Schema};
+
+/// The whole reachable graph of the client. It is loaded before any check, since the threads of a
+/// check would otherwise ask for rows twice and in any order.
+pub struct Graph {
+    schema: Schema,
+    tlc: bool,
+    pub initial: Vec<usize>,
+    pub rows: Vec<Row>,
+    /// For each state, the rows of the formula table that hold in it, where they are Boolean
+    /// combinations of state atoms.
+    pub labels: Vec<Vec<bool>>,
+    edges: usize,
+    depth: usize,
+}
+
+fn over(limit: Option<usize>, n: usize) -> bool {
+    match limit {
+        Some(l) => n > l,
+        None => false,
+    }
+}
+
+impl Graph {
+    /// The inner error names the limit that was reached. The client numbers states in the order of
+    /// discovery, so asking for the rows in that order gives breadth-first depths.
+    pub fn load<P: Peer>(request: &Request, peer: &mut P) -> Result<Result<Graph, &'static str>, String> {
+        let limits = &request.limits;
+        let mut g = Graph {
+            schema: Schema::new(&request.nodes),
+            tlc: request.tlc,
+            initial: Vec::new(),
+            rows: Vec::new(),
+            labels: Vec::new(),
+            edges: 0,
+            depth: 0,
+        };
+        // Validation has already refused gaps.
+        for &id in &request.initial {
+            if id == g.initial.len() {
+                g.initial.push(id);
+            }
+        }
+        let mut depth = vec![0; g.initial.len()];
+        if over(limits.states, depth.len()) {
+            return Ok(Err("States"));
+        }
+        while g.rows.len() < depth.len() {
+            let id = g.rows.len();
+            let row = g.row(id, peer)?;
+            for a in &row.actions {
+                if a.to > depth.len() {
+                    return Err("non-dense successor ID".to_string());
+                }
+                if a.to == depth.len() {
+                    if over(limits.depth, depth[id] + 1) {
+                        return Ok(Err("Depth"));
+                    }
+                    if over(limits.states, depth.len() + 1) {
+                        return Ok(Err("States"));
+                    }
+                    depth.push(depth[id] + 1);
+                }
+                g.edges += 1;
+                if over(limits.edges, g.edges) {
+                    return Ok(Err("Edges"));
+                }
+            }
+            g.labels.push(evaluate(request, &row));
+            g.rows.push(row);
+        }
+        g.depth = depth[depth.len() - 1];
+        Ok(Ok(g))
+    }
+
+    /// Asks for a row and adds the stutter of the completion mode, whose name is empty. A client
+    /// can't use that name.
+    pub fn row<P: Peer>(&self, id: usize, peer: &mut P) -> Result<Row, String> {
+        let mut row = peer.row(id)?;
+        self.schema.check(&row)?;
+        if row.actions.is_empty() || self.tlc {
+            row.actions.push(Action { name: String::new(), to: id, truth: Vec::new() });
+        }
+        Ok(row)
+    }
+
+    pub fn stats(&self) -> Value {
+        Value::object(vec![
+            ("states", Value::number(self.rows.len())),
+            ("edges", Value::number(self.edges)),
+            ("depth", Value::number(self.depth)),
+        ])
+    }
+}
+
+/// Temporal operators and step atoms count as false. `Plan` never uses them as predicates.
+fn evaluate(request: &Request, row: &Row) -> Vec<bool> {
+    let mut values = Vec::with_capacity(request.nodes.len());
+    for i in 0..request.nodes.len() {
+        let n = &request.nodes[i];
+        let value = match n.op {
+            Op::State => row.truth.contains(&i),
+            Op::Not => !values[n.left],
+            Op::And => values[n.left] && values[n.right],
+            Op::Or => values[n.left] || values[n.right],
+            Op::Implies => !values[n.left] || values[n.right],
+            _ => false,
+        };
+        values.push(value);
+    }
+    values
+}

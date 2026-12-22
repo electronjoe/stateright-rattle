@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+//! An ordered reliable link, based loosely on the "perfect link" of [Introduction to Reliable and
+//! Secure Distributed Programming](https://link.springer.com/book/10.1007/978-3-642-15260-3) by
+//! Cachin, Guerraoui and Rodrigues, with order added.
+//!
+//! Messages from one actor to another arrive once and in order, on any network. The link saves its
+//! sequence numbers, so this holds across restarts too. [`Network::Ordered`](crate::Network) has
+//! fewer states, so use that for a model that only builds on such a link.
+
+use crate::{Actor, Command, Id, Out, react};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::time::Duration;
+
+/// Keeps the messages of the actor in it in order, and sends them again until they are
+/// acknowledged. A message that the actor ignores isn't marked as delivered.
+#[derive(Clone)]
+pub struct ActorWrapper<A: Actor> {
+    pub resend_interval: Range<Duration>,
+    pub wrapped_actor: A,
+}
+
+pub type Sequencer = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MsgWrapper<Msg> {
+    Deliver(Sequencer, Msg),
+    Ack(Sequencer),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TimerWrapper<Timer> {
+    /// Time to send again what has no acknowledgement.
+    Network,
+    User(Timer),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StateWrapper<Msg, State, Storage> {
+    pub link: StorageWrapper<Msg, Storage>,
+    pub wrapped_state: State,
+}
+
+/// All that has to survive a crash.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StorageWrapper<Msg, Storage> {
+    next_send_seq: Sequencer,
+    msgs_pending_ack: BTreeMap<Sequencer, (Id, Msg)>,
+    last_delivered_seqs: BTreeMap<Id, Sequencer>,
+    wrapped_storage: Option<Storage>,
+}
+
+impl<A: Actor> ActorWrapper<A> {
+    pub fn with_default_timeout(wrapped_actor: A) -> Self {
+        let resend_interval = Duration::from_secs(1)..Duration::from_secs(2);
+        ActorWrapper { resend_interval, wrapped_actor }
+    }
+}
+
+impl<A: Actor> Actor for ActorWrapper<A> {
+    type Msg = MsgWrapper<A::Msg>;
+    type Timer = TimerWrapper<A::Timer>;
+    type State = StateWrapper<A::Msg, A::State, A::Storage>;
+    type Storage = StorageWrapper<A::Msg, A::Storage>;
+    type Random = A::Random;
+
+    fn on_start(&self, id: Id, storage: &Option<Self::Storage>, o: &mut Out<Self>) -> Self::State {
+        o.set_timer(TimerWrapper::Network, self.resend_interval.clone());
+        let mut link = match storage {
+            Some(link) => link.clone(),
+            None => StorageWrapper {
+                next_send_seq: 1,
+                msgs_pending_ack: BTreeMap::new(),
+                last_delivered_seqs: BTreeMap::new(),
+                wrapped_storage: None,
+            },
+        };
+        let mut out = Out::new();
+        let wrapped_state = self.wrapped_actor.on_start(id, &link.wrapped_storage, &mut out);
+        if link.run::<A>(out, o) {
+            o.save(link.clone());
+        }
+        StateWrapper { link, wrapped_state }
+    }
+
+    fn on_msg(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        src: Id,
+        msg: Self::Msg,
+        o: &mut Out<Self>,
+    ) {
+        match msg {
+            MsgWrapper::Deliver(seq, msg) => {
+                // Even if it isn't new, since the earlier acknowledgement may be lost.
+                o.send(src, MsgWrapper::Ack(seq));
+                if let Some(last) = state.link.last_delivered_seqs.get(&src) {
+                    if seq <= *last {
+                        return;
+                    }
+                }
+                let mut out = Out::new();
+                let next = react(&state.wrapped_state, |s| {
+                    self.wrapped_actor.on_msg(id, s, src, msg, &mut out)
+                });
+                if next.is_none() && out.commands.is_empty() {
+                    return;
+                }
+                let state = state.to_mut();
+                if let Some(s) = next {
+                    state.wrapped_state = s;
+                }
+                state.link.last_delivered_seqs.insert(src, seq);
+                state.link.run::<A>(out, o);
+            }
+            MsgWrapper::Ack(seq) => {
+                state.to_mut().link.msgs_pending_ack.remove(&seq);
+            }
+        }
+        o.save(state.link.clone());
+    }
+
+    fn on_timeout(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        timer: &Self::Timer,
+        o: &mut Out<Self>,
+    ) {
+        match timer {
+            TimerWrapper::Network => {
+                o.set_timer(TimerWrapper::Network, self.resend_interval.clone());
+                for (seq, (dst, msg)) in &state.link.msgs_pending_ack {
+                    o.send(*dst, MsgWrapper::Deliver(*seq, msg.clone()));
+                }
+            }
+            TimerWrapper::User(timer) => {
+                let mut out = Out::new();
+                let next = react(&state.wrapped_state, |s| {
+                    self.wrapped_actor.on_timeout(id, s, timer, &mut out)
+                });
+                update::<A>(state, next, out, o);
+            }
+        }
+    }
+
+    fn on_random(
+        &self,
+        id: Id,
+        state: &mut Cow<Self::State>,
+        random: &A::Random,
+        o: &mut Out<Self>,
+    ) {
+        let mut out = Out::new();
+        let next = react(&state.wrapped_state, |s| {
+            self.wrapped_actor.on_random(id, s, random, &mut out)
+        });
+        update::<A>(state, next, out, o);
+    }
+
+    fn name(&self) -> String {
+        self.wrapped_actor.name()
+    }
+}
+
+/// Takes over the actor's reaction to a timer or a choice. The original loses `next` here.
+fn update<A: Actor>(
+    state: &mut Cow<StateWrapper<A::Msg, A::State, A::Storage>>,
+    next: Option<A::State>,
+    out: Out<A>,
+    o: &mut Out<ActorWrapper<A>>,
+) {
+    if next.is_none() && out.commands.is_empty() {
+        return;
+    }
+    let state = state.to_mut();
+    if let Some(s) = next {
+        state.wrapped_state = s;
+    }
+    if state.link.run::<A>(out, o) {
+        o.save(state.link.clone());
+    }
+}
+
+impl<Msg: Clone, Storage> StorageWrapper<Msg, Storage> {
+    /// Passes on the actor's commands. Tells whether that changed what has to be saved.
+    fn run<A>(&mut self, out: Out<A>, o: &mut Out<ActorWrapper<A>>) -> bool
+    where
+        A: Actor<Msg = Msg, Storage = Storage>,
+    {
+        let mut changed = false;
+        for command in out.commands {
+            match command {
+                Command::CancelTimer(timer) => o.cancel_timer(TimerWrapper::User(timer)),
+                Command::SetTimer(timer, d) => o.set_timer(TimerWrapper::User(timer), d),
+                Command::Send(dst, msg) => {
+                    o.send(dst, MsgWrapper::Deliver(self.next_send_seq, msg.clone()));
+                    self.msgs_pending_ack.insert(self.next_send_seq, (dst, msg));
+                    self.next_send_seq += 1;
+                    changed = true;
+                }
+                Command::ChooseRandom(key, choices) => o.choose_random(&key, choices),
+                Command::Save(storage) => {
+                    self.wrapped_storage = Some(storage);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}

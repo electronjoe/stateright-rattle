@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+//! Inclusion of the languages that two graphs emit under fairness, by Ramsey's theorem: every
+//! infinite word factors into a stem and a period whose profiles absorb each other. A profile keeps
+//! each way to read a word, with the classes that it asks for and answers.
+
+use super::rows::{has, put, words_for};
+use super::{Fairness, Graph, Reason};
+use crate::Model;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inclusion<L> {
+    Included { profiles: usize },
+    /// The word `prefix period period ...` that only the first language has.
+    Violated { prefix: Vec<L>, period: Vec<L> },
+    Inconclusive(Reason),
+}
+
+/// The infinite words that a graph's fair runs emit, one letter per completed edge.
+pub struct TraceLanguage<'a, M: Model, L> {
+    graph: &'a Graph<'a, M>,
+    letters: BTreeMap<L, Relation>,
+}
+
+/// A way to read a word from `from` to `to`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Segment {
+    from: usize,
+    to: usize,
+    asked: Vec<u64>,
+    answered: Vec<u64>,
+}
+
+/// In ascending order and without duplicates.
+type Relation = BTreeSet<Segment>;
+
+/// What a word does in either graph.
+type Profile = (Vec<Segment>, Vec<Segment>);
+
+impl<'a, M: Model> Graph<'a, M> {
+    pub fn language<L: Ord>(
+        &'a self,
+        observe: impl Fn(&M::State, Option<&M::Action>, &M::State) -> L,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<TraceLanguage<'a, M, L>, Reason> {
+        let g = self.classes(fs)?;
+        let words = words_for(fs.len());
+        let mut letters: BTreeMap<L, Relation> = BTreeMap::new();
+        for s in 0..self.out.len() {
+            self.limits.poll()?;
+            for k in 0..self.out[s].len() {
+                let e = &self.out[s][k];
+                let mut asked = vec![0; words];
+                let mut answered = vec![0; words];
+                for j in 0..fs.len() {
+                    // A weak class always asks, and being disabled is an answer.
+                    let enabled = has(g.enabled(s), j);
+                    put(&mut asked, j, enabled || !fs[j].strong);
+                    put(&mut answered, j, has(g.taken(g.rows.start[s] + k), j) || !(enabled || fs[j].strong));
+                }
+                let letter = observe(&self.states[s], e.action.as_ref(), &self.states[e.to]);
+                letters.entry(letter).or_default().insert(Segment { from: s, to: e.to, asked, answered });
+            }
+        }
+        Ok(TraceLanguage { graph: self, letters })
+    }
+}
+
+fn union(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = a.to_vec();
+    for i in 0..b.len() {
+        out[i] |= b[i];
+    }
+    out
+}
+
+/// Joins the segments that meet. Fails if there are more than `most`.
+fn compose(
+    a: &[Segment],
+    b: &[Segment],
+    most: usize,
+    poll: &impl Fn() -> Result<(), Reason>,
+) -> Result<Vec<Segment>, Reason> {
+    let mut out = Relation::new();
+    for x in a {
+        poll()?;
+        // `b` is sorted by `from`.
+        let mut i = b.partition_point(|y| y.from < x.to);
+        while i < b.len() && b[i].from == x.to {
+            let y = &b[i];
+            i += 1;
+            out.insert(Segment {
+                from: x.from,
+                to: y.to,
+                asked: union(&x.asked, &y.asked),
+                answered: union(&x.answered, &y.answered),
+            });
+            if out.len() > most {
+                return Err(Reason::Product);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Whether some fair run from a root reads the stem and then the period forever.
+fn accepts(roots: &[usize], stem: &[Segment], period: &[Segment]) -> bool {
+    for e in period {
+        let mut fair = e.from == e.to;
+        for i in 0..e.asked.len() {
+            fair = fair && e.asked[i] & !e.answered[i] == 0;
+        }
+        if fair {
+            for p in stem {
+                if p.to == e.from && roots.contains(&p.from) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The word of a profile, from the profile and the letter that it was first made of.
+fn word<L: Clone>(links: &[(usize, usize)], letters: &[L], profile: usize) -> Vec<L> {
+    let mut i = profile;
+    let mut out = Vec::new();
+    while i != 0 {
+        let (before, letter) = links[i];
+        out.push(letters[letter].clone());
+        i = before;
+    }
+    out.reverse();
+    out
+}
+
+impl<'a, M: Model, L: Clone + Ord> TraceLanguage<'a, M, L> {
+    /// Whether `spec` has every word of this language. Meant for small models, so both limits are
+    /// required. It is inconclusive if this graph has no fair run.
+    pub fn included_in<B: Model>(
+        &self,
+        spec: &TraceLanguage<'_, B, L>,
+        max_profiles: usize,
+        max_segments: usize,
+    ) -> Inclusion<L> {
+        match self.compare(spec, max_profiles, max_segments) {
+            Ok(v) => v,
+            Err(r) => Inclusion::Inconclusive(r),
+        }
+    }
+
+    fn compare<B: Model>(
+        &self,
+        spec: &TraceLanguage<'_, B, L>,
+        max_profiles: usize,
+        most: usize,
+    ) -> Result<Inclusion<L>, Reason> {
+        let poll = || {
+            self.graph.limits.poll()?;
+            spec.graph.limits.poll()
+        };
+        poll()?;
+        let append = |x: &Profile, y: &Profile| {
+            let a = compose(&x.0, &y.0, most, &poll)?;
+            Ok((a, compose(&x.1, &y.1, most, &poll)?))
+        };
+        let mut alphabet: Vec<L> = Vec::new();
+        let mut single: Vec<Profile> = Vec::new();
+        for (letter, segments) in &self.letters {
+            alphabet.push(letter.clone());
+            let theirs = match spec.letters.get(letter) {
+                Some(r) => r.iter().cloned().collect(),
+                None => Vec::new(),
+            };
+            single.push((segments.iter().cloned().collect(), theirs));
+        }
+        // Profile 0 is the empty word, which only starts the list: a nonempty word with the same
+        // profile still counts.
+        let mut seen: HashMap<Profile, usize> = HashMap::new();
+        let mut profiles: Vec<Profile> = vec![(Vec::new(), Vec::new())];
+        let mut links = vec![(0, 0)];
+        let mut i = 0;
+        while i < profiles.len() {
+            for k in 0..single.len() {
+                poll()?;
+                let next = if i == 0 { single[k].clone() } else { append(&profiles[i], &single[k])? };
+                if next.0.is_empty() {
+                    continue;
+                }
+                if next.0.len() > most || next.1.len() > most {
+                    return Err(Reason::Product);
+                }
+                if !seen.contains_key(&next) {
+                    if seen.len() >= max_profiles {
+                        return Err(Reason::Product);
+                    }
+                    seen.insert(next.clone(), profiles.len());
+                    profiles.push(next);
+                    links.push((i, k));
+                }
+            }
+            i += 1;
+        }
+        let mut feasible = false;
+        for j in 1..profiles.len() {
+            let period = &profiles[j];
+            if append(period, period)? != *period {
+                continue;
+            }
+            for i in 1..profiles.len() {
+                poll()?;
+                let stem = &profiles[i];
+                if !accepts(&self.graph.roots, &stem.0, &period.0) || append(stem, period)? != *stem {
+                    continue;
+                }
+                feasible = true;
+                if !accepts(&spec.graph.roots, &stem.1, &period.1) {
+                    let prefix = word(&links, &alphabet, i);
+                    return Ok(Inclusion::Violated { prefix, period: word(&links, &alphabet, j) });
+                }
+            }
+        }
+        poll()?;
+        if !feasible {
+            return Err(Reason::NoFairBehavior);
+        }
+        Ok(Inclusion::Included { profiles: seen.len() })
+    }
+}

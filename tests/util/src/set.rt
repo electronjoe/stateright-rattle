@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+use crate::fingerprint;
+use sr_util::HashableHashSet;
+
+pub fn different_hash_if_items_differ() {
+    let mut set = HashableHashSet::new();
+    set.insert("one");
+    set.insert("two");
+    set.insert("three");
+    let fp1 = fingerprint(&set);
+
+    let mut set = HashableHashSet::new();
+    set.insert("four");
+    set.insert("five");
+    set.insert("six");
+    let fp2 = fingerprint(&set);
+
+    assert_ne!(fp1, fp2);
+}
+
+pub fn insertion_order_is_irrelevant() {
+    let mut set = HashableHashSet::new();
+    set.insert("one");
+    set.insert("two");
+    set.insert("three");
+    let fp1 = fingerprint(&set);
+
+    let mut set = HashableHashSet::new();
+    set.insert("three");
+    set.insert("one");
+    set.insert("two");
+    let fp2 = fingerprint(&set);
+
+    assert_eq!(fp1, fp2);
+}
+
+pub fn can_hash_set_of_sets() {
+    // This is a regression test for a case that used to cause `hash` to panic.
+    let mut set = HashableHashSet::new();
+    set.insert({
+        let mut set = HashableHashSet::new();
+        set.insert("value");
+        set
+    });
+    fingerprint(&set); // No assertion as this test is just checking for a panic.
+}

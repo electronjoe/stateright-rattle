@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+//! Single Decree Paxos, by which a cluster of servers never disagrees on a value. Ported from
+//! Stateright's `examples/paxos.rs`.
+//!
+//! The algorithm has two phases, which are best understood in reverse.
+//!
+//! **Phase 2** broadcasts a proposal. Once a majority accepts it, the cluster has decided on it,
+//! even if the leader never learns so, for example because messages are lost.
+//!
+//! **Phase 1** hands over the leadership. Time is divided into terms, each with its own leader. The
+//! number of a term with its leader is a ballot. Before a leader proposes a value, it has to know
+//! that no earlier term can still decide on another:
+//!
+//! 1. It broadcasts a message that closes the earlier terms. Once a majority has replied, their
+//!    leaders can't reach a new decision.
+//! 2. The replies also say what each server last accepted, since that may have been decided.
+//! 3. It can't tell whether it was without asking every server, and some may be down. So it proposes
+//!    the most recently accepted value again. The older ones don't matter, since the leader of that
+//!    more recent term did the same.
+//!
+//! A new term can start at any time. Here each client request starts one. That is how the algorithm
+//! is usually described, though requests at the same time then compete.
+
+use sr_actors::register::{RegisterActor, RegisterMsg};
+use sr_actors::{Actor, ActorModel, Id, Network, Out, majority, model_peers};
+use sr_semantics::LinearizabilityTester;
+use sr_semantics::register::Register;
+use stateright::Expectation;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A term, and its leader.
+pub type Ballot = (u32, Id);
+/// The request, who sent it, and its value.
+pub type Proposal = (u64, Id, char);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PaxosMsg {
+    Prepare { ballot: Ballot },
+    Prepared { ballot: Ballot, last_accepted: Option<(Ballot, Proposal)> },
+    Accept { ballot: Ballot, proposal: Proposal },
+    Accepted { ballot: Ballot },
+    Decided { ballot: Ballot, proposal: Proposal },
+}
+
+pub type Msg = RegisterMsg<u64, char, PaxosMsg>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PaxosState {
+    pub ballot: Ballot,
+
+    // As a leader.
+    pub proposal: Option<Proposal>,
+    pub prepares: BTreeMap<Id, Option<(Ballot, Proposal)>>,
+    pub accepts: BTreeSet<Id>,
+
+    // As an acceptor.
+    pub accepted: Option<(Ballot, Proposal)>,
+    pub is_decided: bool,
+}
+
+pub struct PaxosActor {
+    pub peer_ids: Vec<Id>,
+}
+
+impl PaxosActor {
+    fn internal(
+        &self,
+        id: Id,
+        state: &mut Cow<PaxosState>,
+        src: Id,
+        msg: PaxosMsg,
+        o: &mut Out<Self>,
+    ) {
+        let quorum = majority(self.peer_ids.len() + 1);
+        match msg {
+            PaxosMsg::Prepare { ballot } if state.ballot < ballot => {
+                state.to_mut().ballot = ballot;
+                let last_accepted = state.accepted;
+                o.send(src, RegisterMsg::Internal(PaxosMsg::Prepared { ballot, last_accepted }));
+            }
+            PaxosMsg::Prepared { ballot, last_accepted } if ballot == state.ballot => {
+                let state = state.to_mut();
+                state.prepares.insert(src, last_accepted);
+                if state.prepares.len() != quorum {
+                    return;
+                }
+                // The leadership is ours. If an earlier term decided on a proposal, then some
+                // server in this quorum has accepted it, and it is the latest that any accepted.
+                let mut latest = None;
+                for (_, accepted) in &state.prepares {
+                    latest = latest.max(*accepted);
+                }
+                if let Some((_, proposal)) = latest {
+                    state.proposal = Some(proposal);
+                }
+                if let Some(proposal) = state.proposal {
+                    // Accepts it as well, without sending that to itself.
+                    state.accepted = Some((ballot, proposal));
+                    state.accepts.insert(id);
+                    let accept = PaxosMsg::Accept { ballot, proposal };
+                    o.broadcast(&self.peer_ids, &RegisterMsg::Internal(accept));
+                }
+            }
+            PaxosMsg::Accept { ballot, proposal } if state.ballot <= ballot => {
+                let state = state.to_mut();
+                state.ballot = ballot;
+                state.accepted = Some((ballot, proposal));
+                o.send(src, RegisterMsg::Internal(PaxosMsg::Accepted { ballot }));
+            }
+            PaxosMsg::Accepted { ballot } if ballot == state.ballot => {
+                let state = state.to_mut();
+                state.accepts.insert(src);
+                if state.accepts.len() != quorum {
+                    return;
+                }
+                state.is_decided = true;
+                if let Some(proposal) = state.proposal {
+                    let decided = PaxosMsg::Decided { ballot, proposal };
+                    o.broadcast(&self.peer_ids, &RegisterMsg::Internal(decided));
+                    let (request, requester, _) = proposal;
+                    o.send(requester, RegisterMsg::PutOk(request));
+                }
+            }
+            PaxosMsg::Decided { ballot, proposal } => {
+                let state = state.to_mut();
+                state.ballot = ballot;
+                state.accepted = Some((ballot, proposal));
+                state.is_decided = true;
+            }
+            _ => (),
+        }
+    }
+}
+
+impl Actor for PaxosActor {
+    type Msg = Msg;
+    type Timer = ();
+    type State = PaxosState;
+    type Storage = ();
+    type Random = ();
+
+    fn name(&self) -> String {
+        "Paxos Server".to_string()
+    }
+
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) -> PaxosState {
+        PaxosState {
+            ballot: (0, Id(0)),
+            proposal: None,
+            prepares: BTreeMap::new(),
+            accepts: BTreeSet::new(),
+            accepted: None,
+            is_decided: false,
+        }
+    }
+
+    fn on_msg(&self, id: Id, state: &mut Cow<PaxosState>, src: Id, msg: Msg, o: &mut Out<Self>) {
+        match msg {
+            // Before the decision there is no answer, not even that there is none, since it may be
+            // on its way here. A server could ask the others instead.
+            RegisterMsg::Get(request) if state.is_decided => {
+                if let Some((_, (_, _, value))) = state.accepted {
+                    o.send(src, RegisterMsg::GetOk(request, value));
+                }
+            }
+            RegisterMsg::Put(request, value) if !state.is_decided && state.proposal.is_none() => {
+                let state = state.to_mut();
+                state.proposal = Some((request, src, value));
+                state.ballot = (state.ballot.0 + 1, id);
+                // Prepares itself, without sending that.
+                state.prepares.clear();
+                state.prepares.insert(id, state.accepted);
+                state.accepts.clear();
+                let prepare = PaxosMsg::Prepare { ballot: state.ballot };
+                o.broadcast(&self.peer_ids, &RegisterMsg::Internal(prepare));
+            }
+            RegisterMsg::Internal(msg) if !state.is_decided => {
+                self.internal(id, state, src, msg, o)
+            }
+            _ => (),
+        }
+    }
+}
+
+pub type PaxosModel =
+    ActorModel<RegisterActor<PaxosActor>, (), LinearizabilityTester<Id, Register<char>>>;
+
+pub fn model(client_count: usize, server_count: usize, network: Network<Msg>) -> PaxosModel {
+    let mut model = ActorModel::new((), LinearizabilityTester::new(Register('\0')));
+    for i in 0..server_count {
+        let peer_ids = model_peers(i, server_count);
+        model = model.actor(RegisterActor::Server(PaxosActor { peer_ids }));
+    }
+    for _ in 0..client_count {
+        model = model.actor(RegisterActor::Client { put_count: 1, server_count });
+    }
+    model
+        .init_network(network)
+        .property(Expectation::Always, "linearizable", |_, state| {
+            state.history.serialized_history().is_some()
+        })
+        .property(Expectation::Sometimes, "value chosen", |_, state| {
+            state.network.deliverable().iter().any(|e| match e.msg {
+                RegisterMsg::GetOk(_, value) => *value != '\0',
+                _ => false,
+            })
+        })
+        .record_msg_in(RegisterMsg::record_returns)
+        .record_msg_out(RegisterMsg::record_invocations)
+}

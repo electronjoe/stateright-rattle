@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+use stateright::temporal::{Graph, Limits, Mode, Trace, Verdict};
+use stateright::{Model, Property};
+
+/// Initial states, edges and a state outside the boundary. Edges to 255 are ignored actions.
+#[derive(Clone)]
+pub struct Net(pub Vec<u8>, pub Vec<(u8, u8)>, pub Option<u8>);
+
+impl Model for Net {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+
+    fn actions(&self, s: &u8, out: &mut Vec<u8>) {
+        for &(from, to) in &self.1 {
+            if from == *s {
+                out.push(to);
+            }
+        }
+    }
+
+    fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
+        if a == 255 { None } else { Some(a) }
+    }
+
+    fn within_boundary(&self, s: &u8) -> bool {
+        self.2 != Some(*s)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::eventually("hit", |_, s| *s == 1)]
+    }
+}
+
+pub fn net(roots: &[u8], edges: &[(u8, u8)]) -> Net {
+    Net(roots.to_vec(), edges.to_vec(), None)
+}
+
+/// One of the 512 relations on three states.
+pub fn relation(bits: usize) -> Vec<(u8, u8)> {
+    let mut edges = Vec::new();
+    for i in 0..9u8 {
+        if bits >> i & 1 == 1 {
+            edges.push((i / 3, i % 3));
+        }
+    }
+    edges
+}
+
+pub fn graph(m: &Net) -> Graph<'_, Net> {
+    complete(m, Mode::Terminal)
+}
+
+pub fn complete(m: &Net, mode: Mode) -> Graph<'_, Net> {
+    match Graph::explore(m, mode, Limits::none()) {
+        Ok(g) => g,
+        Err(r) => panic!("no graph: {:?}", r),
+    }
+}
+
+pub fn refuted(v: Verdict) -> Trace {
+    match v {
+        Verdict::Violated(t) => t,
+        v => panic!("expected a violation: {:?}", v),
+    }
+}
+
+/// Verified or not, where nothing else is possible.
+pub fn verified(v: &Verdict) -> bool {
+    match v {
+        Verdict::Verified => true,
+        Verdict::Violated(_) => false,
+        v => panic!("undecided: {:?}", v),
+    }
+}
+
+/// A small generator (splitmix64), so that failures can be repeated.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}

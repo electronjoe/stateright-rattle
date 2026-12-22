@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+//! Port of Stateright's `LinearizabilityTester`.
+
+use crate::serialize::{Call, serialize};
+use crate::{ConsistencyTester, SequentialSpec};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Debug;
+
+/// Tests whether each operation can take effect at one instant between its call and its return.
+/// So an operation that starts after another has returned comes later, whichever threads they are
+/// in. Operations in flight may take effect or not.
+///
+/// It can be a part of a model's state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LinearizabilityTester<T, S: SequentialSpec> {
+    init: S,
+    history: BTreeMap<T, VecDeque<(Seen<T>, S::Op, S::Ret)>>,
+    in_flight: BTreeMap<T, (Seen<T>, S::Op)>,
+    valid: bool,
+}
+
+/// The last operation that each other thread had completed when a call started, by its index.
+type Seen<T> = BTreeMap<T, usize>;
+
+impl<T: Ord, S: SequentialSpec> LinearizabilityTester<T, S> {
+    pub fn new(init: S) -> Self {
+        LinearizabilityTester {
+            init,
+            history: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            valid: true,
+        }
+    }
+
+    /// The number of operations, completed or in flight.
+    pub fn len(&self) -> usize {
+        let mut len = self.in_flight.len();
+        for calls in self.history.values() {
+            len += calls.len();
+        }
+        len
+    }
+}
+
+impl<T: Ord, S: Default + SequentialSpec> Default for LinearizabilityTester<T, S> {
+    fn default() -> Self {
+        LinearizabilityTester::new(S::default())
+    }
+}
+
+impl<T, S> ConsistencyTester<T, S> for LinearizabilityTester<T, S>
+where
+    T: Copy + Debug + Ord,
+    S: Clone + SequentialSpec,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    fn on_invoke(&mut self, thread: T, op: S::Op) -> Result<&mut Self, String> {
+        if !self.valid {
+            return Err("Earlier history was invalid.".to_string());
+        }
+        if let Some((_, op)) = self.in_flight.get(&thread) {
+            self.valid = false;
+            return Err(format!(
+                "Thread already has an operation in flight. thread_id={:?}, op={:?}, history_by_thread={:?}",
+                thread, op, self.history
+            ));
+        }
+        let mut seen = BTreeMap::new();
+        for (peer, calls) in &self.history {
+            if *peer != thread && !calls.is_empty() {
+                seen.insert(*peer, calls.len() - 1);
+            }
+        }
+        self.in_flight.insert(thread, (seen, op));
+        // `serialized_history` finds threads by their entries here.
+        self.history.entry(thread).or_default();
+        Ok(self)
+    }
+
+    fn on_return(&mut self, thread: T, ret: S::Ret) -> Result<&mut Self, String> {
+        if !self.valid {
+            return Err("Earlier history was invalid.".to_string());
+        }
+        let calls = self.history.entry(thread).or_default();
+        let Some((seen, op)) = self.in_flight.remove(&thread) else {
+            self.valid = false;
+            return Err(format!(
+                "There is no in-flight invocation for this thread ID. thread_id={:?}, unexpected_return={:?}, history={:?}",
+                thread, ret, calls
+            ));
+        };
+        calls.push_back((seen, op, ret));
+        Ok(self)
+    }
+
+    fn is_consistent(&self) -> bool {
+        self.serialized_history().is_some()
+    }
+}
+
+impl<T, S> LinearizabilityTester<T, S>
+where
+    T: Copy + Debug + Ord,
+    S: Clone + SequentialSpec,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    /// A total order that explains the recorded history, with the operations in flight that it needs.
+    pub fn serialized_history(&self) -> Option<Vec<(S::Op, S::Ret)>> {
+        if !self.valid {
+            return None;
+        }
+        let mut index = BTreeMap::new();
+        for (i, thread) in self.history.keys().enumerate() {
+            index.insert(*thread, i);
+        }
+        let after = |seen: &Seen<T>| {
+            let mut out = Vec::new();
+            for (peer, last) in seen {
+                out.push((index[peer], *last));
+            }
+            out
+        };
+        let mut threads = Vec::new();
+        for (thread, done) in &self.history {
+            let mut calls = Vec::new();
+            for (seen, op, ret) in done {
+                calls.push(Call { op, ret: Some(ret), after: after(seen) });
+            }
+            if let Some((seen, op)) = self.in_flight.get(thread) {
+                calls.push(Call { op, ret: None, after: after(seen) });
+            }
+            threads.push(calls);
+        }
+        serialize(&self.init, threads)
+    }
+}

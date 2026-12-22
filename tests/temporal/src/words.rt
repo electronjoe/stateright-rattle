@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+//! Compares the tableau with the evaluator on graphs that have a single run.
+
+use crate::net::{Random, graph, net, verified};
+use stateright::temporal::{Formula, Trace, Verdict};
+
+fn formula(r: &mut Random, depth: usize) -> Formula<u8, u8> {
+    if depth == 0 {
+        let mask = r.below(256);
+        return if r.below(2) == 0 {
+            Formula::state("state", move |s: &u8| mask >> *s & 1 == 1)
+        } else {
+            Formula::step("edge", move |_: &u8, a: Option<&u8>, _: &u8| match a {
+                Some(k) => mask >> *k & 1 == 1,
+                None => false,
+            })
+        };
+    }
+    let x = formula(r, depth - 1);
+    match r.below(11) {
+        0 => !x,
+        1 => x.next(),
+        2 => x.always(),
+        3 => x.eventually(),
+        4 => x.until(formula(r, depth - 1)),
+        5 => x.release(formula(r, depth - 1)),
+        6 => x.weak_until(formula(r, depth - 1)),
+        7 => x.leads_to(formula(r, depth - 1)),
+        8 => x.implies(formula(r, depth - 1)),
+        9 => x.or(formula(r, depth - 1)),
+        _ => x.and(formula(r, depth - 1)),
+    }
+}
+
+pub fn seeded_words() {
+    let mut r = Random(4917);
+    let mut held = 0;
+    for case in 0..2000 {
+        let n = 1 + r.below(8) as u8;
+        let entry = r.below(n as u64) as u8;
+        let mut edges = Vec::new();
+        for i in 1..n {
+            edges.push((i - 1, i));
+        }
+        edges.push((n - 1, entry));
+        let m = net(&[0], &edges);
+        let g = graph(&m);
+        let mut path = Trace { start: 0, prefix: Vec::new(), cycle: Vec::new() };
+        for i in 0..n {
+            if i < entry { path.prefix.push((i as usize, 0)) } else { path.cycle.push((i as usize, 0)) }
+        }
+        assert!(g.replay(&path));
+        let p = formula(&mut r, 3);
+        let truth = g.holds(&path, &p).unwrap();
+        held += truth as usize;
+        let v = g.check(&p, &[]);
+        assert_eq!(verified(&v), truth, "case {}", case);
+        if let Verdict::Violated(t) = v {
+            assert!(g.replay(&t), "case {}", case);
+        }
+    }
+    assert!(held > 500 && held < 1500);
+}

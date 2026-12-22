@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+use crate::Id;
+
+/// The state of a register's client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientState {
+    /// The request that has no answer yet.
+    pub awaiting: Option<u64>,
+    pub op_count: u64,
+}
+
+pub(crate) struct Request {
+    pub server: Id,
+    pub id: u64,
+    /// What to write, or `None` for a read.
+    pub value: Option<char>,
+}
+
+impl ClientState {
+    /// Makes the next request, to the next server in turn. A client writes `A` plus its position
+    /// first and `Z` minus its position from then on, and reads after `put_count` writes.
+    pub(crate) fn request(&mut self, client: Id, put_count: usize, server_count: usize) -> Request {
+        let servers = server_count as u64;
+        assert!(client.0 >= servers, "clients must be added to the model after servers");
+        let position = (client.0 - servers) as u8;
+        let value = if self.op_count >= put_count as u64 {
+            None
+        } else if self.op_count == 0 {
+            Some((b'A' + position) as char)
+        } else {
+            Some((b'Z' - position) as char)
+        };
+        let id = (self.op_count + 1) * client.0;
+        let server = Id((client.0 + self.op_count) % servers);
+        self.awaiting = Some(id);
+        self.op_count += 1;
+        Request { server, id, value }
+    }
+
+    /// The read has its answer.
+    pub(crate) fn finish(&mut self) {
+        self.awaiting = None;
+        self.op_count += 1;
+    }
+}

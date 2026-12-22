@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+//! Checks a backend's report with the proved kernel before anyone sees it.
+//!
+//! The graph is rebuilt from the rows that the client sent, so neither the exploration nor the search has
+//! to be right for a certified verdict to be. Certificates are computed here, and a wrong one can only
+//! make the kernel refuse. `docs/proofs.md` lists what is still trusted.
+
+mod search;
+mod table;
+
+use sr_json::Value;
+use sr_protocol::{Kind, Op, Peer, Request, Row};
+use table::Table;
+
+/// Passes rows on and keeps the first of each state.
+struct Recorder<'a, P: Peer> {
+    peer: P,
+    table: &'a mut Table,
+}
+
+impl<'a, P: Peer> Peer for Recorder<'a, P> {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        let row = self.peer.row(id)?;
+        self.table.record(id, &row);
+        Ok(row)
+    }
+}
+
+/// Runs `backend` and then checks its report. The result's `complete` gets a field `certified`, the
+/// number of verdicts that the kernel confirmed. An `Err` means that it refused one.
+pub fn run<P: Peer>(
+    request: &Request,
+    peer: P,
+    backend: impl FnOnce(&Request, Recorded<P>) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let mut table = Table::new(request);
+    let report = backend(request, Recorded(Recorder { peer, table: &mut table }))?;
+    table.finish();
+    certify(request, &table, report)
+}
+
+/// The peer that `run` gives to a backend.
+pub struct Recorded<'a, P: Peer>(Recorder<'a, P>);
+
+impl<'a, P: Peer> Peer for Recorded<'a, P> {
+    fn row(&mut self, id: usize) -> Result<Row, String> {
+        self.0.row(id)
+    }
+}
+
+fn certify(request: &Request, table: &Table, mut report: Value) -> Result<Value, String> {
+    if report.get("complete").is_none() {
+        return Ok(report);
+    }
+    let mut certified = 0;
+    {
+        let results = report.get("results").and_then(|v| v.as_list()).ok_or("missing results")?;
+        if results.len() != request.queries.len() {
+            return Err("the backend returned the wrong number of results".to_string());
+        }
+        for i in 0..results.len() {
+            match confirm(request, table, i, &results[i])? {
+                Some(true) => certified += 1,
+                Some(false) => {
+                    return Err(format!("the proved checker refused the verdict of query {}", i));
+                }
+                None => (),
+            }
+        }
+    }
+    if let Value::Object(fields) = &mut report {
+        for (name, value) in fields.iter_mut() {
+            if name.as_str() == "complete" {
+                if let Value::Object(stats) = value {
+                    stats.push(("certified".to_string(), Value::number(certified)));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Whether the kernel confirms the verdict of query `i`, or `None` if it has no check for it.
+fn confirm(request: &Request, table: &Table, i: usize, result: &Value) -> Result<Option<bool>, String> {
+    let q = &request.queries[i];
+    let verdict = result.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+    if verdict == "Inconclusive" {
+        return Ok(None);
+    }
+    let node = &request.nodes[q.root];
+    Ok(match (q.kind, verdict) {
+        (Kind::Invariant, "Verified") => Some(table.invariant(&table.set(q.root, true))),
+        (Kind::Reach, "Unreachable") => Some(table.invariant(&table.set(q.root, false))),
+        (Kind::Invariant, "Violated") => {
+            let path = table.path(result)?;
+            Some(table.reaches(&path) && !table.holds(path.end, q.root))
+        }
+        (Kind::Reach, "Witness") => {
+            let path = table.path(result)?;
+            Some(table.reaches(&path) && table.holds(path.end, q.root))
+        }
+        (Kind::Recover, "Verified") => Some(table.recovers(&table.set(q.root, true))),
+        (Kind::Recover, "Violated") => Some(table.trapped(&table.set(q.root, true), &table.path(result)?)),
+        // Fairness only removes runs, so what holds without it holds with it.
+        (Kind::Ltl, "Verified") if q.fair.is_empty() && request.nodes[node.left].op == Op::State => {
+            match node.op {
+                Op::Always => Some(table.invariant(&table.set(node.left, true))),
+                Op::Eventually => Some(table.eventually(&table.set(node.left, true))),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}

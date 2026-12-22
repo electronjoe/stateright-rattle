@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+//! Times two-phase commit: `checker-bench [bfs|dfs|sym] [RESOURCE_MANAGERS] [THREADS]`. Build it with
+//! `tools/build.py -O tests/checker_bench`. With no arguments it is a quick test.
+
+use checker_models::TwoPhaseSys;
+use sr_checker::Check;
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let number = |i: usize, default: usize| match args.get(i) {
+        Some(text) => text.parse::<usize>().unwrap(),
+        None => default,
+    };
+    let strategy = match args.get(1) {
+        Some(text) => text.as_str(),
+        None => "bfs",
+    };
+    let builder = TwoPhaseSys(number(2, 3)).checker().threads(number(3, 1));
+    let start = Instant::now();
+    let done = match strategy {
+        "bfs" => builder.spawn_bfs(),
+        "dfs" => builder.spawn_dfs(),
+        _ => builder.symmetry().spawn_dfs(),
+    }
+    .join();
+    println!(
+        "states={} unique={} depth={} sec={:.3}",
+        done.state_count(),
+        done.unique_state_count(),
+        done.max_depth(),
+        start.elapsed().as_secs_f64()
+    );
+    done.assert_properties();
+}

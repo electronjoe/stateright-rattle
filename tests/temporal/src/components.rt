@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+use crate::net::{Net, complete, graph, net, refuted, relation, verified};
+use stateright::temporal::{Fairness, Formula, Graph, Mode, Reason, Verdict};
+
+pub fn partitions() {
+    for bits in 0..512 {
+        let m = net(&[0, 1, 2], &relation(bits));
+        let g = graph(&m);
+        let mut r = [[false; 3]; 3];
+        for i in 0..3 {
+            r[i][i] = true;
+            for e in g.edges(i) {
+                r[i][e.to] = true;
+            }
+        }
+        for k in 0..3 {
+            for i in 0..3 {
+                for j in 0..3 {
+                    r[i][j] = r[i][j] || (r[i][k] && r[k][j]);
+                }
+            }
+        }
+        let mut labels = Vec::new();
+        for i in 0..3 {
+            let mut least = i;
+            for j in 0..i {
+                if least == i && r[i][j] && r[j][i] {
+                    least = j;
+                }
+            }
+            labels.push(least);
+        }
+        for workers in [1, 2, 3, 8] {
+            assert_eq!(g.components(workers), Ok(labels.clone()));
+        }
+    }
+}
+
+pub fn queries() {
+    let m = net(&[0], &[(0, 1), (1, 2)]);
+    let g = graph(&m);
+    let mut jobs = Vec::new();
+    for i in 0..6u8 {
+        jobs.push(move |g: &Graph<'_, Net>| {
+            g.check(&Formula::state("p", move |x: &u8| *x == i).eventually(), &[])
+        });
+    }
+    let one = g.batch(1, &jobs).unwrap();
+    assert_eq!(one.len(), 6);
+    for i in 0..6 {
+        assert_eq!(verified(&one[i]), i < 3);
+    }
+    assert_eq!(g.batch(3, &jobs), Ok(one.clone()));
+    assert_eq!(g.batch(4, &jobs), Ok(one));
+    assert!(g.batch(0, &jobs).is_err());
+}
+
+pub fn parallel_avoiding_paths() {
+    for bits in 0..512 {
+        let roots: &[u8] = if bits % 2 == 0 { &[0] } else { &[0, 2] };
+        let m = net(roots, &relation(bits));
+        let g = graph(&m);
+        for mask in 0..8u8 {
+            let p = |s: &u8| mask >> *s & 1 == 1;
+            let verdict = g.parallel_eventually(3, p);
+            assert_eq!(verified(&verdict), verified(&g.eventually(p)));
+            if let Verdict::Violated(t) = verdict {
+                assert!(g.replay(&t) && !t.cycle.is_empty());
+                for &(i, _) in t.prefix.iter().chain(&t.cycle) {
+                    assert!(!p(&g.states()[i]));
+                }
+            }
+        }
+    }
+}
+
+pub fn parallel_fairness_keeps_enabling_exits() {
+    let m = net(&[0], &[(0, 2), (0, 4), (2, 3), (3, 2), (2, 1), (3, 3), (4, 4), (4, 1)]);
+    let g = complete(&m, Mode::Tlc);
+    let fs = [
+        Fairness::strong("exit", |_: &u8, a: &u8, _: &u8| *a == 1),
+        Fairness::weak("service", |_: &u8, _: &u8, _: &u8| true),
+    ];
+    let f = Formula::state("done", |s: &u8| *s == 1).always().eventually();
+    for workers in [1, 2, 3, 8] {
+        let v = g.check_parallel(&f, &fs, workers);
+        assert_eq!(g.check_parallel(&f, &fs, workers), v.clone());
+        let t = refuted(v);
+        assert!(g.replay(&t) && g.fair(&t, &fs));
+        for &(i, _) in &t.cycle {
+            assert_eq!(g.states()[i], 3);
+        }
+        let impossible = Fairness::weak("impossible", |_: &u8, _: &u8, _: &u8| false).enabled(|_| true);
+        assert_eq!(g.check_parallel(&f, &[impossible], workers), Verdict::Inconclusive(Reason::NoFairBehavior));
+    }
+    assert!(matches!(g.check_parallel(&f, &fs, 0), Verdict::Inconclusive(Reason::Invalid(_))));
+}
+
+/// Several workers give the serial verdict on every relation, with both kinds of fairness.
+pub fn parallel_check_agrees() {
+    let f = Formula::state("one", |s: &u8| *s == 1).eventually().always();
+    for bits in 0..512 {
+        let m = net(&[0], &relation(bits));
+        let g = graph(&m);
+        let fs = [
+            Fairness::strong("to 1", |_: &u8, a: &u8, _: &u8| *a == 1),
+            Fairness::weak("to 2", |_: &u8, a: &u8, _: &u8| *a == 2),
+        ];
+        let one = verified(&g.check(&f, &fs));
+        for workers in [2, 3] {
+            let v = g.check_parallel(&f, &fs, workers);
+            assert_eq!(verified(&v), one);
+            if let Verdict::Violated(t) = v {
+                assert!(g.replay(&t) && g.fair(&t, &fs) && g.holds(&t, &f) == Some(false));
+            }
+        }
+    }
+}

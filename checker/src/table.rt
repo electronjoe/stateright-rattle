@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+//! The states that a search has generated, each with the step that first led to it. Paths are rebuilt
+//! from these, where the original copies a list of action indices into every pending state.
+
+use crate::fingerprint::{Fingerprint, Prints};
+use std::collections::hash_map::Entry;
+use std::sync::Mutex;
+
+/// Where a pending state stands: at an initial index, or at a fingerprint in the table. Initial
+/// states may share a fingerprint, for instance under symmetry, so those keep their index.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    key: u64,
+    root: bool,
+}
+
+impl Place {
+    pub fn initial(index: usize) -> Place {
+        Place { key: index as u64, root: true }
+    }
+
+    pub fn at(key: Fingerprint) -> Place {
+        Place { key, root: false }
+    }
+}
+
+/// Flat, so that an entry takes 16 bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Step {
+    from: u64,
+    index: u32,
+    root: bool,
+}
+
+impl Step {
+    pub fn new(from: Place, index: usize) -> Step {
+        let index = u32::try_from(index).expect("a state has more than 2^32 actions");
+        Step { from: from.key, index, root: from.root }
+    }
+}
+
+/// The initial index and the action indices that lead to `place`.
+pub(crate) fn trail(place: Place, step_to: impl Fn(Fingerprint) -> Step) -> Vec<usize> {
+    let mut at = place;
+    let mut out = Vec::new();
+    while !at.root {
+        let step = step_to(at.key);
+        out.push(step.index as usize);
+        at = Place { key: step.from, root: step.root };
+    }
+    out.push(at.key as usize);
+    out.reverse();
+    out
+}
+
+/// Split by fingerprint, so that threads rarely wait for each other.
+pub(crate) struct Table {
+    shards: Vec<Mutex<Prints<Step>>>,
+}
+
+impl Table {
+    pub fn new(threads: usize) -> Table {
+        let count = if threads > 1 { threads.saturating_mul(16).min(1024) } else { 1 };
+        let mut shards = Vec::with_capacity(count);
+        for _ in 0..count {
+            shards.push(Mutex::new(Prints::default()));
+        }
+        Table { shards }
+    }
+
+    fn shard(&self, key: Fingerprint) -> &Mutex<Prints<Step>> {
+        &self.shards[(key >> 32) as usize % self.shards.len()]
+    }
+
+    /// Whether `key` is new. Only then is the step kept.
+    pub fn add(&self, key: Fingerprint, from: Place, index: usize) -> bool {
+        match self.shard(key).lock().unwrap().entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(Step::new(from, index));
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let mut n = 0;
+        for s in &self.shards {
+            n += s.lock().unwrap().len();
+        }
+        n
+    }
+
+    pub fn trail(&self, place: Place) -> Vec<usize> {
+        trail(place, |key| self.shard(key).lock().unwrap()[&key])
+    }
+}

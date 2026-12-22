@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+
+/// Picks one state of each symmetry class, for `CheckerBuilder::symmetry`. Equivalent states have to
+/// give equal representatives. `RewritePlan` helps to write one: sort the process states, then
+/// rewrite every process ID by the plan of that sort.
+pub trait Representative {
+    fn representative(&self) -> Self;
+}

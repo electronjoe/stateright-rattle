@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+use example_cli::Args;
+use raft_model::{RaftMessage, model};
+use sr_actors::Network;
+use sr_checker::Check;
+use sr_checker::report::WriteReporter;
+
+fn main() {
+    example_cli::run(raft);
+}
+
+fn raft(args: &mut Args) -> Result<(), String> {
+    let command = args.subcommand().unwrap_or_default();
+    match command.as_str() {
+        "check" => {
+            let servers = args.next_or(3)?;
+            let depth = args.next_or(12)?;
+            let network = args.next_or(Network::unordered_nonduplicating())?;
+            println!("Model checking Raft with {} servers.", servers);
+            model(servers, network)
+                .checker()
+                .target_max_depth(depth)
+                .threads(example_cli::threads())
+                .spawn_bfs()
+                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+        }
+        _ => {
+            println!("USAGE:");
+            println!("  raft check [SERVER_COUNT] [DEPTH] [NETWORK]");
+            println!("NETWORK: {}", Network::<RaftMessage>::names().join(" | "));
+        }
+    }
+    Ok(())
+}

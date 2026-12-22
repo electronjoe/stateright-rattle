@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+use sr_semantics::SequentialSpec;
+use sr_semantics::write_once_register::*;
+
+pub fn models_expected_semantics() {
+    let mut r = WORegister(None);
+    assert_eq!(r.invoke(&WORegisterOp::Write('A')), WORegisterRet::WriteOk);
+    assert_eq!(
+        r.invoke(&WORegisterOp::Read),
+        WORegisterRet::ReadOk(Some('A'))
+    );
+    assert_eq!(
+        r.invoke(&WORegisterOp::Write('B')),
+        WORegisterRet::WriteFail
+    );
+    assert_eq!(
+        r.invoke(&WORegisterOp::Read),
+        WORegisterRet::ReadOk(Some('A'))
+    );
+}
+
+pub fn accepts_valid_histories() {
+    let none_char: Option<char> = None;
+    assert!(WORegister(none_char).is_valid_history(vec![]));
+    assert!(WORegister(none_char).is_valid_history(vec![
+        (WORegisterOp::Read, WORegisterRet::ReadOk(None)),
+        (WORegisterOp::Write('A'), WORegisterRet::WriteOk),
+        (WORegisterOp::Read, WORegisterRet::ReadOk(Some('A'))),
+        (WORegisterOp::Write('B'), WORegisterRet::WriteFail),
+        (WORegisterOp::Read, WORegisterRet::ReadOk(Some('A'))),
+        (WORegisterOp::Write('C'), WORegisterRet::WriteFail),
+        (WORegisterOp::Read, WORegisterRet::ReadOk(Some('A'))),
+    ]));
+}
+
+pub fn rejects_invalid_histories() {
+    let none_char: Option<char> = None;
+    assert!(!WORegister(Some('A')).is_valid_history(vec![
+        (WORegisterOp::Read, WORegisterRet::ReadOk(Some('A'))),
+        (WORegisterOp::Write('B'), WORegisterRet::WriteOk),
+    ]));
+    assert!(!WORegister(none_char).is_valid_history(vec![
+        (WORegisterOp::Read, WORegisterRet::ReadOk(Some('A'))),
+        (WORegisterOp::Write('A'), WORegisterRet::WriteOk),
+    ]));
+    assert!(!WORegister(none_char).is_valid_history(vec![
+        (WORegisterOp::Read, WORegisterRet::ReadOk(None)),
+        (WORegisterOp::Write('A'), WORegisterRet::WriteOk),
+        (WORegisterOp::Write('B'), WORegisterRet::WriteOk),
+    ]));
+}
