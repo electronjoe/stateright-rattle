@@ -15,7 +15,8 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
 - Source files are `.rt`. The proved kernel is plain Rattle. Everything else starts with
   `#![dialect(Rust)]`, where overflow and bad indices panic, and a panic kills the process.
 - Bad input is an `Err`, never a panic. The engine must never turn a failed callback into a dead end.
-- Search code is untrusted. Verdicts that `kernel/` can check go through it before they are reported.
+- Search code is untrusted. `certify/` has the kernel check the verdicts of the engines and of `frontend/`. The
+  library crates `stateright/` and `checker/` return theirs unchecked.
 - Never weaken a contract or a spec, or add `proved = False`, `unproved` or `axioms`, to get a pass
   without recording it in `docs/proofs.md` with the reason.
 - `stateright/1` has to stay compatible with the unmodified 0.4.0 clients.
@@ -32,6 +33,9 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
 | `semantics/` | `sr_semantics` | Consistency testers and history checkers |
 | `util/` | `sr_util` | Hashable collections, `DenseNatMap`, `VectorClock` |
 | `actors/` | `sr_actors` | Actor models, networks, registers |
-| `protocol/`, `backend/` | `sr_protocol`, `sr_engine` | `stateright/1` and the TL backend |
+| `protocol/` | `sr_protocol` | `stateright/1` |
+| `backend/`, `backend-upstream/`, `backend-both/` | `sr_engine`, `sr_upstream`, `sr_both` | What the engines do |
+| `certify/` | `sr_certify` | Has the kernel confirm a report |
+| `frontend/` | `sr_frontend` | The client library for Rattle |
 | `engine*/`, `history/` | programs | The executables |
 | `tests/*/` | programs | Tests: a program that exits with 0. Run `tools/test.py` |

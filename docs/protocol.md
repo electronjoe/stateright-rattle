@@ -19,5 +19,8 @@ Differences:
 
 - `stateright-both` runs both checkers in its own process, since Rattle's library can't start another. So a
   deadline ends it with status 124 instead of 1.
-- Error messages for malformed JSON are worded differently. The status is the same.
-- An unknown field that nests 128 containers or more is refused, where the original skips it.
+- Error messages are worded differently.
+- Input that no client sends, and that the original accepts by accident, is refused with status 1: records
+  written as arrays, `mode` written as `{"Tlc":null}`, and in an unknown field a lone surrogate or 128 nested
+  containers.
+- `complete` has one more statistic, `certified`: how many verdicts the [proved kernel](proofs.md) confirmed.

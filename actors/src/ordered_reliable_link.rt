@@ -3,8 +3,9 @@
 //! Secure Distributed Programming](https://link.springer.com/book/10.1007/978-3-642-15260-3) by
 //! Cachin, Guerraoui and Rodrigues, with order added.
 //!
-//! Messages from one actor to another arrive once and in order, on any network. The link saves its
-//! sequence numbers, so this holds across restarts too. [`Network::Ordered`](crate::Network) has
+//! Messages from one actor to another arrive at most once and in order, on any network. As in the
+//! original, one that a later message overtakes is acknowledged and lost, which an unordered network
+//! allows. The link saves its sequence numbers, so this holds across restarts too. [`Network::Ordered`](crate::Network) has
 //! fewer states, so use that for a model that only builds on such a link.
 
 use crate::{Actor, Command, Id, Out, react};

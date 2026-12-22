@@ -5,7 +5,7 @@
 mod formulas;
 mod labels;
 
-use formulas::{branching, discard, fairness, linear};
+use formulas::{Table, branching, fairness, linear};
 use labels::{Labels, Truth};
 use sr_json::Value;
 use sr_protocol::{Action, Kind, Peer, Request, Row, Schema, VERSION, hop, inconclusive};
@@ -157,14 +157,14 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
     };
     let truth = Rc::new(Truth::new(model.labels.replace(Labels::new()), &request.nodes));
     model.truth.replace(Some(truth.clone()));
-    let mut formulas = Vec::new();
-    let mut stars = Vec::new();
+    let mut formulas = Table(Vec::new());
+    let mut stars = Table(Vec::new());
     for q in &request.queries {
-        if q.kind == Kind::Ltl && formulas.is_empty() {
-            formulas = linear(&request.nodes, &truth);
+        if q.kind == Kind::Ltl && formulas.0.is_empty() {
+            formulas.0 = linear(&request.nodes, &truth);
         }
-        if q.kind == Kind::CtlStar && stars.is_empty() {
-            stars = branching(&request.nodes, &truth);
+        if q.kind == Kind::CtlStar && stars.0.is_empty() {
+            stars.0 = branching(&request.nodes, &truth);
         }
     }
     let mut results = Vec::new();
@@ -175,7 +175,7 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
             Kind::Reach => g.reach(p),
             Kind::Recover => g.always_reachable(p),
             Kind::Ltl => {
-                let f = &formulas[q.root];
+                let f = &formulas.0[q.root];
                 let fs = fairness(&request.nodes, &q.fair);
                 let verdict = g.check(f, &fs);
                 if let Verdict::Violated(t) = &verdict {
@@ -185,7 +185,7 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
                 }
                 verdict
             }
-            Kind::CtlStar => g.check_ctl_star(&stars[q.root]),
+            Kind::CtlStar => g.check_ctl_star(&stars.0[q.root]),
         };
         let mut fields = Vec::new();
         match verdict {
@@ -206,8 +206,6 @@ pub fn run<P: Peer>(request: &Request, peer: P) -> Result<Value, String> {
         }
         results.push(Value::object(fields));
     }
-    discard(formulas);
-    discard(stars);
     model.result(())?;
     let stats = g.stats();
     let complete = Value::object(vec![

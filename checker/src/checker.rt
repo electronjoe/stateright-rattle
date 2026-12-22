@@ -61,6 +61,13 @@ impl<M: Model> Checker<M> {
         self.shared.has_ended() || self.shared.complete()
     }
 
+    /// Whether this was a breadth-first or depth-first check that has expanded every state it could
+    /// reach. False if it stopped at a target depth or count, at a timeout, or because it had found
+    /// what it was looking for.
+    pub fn is_exhaustive(&self) -> bool {
+        self.reachability && self.shared.has_ended() && !self.shared.limited.load(Ordering::Relaxed)
+    }
+
     /// Whether this is a kind of check that decides `always_reachable` properties.
     pub fn checks_reachability(&self) -> bool {
         self.reachability
@@ -181,7 +188,9 @@ where
         format!("Discovery for \"{}\" not found{}", name, why)
     }
 
-    /// It is also an error if the check doesn't decide this property or hasn't ended.
+    /// It is also an error if the check doesn't decide this property or hasn't ended. As in the
+    /// original, a check that ended at one of its limits passes if it found nothing until then, so ask
+    /// [`is_exhaustive`](Checker::is_exhaustive) too if you set any.
     pub fn verify_no_discovery(&self, name: &str) -> Result<(), String> {
         let Some(p) = self.property(name) else {
             return Err(format!("Unknown property \"{}\"", name));

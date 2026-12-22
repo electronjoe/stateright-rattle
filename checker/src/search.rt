@@ -135,6 +135,7 @@ where
             };
         }
         if !awaiting {
+            c.limit();
             return;
         }
         model.actions(&state, &mut actions);

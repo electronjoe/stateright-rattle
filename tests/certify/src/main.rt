@@ -3,7 +3,7 @@
 //! of them when the verdict is flipped or its trace is damaged.
 
 use sr_json::Value;
-use sr_protocol::{Action, Budget, Kind, Node, Op, Peer, Query, Request, Row};
+use sr_protocol::{Action, Assumption, Budget, Kind, Node, Op, Peer, Query, Request, Row};
 
 struct Random(u64);
 
@@ -51,16 +51,28 @@ fn graph(r: &mut Random) -> Table {
             if to == order.len() {
                 order.push(t);
             }
-            actions.push(Action { name: "step".to_string(), to, truth: Vec::new() });
+            let mut truth = Vec::new();
+            for atom in [3, 4] {
+                if r.below(2) == 0 {
+                    truth.push(atom);
+                }
+            }
+            actions.push(Action { name: "step".to_string(), to, truth });
         }
-        rows.push(Row { truth: if r.below(3) == 0 { vec![0] } else { Vec::new() }, actions });
+        let mut truth = Vec::new();
+        for atom in [0, 5] {
+            if r.below(5) < 2 {
+                truth.push(atom);
+            }
+        }
+        rows.push(Row { truth, actions });
         i += 1;
     }
     Table { rows }
 }
 
 fn node(op: Op) -> Node {
-    let name = if op == Op::State { "p" } else { "" };
+    let name = if op.operands() == 0 { "p" } else { "" };
     Node { op, name: name.to_string(), left: 0, right: 0 }
 }
 
@@ -69,18 +81,34 @@ fn query(kind: Kind, root: usize) -> Query {
 }
 
 fn request(tlc: bool) -> Request {
+    let mut queries = vec![query(Kind::Invariant, 0), query(Kind::Reach, 0), query(Kind::Recover, 0)];
+    let weak = Assumption { id: 3, strong: false };
+    let strong = Assumption { id: 4, strong: true };
+    // G p, F p, G F p, F G p, G (p -> F q) and "p leads to q", under each kind of fairness.
+    for root in [1, 2, 7, 8, 10, 11] {
+        for fair in [vec![], vec![weak], vec![strong], vec![strong, weak, Assumption { id: 3, strong: true }]] {
+            queries.push(Query { kind: Kind::Ltl, root, fair });
+        }
+    }
     Request {
         tlc,
         limits: Budget { states: None, edges: None, depth: None, product_nodes: None, product_edges: None },
         initial: vec![0],
-        nodes: vec![node(Op::State), node(Op::Always), node(Op::Eventually)],
-        queries: vec![
-            query(Kind::Invariant, 0),
-            query(Kind::Reach, 0),
-            query(Kind::Recover, 0),
-            query(Kind::Ltl, 1),
-            query(Kind::Ltl, 2),
+        nodes: vec![
+            node(Op::State),
+            node(Op::Always),
+            node(Op::Eventually),
+            node(Op::Step),
+            node(Op::Step),
+            node(Op::State),
+            Node { op: Op::Eventually, name: String::new(), left: 5, right: 0 },
+            Node { op: Op::Always, name: String::new(), left: 2, right: 0 },
+            Node { op: Op::Eventually, name: String::new(), left: 1, right: 0 },
+            Node { op: Op::Implies, name: String::new(), left: 0, right: 6 },
+            Node { op: Op::Always, name: String::new(), left: 9, right: 0 },
+            Node { op: Op::LeadsTo, name: String::new(), left: 0, right: 5 },
         ],
+        queries,
     }
 }
 
@@ -128,19 +156,84 @@ fn stay(end: usize) -> Value {
     ])
 }
 
+/// A random infinite run of the graph.
+fn lasso(r: &mut Random, table: &Table, tlc: bool) -> Value {
+    let mut at = 0;
+    let mut seen = Vec::new();
+    let mut hops = Vec::new();
+    while !seen.contains(&at) {
+        seen.push(at);
+        let actions = &table.rows[at].actions;
+        let choices = actions.len() + if tlc || actions.is_empty() { 1 } else { 0 };
+        let slot = r.below(choices);
+        if slot == actions.len() {
+            hops.push(sr_protocol::hop(-1, "", at));
+        } else {
+            at = actions[slot].to;
+            hops.push(sr_protocol::hop(slot as i64, "step", at));
+        }
+    }
+    let mut knot = 0;
+    while seen[knot] != at {
+        knot += 1;
+    }
+    let cycle = hops.split_off(knot);
+    Value::object(vec![
+        ("start", Value::number(0)),
+        ("prefix", Value::List(hops)),
+        ("cycle", Value::List(cycle)),
+    ])
+}
+
+/// Answers one row and then fails, like a client that went away.
+struct Gone(bool);
+
+impl Peer for Gone {
+    fn row(&mut self, _: usize) -> Result<Row, String> {
+        if self.0 {
+            return Err("gone".to_string());
+        }
+        self.0 = true;
+        Ok(Row { truth: Vec::new(), actions: Vec::new() })
+    }
+}
+
+/// Requests that once ended the process instead of giving a report or an error.
+fn hostile() {
+    // Operands of an atom mean nothing, so they may be out of range.
+    let mut q = request(false);
+    q.nodes = vec![Node { op: Op::State, name: "p".to_string(), left: usize::MAX, right: 0 }];
+    q.queries = vec![query(Kind::Ltl, 0)];
+    assert!(q.validate().is_ok());
+    let table = Table { rows: vec![Row { truth: vec![0], actions: Vec::new() }] };
+    let report = sr_certify::run(&q, table, |q, p| sr_engine::run(q, p)).unwrap();
+    assert_eq!(verdict(&result(&report, 0)), "Verified");
+    // A replay that fails while deeply nested formulas are alive.
+    q.nodes = vec![node(Op::State)];
+    for i in 0..200000 {
+        q.nodes.push(Node { op: Op::Not, name: String::new(), left: i, right: 0 });
+    }
+    q.queries = vec![query(Kind::Ltl, 0), query(Kind::Ltl, 200000)];
+    let failed = sr_certify::run(&q, Gone(false), |q, p| sr_engine::run(q, p));
+    assert!(failed.unwrap_err().contains("gone"));
+}
+
 fn main() {
+    hostile();
     let mut r = Random(20261222);
     let mut lies = 0;
     let mut confirmed = 0;
-    for case in 0..1000 {
+    for case in 0..400 {
         let table = graph(&mut r);
         let request = request(case % 2 == 1);
         let plain = sr_engine::run(&request, table.clone()).unwrap();
         let report = sr_certify::run(&request, table.clone(), |q, p| sr_engine::run(q, p)).unwrap();
         let other = sr_certify::run(&request, table.clone(), |q, p| sr_upstream::run(q, p)).unwrap();
-        confirmed += report.get("complete").unwrap().get("certified").unwrap().as_usize().unwrap();
+        let certified = report.get("complete").unwrap().get("certified").unwrap().as_usize().unwrap();
+        assert_eq!(certified, request.queries.len(), "a verdict isn't certified");
+        confirmed += certified;
         assert!(forged(&request, &table, &plain, 0, result(&plain, 0)), "an honest report is refused");
-        for i in 0..5 {
+        for i in 0..request.queries.len() {
             let honest = result(&plain, i);
             if i < 3 {
                 assert_eq!(verdict(&result(&report, i)), verdict(&result(&other, i)));
@@ -157,6 +250,13 @@ fn main() {
                         assert!(!forged(&request, &table, &plain, i, lie), "a made-up trace passes");
                         lies += 1;
                     }
+                } else {
+                    for _ in 0..3 {
+                        let trace = lasso(&mut r, &table, request.tlc);
+                        let lie = Value::object(vec![("verdict", Value::text(bad)), ("trace", trace)]);
+                        assert!(!forged(&request, &table, &plain, i, lie), "a harmless run passes");
+                        lies += 1;
+                    }
                 }
             } else if verdict(&honest) != "Inconclusive" {
                 let good = if reach { "Unreachable" } else { "Verified" };
@@ -167,5 +267,5 @@ fn main() {
         }
     }
     println!("{} verdicts confirmed, {} lies refused", confirmed, lies);
-    assert!(lies > 2000 && confirmed >= 3000);
+    assert!(lies > 10000 && confirmed > 10000);
 }

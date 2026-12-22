@@ -103,6 +103,17 @@ fn compose(
     Ok(out.into_iter().collect())
 }
 
+/// The profile of two words in a row.
+fn append(
+    x: &Profile,
+    y: &Profile,
+    most: usize,
+    poll: &impl Fn() -> Result<(), Reason>,
+) -> Result<Profile, Reason> {
+    let a = compose(&x.0, &y.0, most, poll)?;
+    Ok((a, compose(&x.1, &y.1, most, poll)?))
+}
+
 /// Whether some fair run from a root reads the stem and then the period forever.
 fn accepts(roots: &[usize], stem: &[Segment], period: &[Segment]) -> bool {
     for e in period {
@@ -160,10 +171,6 @@ impl<'a, M: Model, L: Clone + Ord> TraceLanguage<'a, M, L> {
             spec.graph.limits.poll()
         };
         poll()?;
-        let append = |x: &Profile, y: &Profile| {
-            let a = compose(&x.0, &y.0, most, &poll)?;
-            Ok((a, compose(&x.1, &y.1, most, &poll)?))
-        };
         let mut alphabet: Vec<L> = Vec::new();
         let mut single: Vec<Profile> = Vec::new();
         for (letter, segments) in &self.letters {
@@ -183,7 +190,7 @@ impl<'a, M: Model, L: Clone + Ord> TraceLanguage<'a, M, L> {
         while i < profiles.len() {
             for k in 0..single.len() {
                 poll()?;
-                let next = if i == 0 { single[k].clone() } else { append(&profiles[i], &single[k])? };
+                let next = if i == 0 { single[k].clone() } else { append(&profiles[i], &single[k], most, &poll)? };
                 if next.0.is_empty() {
                     continue;
                 }
@@ -204,13 +211,13 @@ impl<'a, M: Model, L: Clone + Ord> TraceLanguage<'a, M, L> {
         let mut feasible = false;
         for j in 1..profiles.len() {
             let period = &profiles[j];
-            if append(period, period)? != *period {
+            if append(period, period, most, &poll)? != *period {
                 continue;
             }
             for i in 1..profiles.len() {
                 poll()?;
                 let stem = &profiles[i];
-                if !accepts(&self.graph.roots, &stem.0, &period.0) || append(stem, period)? != *stem {
+                if !accepts(&self.graph.roots, &stem.0, &period.0) || append(stem, period, most, &poll)? != *stem {
                     continue;
                 }
                 feasible = true;

@@ -93,21 +93,32 @@ pub fn falling(out: &[Vec<usize>], goal: &[bool]) -> Vec<usize> {
     rank
 }
 
-/// The states that can be reached from `start`.
-pub fn closure(out: &[Vec<usize>], start: usize) -> Vec<bool> {
+/// The states where a run can be after `trigger` and before `goal`.
+pub fn pending(out: &[Vec<usize>], trigger: &[bool], goal: &[bool]) -> Vec<bool> {
     let mut inside = vec![false; out.len()];
-    if start >= out.len() {
-        return inside;
+    let mut todo = Vec::new();
+    for s in 0..out.len() {
+        if trigger[s] && !goal[s] {
+            inside[s] = true;
+            todo.push(s);
+        }
     }
-    inside[start] = true;
-    let mut todo = vec![start];
     while let Some(s) = todo.pop() {
         for &t in &out[s] {
-            if t < out.len() && !inside[t] {
+            if t < out.len() && !goal[t] && !inside[t] {
                 inside[t] = true;
                 todo.push(t);
             }
         }
     }
     inside
+}
+
+/// The states that can be reached from `start`.
+pub fn closure(out: &[Vec<usize>], start: usize) -> Vec<bool> {
+    let mut trigger = vec![false; out.len()];
+    if start < out.len() {
+        trigger[start] = true;
+    }
+    pending(out, &trigger, &vec![false; out.len()])
 }

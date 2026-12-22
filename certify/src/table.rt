@@ -1,5 +1,6 @@
 #![dialect(Rust)]
-use crate::search;
+use crate::{fair, search};
+use sr_kernel_fair::Class;
 use sr_json::Value;
 use sr_protocol::{Request, Row};
 use std::collections::HashMap;
@@ -11,6 +12,9 @@ pub struct Table {
     out: Vec<Vec<usize>>,
     roots: Vec<usize>,
     truth: Vec<Vec<usize>>,
+    /// The step atoms that hold, as pairs of a slot and an atom, with where each state's pairs end.
+    marks: Vec<(usize, usize)>,
+    ends: Vec<usize>,
     /// The number of each ID, once one differs from its number.
     numbers: Option<HashMap<usize, usize>>,
     /// Whether the last slot is a stutter.
@@ -18,11 +22,12 @@ pub struct Table {
     tlc: bool,
 }
 
-/// The finite part of a reported trace, as states and slots.
+/// A reported trace, as states and slots. `hops` lead to `end`, where `cycle` begins and ends.
 pub struct Path {
     pub start: usize,
     pub hops: Vec<(usize, usize)>,
     pub end: usize,
+    pub cycle: Vec<(usize, usize)>,
 }
 
 impl Table {
@@ -31,6 +36,8 @@ impl Table {
             out: Vec::new(),
             roots: request.initial.clone(),
             truth: Vec::new(),
+            marks: Vec::new(),
+            ends: Vec::new(),
             numbers: None,
             stutters: Vec::new(),
             tlc: request.tlc,
@@ -73,9 +80,13 @@ impl Table {
             }
         }
         let mut targets = Vec::with_capacity(row.actions.len() + 1);
-        for a in &row.actions {
+        for (slot, a) in row.actions.iter().enumerate() {
             targets.push(a.to);
+            for &atom in &a.truth {
+                self.marks.push((slot, atom));
+            }
         }
+        self.ends.push(self.marks.len());
         let stutters = self.tlc || targets.is_empty();
         if stutters {
             targets.push(id);
@@ -109,6 +120,71 @@ impl Table {
         state < self.truth.len() && self.truth[state].contains(&atom)
     }
 
+    fn marks(&self, state: usize) -> &[(usize, usize)] {
+        if state >= self.ends.len() {
+            return &[];
+        }
+        &self.marks[if state == 0 { 0 } else { self.ends[state - 1] }..self.ends[state]]
+    }
+
+    /// Whether a step atom holds on a slot. It never does on a stutter.
+    pub fn taken(&self, state: usize, slot: usize, atom: usize) -> bool {
+        self.marks(state).contains(&(slot, atom))
+    }
+
+    /// Whether it holds on any slot.
+    pub fn enabled(&self, state: usize, atom: usize) -> bool {
+        for &(_, a) in self.marks(state) {
+            if a == atom {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn size(&self) -> usize {
+        self.out.len()
+    }
+
+    /// The set of the initial states.
+    pub fn initial(&self) -> Vec<bool> {
+        let mut out = vec![false; self.out.len()];
+        for &s in &self.roots {
+            if s < out.len() {
+                out[s] = true;
+            }
+        }
+        out
+    }
+
+    /// A fairness assumption as the kernel has it.
+    pub fn class(&self, atom: usize, strong: bool) -> Class {
+        let mut enabled = Vec::with_capacity(self.out.len());
+        let mut taken = Vec::with_capacity(self.out.len());
+        for s in 0..self.out.len() {
+            let on = self.enabled(s, atom);
+            let mut slots = Vec::new();
+            if on {
+                for slot in 0..self.out[s].len() {
+                    slots.push(self.taken(s, slot, atom));
+                }
+            }
+            enabled.push(on);
+            taken.push(slots);
+        }
+        Class { strong, enabled, taken }
+    }
+
+    /// The class of the steps from a set of states, which is always enabled. A run is fair to it if it
+    /// visits the set again and again.
+    pub fn visits(&self, set: &[bool]) -> Class {
+        let mut taken = Vec::with_capacity(self.out.len());
+        for s in 0..self.out.len() {
+            taken.push(vec![set[s]; self.out[s].len()]);
+        }
+        Class { strong: false, enabled: vec![true; self.out.len()], taken }
+    }
+
     /// The states where an atom has the value `value`.
     pub fn set(&self, atom: usize, value: bool) -> Vec<bool> {
         let mut out = Vec::with_capacity(self.truth.len());
@@ -123,7 +199,8 @@ impl Table {
         let trace = result.get("trace").ok_or(bad)?;
         let start = self.number(trace.get("start").and_then(|v| v.as_usize()).ok_or(bad)?);
         let (hops, end) = self.hops(trace.get("prefix"), start).ok_or(bad)?;
-        Ok(Path { start, hops, end })
+        let (cycle, _) = self.hops(trace.get("cycle"), end).ok_or(bad)?;
+        Ok(Path { start, hops, end, cycle })
     }
 
     fn hops(&self, part: Option<&Value>, start: usize) -> Option<(Vec<(usize, usize)>, usize)> {
@@ -152,9 +229,41 @@ impl Table {
         sr_kernel::reaches(&self.out, &self.roots, p.start, &p.hops, p.end)
     }
 
+    pub fn lasso(&self, p: &Path) -> bool {
+        sr_kernel::lasso(&self.out, &self.roots, p.start, &p.hops, &p.cycle)
+    }
+
     pub fn eventually(&self, goal: &[bool]) -> bool {
         self.whole()
             && sr_kernel::eventually(&self.out, &self.roots, goal, &search::falling(&self.out, goal))
+    }
+
+    /// On every fair run, each state in `trigger` is followed by one in `goal`.
+    pub fn leads_to(&self, trigger: &[bool], goal: &[bool], classes: &[Class]) -> bool {
+        let pending = search::pending(&self.out, trigger, goal);
+        let Some(levels) = fair::levels(&self.out, &pending, classes) else {
+            return false;
+        };
+        self.whole()
+            && sr_kernel_fair::leads_to(
+                &self.out,
+                &self.roots,
+                &vec![true; self.out.len()],
+                trigger,
+                goal,
+                &pending,
+                classes,
+                &levels,
+            )
+    }
+
+    /// No run is fair to all classes.
+    pub fn no_fair_run(&self, classes: &[Class]) -> bool {
+        let all = vec![true; self.out.len()];
+        let Some(levels) = fair::levels(&self.out, &all, classes) else {
+            return false;
+        };
+        self.whole() && sr_kernel_fair::no_fair_run(&self.out, &self.roots, &all, classes, &levels)
     }
 
     pub fn recovers(&self, goal: &[bool]) -> bool {

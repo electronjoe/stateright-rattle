@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+//! Finds certificates for the kernel that no fair run stays in a set of states, with the search of the
+//! `stateright` crate. As in `search`, mistakes here can't confirm a wrong verdict.
+
+use sr_kernel_fair::{Class, Level};
+use stateright::temporal::Limits;
+use stateright::temporal::streett::{Certificate, GONE, Missing, Streett};
+use stateright::temporal::rows::Rows;
+
+const OUTSIDE: u32 = u32::MAX;
+
+/// Levels for `sr_kernel_fair::unfair`, or `None` if a fair run may stay in `live`.
+pub fn levels(out: &[Vec<usize>], live: &[bool], classes: &[Class]) -> Option<Vec<Level>> {
+    if out.len() >= OUTSIDE as usize {
+        return None;
+    }
+    // The states of `live`, renumbered without gaps.
+    let mut states = Vec::new();
+    let mut number = vec![OUTSIDE; out.len()];
+    for s in 0..out.len() {
+        if live[s] {
+            number[s] = states.len() as u32;
+            states.push(s);
+        }
+    }
+    let words = classes.len() / 64 + 1;
+    let mut roots = Vec::with_capacity(states.len());
+    let mut rows = Rows::new();
+    let mut enabled = Vec::with_capacity(states.len() * words);
+    let mut taken = Vec::new();
+    for v in 0..states.len() {
+        let s = states[v];
+        roots.push(v as u32);
+        pack(&mut enabled, classes, words, |c| s < c.enabled.len() && c.enabled[s]);
+        for slot in 0..out[s].len() {
+            let t = out[s][slot];
+            if t < out.len() && live[t] {
+                rows.target.push(number[t]);
+                pack(&mut taken, classes, words, |c| takes(c, s, slot));
+            }
+        }
+        rows.close();
+    }
+    let mut strong = Vec::new();
+    for c in classes {
+        strong.push(c.strong);
+    }
+    let search = Streett { roots, rows, strong, words, enabled, taken, hidden: Vec::new() };
+    match search.certificate(&Limits::none()) {
+        Ok(Some(certificate)) => Some(convert(&certificate, &states, out.len())),
+        _ => None,
+    }
+}
+
+fn takes(c: &Class, s: usize, slot: usize) -> bool {
+    s < c.taken.len() && slot < c.taken[s].len() && c.taken[s][slot]
+}
+
+/// Appends a bit for each class.
+fn pack(bits: &mut Vec<u64>, classes: &[Class], words: usize, bit: impl Fn(&Class) -> bool) {
+    let base = bits.len();
+    for _ in 0..words {
+        bits.push(0);
+    }
+    for j in 0..classes.len() {
+        if bit(&classes[j]) {
+            bits[base + j / 64] |= 1u64 << (j % 64);
+        }
+    }
+}
+
+/// The search's ranks never rise along an edge within one rank of the round before. The kernel wants
+/// that of all edges, so each round is numbered by the rank before first and its own rank second.
+fn convert(certificate: &Certificate, states: &[usize], count: usize) -> Vec<Level> {
+    let mut levels = Vec::new();
+    let mut before = vec![0; states.len()];
+    for round in &certificate.rounds {
+        let mut order = Vec::new();
+        for v in 0..states.len() {
+            if round.rank[v] != GONE {
+                order.push((before[v], round.rank[v], v));
+            }
+        }
+        order.sort_unstable();
+        let mut component = vec![0; count];
+        let mut blames: Vec<usize> = Vec::new();
+        for i in 0..order.len() {
+            let (group, rank, v) = order[i];
+            if i == 0 || (order[i - 1].0, order[i - 1].1) != (group, rank) {
+                blames.push(match round.missing[rank as usize] {
+                    Missing::Cycle => usize::MAX,
+                    Missing::Class(j) => j as usize,
+                });
+            }
+            before[v] = blames.len() - 1;
+            component[states[v]] = blames.len() - 1;
+        }
+        levels.push(Level { component, blames });
+    }
+    levels
+}

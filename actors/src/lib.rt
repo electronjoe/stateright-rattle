@@ -90,10 +90,7 @@ impl<A: Actor> Out<A> {
     where
         B: Actor<Msg = A::Msg, Timer = A::Timer, Random = A::Random, Storage = A::Storage>,
     {
-        let mut inner = Out { commands: std::mem::take(&mut self.commands) };
-        let result = react(&mut inner);
-        self.commands = inner.commands;
-        result
+        nest(&mut self.commands, react)
     }
 
     /// Sets the timer, or sets it again. See [`Actor::on_timeout`].
@@ -138,6 +135,18 @@ impl<A: Actor> Out<A> {
             _ => false,
         }
     }
+}
+
+/// [`Out::nest`] for commands alone. Unlike a caller of that, a generic caller needs no proof that
+/// two actors' bounds give the same impls.
+fn nest<A: Actor, T>(
+    commands: &mut Vec<Command<A::Msg, A::Timer, A::Random, A::Storage>>,
+    react: impl FnOnce(&mut Out<A>) -> T,
+) -> T {
+    let mut inner = Out { commands: std::mem::take(commands) };
+    let result = react(&mut inner);
+    *commands = inner.commands;
+    result
 }
 
 /// A participant that starts, and then reacts to events. The default reactions ignore them.

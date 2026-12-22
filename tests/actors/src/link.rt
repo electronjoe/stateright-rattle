@@ -39,62 +39,89 @@ pub fn test() {
     keeps_the_state_of_a_timeout();
 }
 
-fn system() -> ActorModel<ActorWrapper<TestActor>> {
+type Link = ActorModel<ActorWrapper<TestActor>>;
+
+fn system() -> Link {
     ActorModel::new((), ())
         .actor(ActorWrapper::with_default_timeout(TestActor::Sender { receiver: Id(1) }))
         .actor(ActorWrapper::with_default_timeout(TestActor::Receiver))
         .within_boundary(|_, s| s.network.len() < 4)
 }
 
-fn delivers_once_in_order() {
-    let model = system()
+fn received(s: &<Link as Model>::State) -> &Vec<(Id, u64)> {
+    &s.actor_states[1].wrapped_state
+}
+
+fn redelivers_none(_: &Link, s: &<Link as Model>::State) -> bool {
+    let count = |n| received(s).iter().filter(|(_, v)| *v == n).count();
+    count(42) < 2 && count(43) < 2
+}
+
+fn ordered(_: &Link, s: &<Link as Model>::State) -> bool {
+    let received = received(s);
+    for i in 1..received.len() {
+        if received[i - 1].1 > received[i].1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn delivered(_: &Link, s: &<Link as Model>::State) -> bool {
+    *received(s) == vec![(Id(0), 42), (Id(0), 43)]
+}
+
+fn lossy() -> Link {
+    system()
         .lossy(true)
-        .property(Expectation::Always, "no redelivery", |_, s| {
-            let received = &s.actor_states[1].wrapped_state;
-            let count = |n| received.iter().filter(|(_, v)| *v == n).count();
-            count(42) < 2 && count(43) < 2
-        })
-        .property(Expectation::Always, "ordered", |_, s| {
-            let received = &s.actor_states[1].wrapped_state;
-            for i in 1..received.len() {
-                if received[i - 1].1 > received[i].1 {
-                    return false;
-                }
-            }
-            true
-        })
-        .property(Expectation::Sometimes, "delivered", |_, s| {
-            s.actor_states[1].wrapped_state == vec![(Id(0), 42), (Id(0), 43)]
-        });
+        .property(Expectation::Always, "no redelivery", redelivers_none)
+        .property(Expectation::Always, "ordered", ordered)
+        .property(Expectation::Sometimes, "delivered", delivered)
+}
+
+fn delivers_once_in_order() {
+    let model = lossy();
+    delivers_both(&model);
+    is_safe(model, 356, "ordered");
+}
+
+// Generic, since the prover's limits are too low for this at the types of `ActorWrapper`.
+fn is_safe<A: Actor>(model: ActorModel<A>, states: usize, verified: &str) {
     let model = Within(model);
     let g = graph(&model);
-    assert!(g.stats().states == 356);
+    assert!(g.stats().states == states);
     assert_safety(&g, &model.0);
-    assert!(verdict(&g, &model.0, "ordered") == Verdict::Verified);
+    assert!(verdict(&g, &model.0, verified) == Verdict::Verified);
+}
+
+fn delivers_both(model: &Link) {
     let deliver = |seq, n| {
         let msg = MsgWrapper::Deliver(seq, n);
         ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg }
     };
     // Without a loss, this leaves the boundary at its last step.
-    let end = follow(&model.0, vec![deliver(1, 42), deliver(2, 43)]);
-    assert!((property(&model.0, "delivered").condition)(&model.0, &end));
+    let end = follow(model, vec![deliver(1, 42), deliver(2, 43)]);
+    assert!((property(model, "delivered").condition)(model, &end));
+}
+
+fn count(network: Network<MsgWrapper<u64>>, lossy: bool, max_crashes: usize) -> (usize, usize) {
+    let model = system().init_network(network).lossy(lossy).max_crashes(max_crashes);
+    explore(model.property(Expectation::Always, "true", |_, _| true))
+}
+
+// Generic for the same reason as `is_safe`.
+fn explore<A>(model: ActorModel<A>) -> (usize, usize)
+where
+    A: Actor<Msg: Send + Sync, Timer: Send + Sync, State: Send + Sync, Storage: Send + Sync, Random: Send + Sync>
+        + Send + Sync + 'static,
+{
+    let checker = model.checker().target_max_depth(8).spawn_bfs().join();
+    (checker.state_count(), checker.unique_state_count())
 }
 
 /// The original has no counts in its tests. These come from running its checker on this system,
 /// with states up to depth 8.
 fn counts() {
-    let count = |network, lossy, max_crashes| {
-        let checker = system()
-            .init_network(network)
-            .lossy(lossy)
-            .max_crashes(max_crashes)
-            .property(Expectation::Always, "true", |_, _| true)
-            .checker()
-            .target_max_depth(8)
-            .spawn_bfs()
-            .join();
-        (checker.state_count(), checker.unique_state_count())
-    };
     assert!(count(Network::ordered(), true, 0) == (239, 111));
     assert!(count(Network::ordered(), false, 1) == (176, 109));
     assert!(count(Network::ordered(), true, 1) == (1287, 618));

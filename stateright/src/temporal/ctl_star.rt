@@ -46,7 +46,9 @@ impl<S> CtlStar<S> {
     fn address(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
     }
+}
 
+impl<S: 'static> CtlStar<S> {
     pub fn state(name: impl Into<String>, p: impl Fn(&S) -> bool + 'static) -> Self {
         CtlStar::new(Expr::Atom(name.into(), Box::new(p)))
     }

@@ -2,7 +2,7 @@
 //! An interface for actors that serve a register, and clients that exercise it.
 
 use crate::client::{ClientState, Request};
-use crate::{Actor, Envelope, Id, Out, react};
+use crate::{Actor, Envelope, Id, Out, nest, react};
 use sr_semantics::ConsistencyTester;
 use sr_semantics::register::{Register, RegisterOp, RegisterRet};
 use std::borrow::Cow;
@@ -96,7 +96,7 @@ where
                 RegisterActorState::Client(state)
             }
             RegisterActor::Server(server) => {
-                RegisterActorState::Server(o.nest(|o| server.on_start(id, storage, o)))
+                RegisterActorState::Server(nest(&mut o.commands, |o| server.on_start(id, storage, o)))
             }
         }
     }
@@ -123,7 +123,7 @@ where
                 *state = Cow::Owned(RegisterActorState::Client(c));
             }
             (RegisterActor::Server(server), RegisterActorState::Server(s)) => {
-                let next = react(s, |s| o.nest(|o| server.on_msg(id, s, src, msg, o)));
+                let next = react(s, |s| nest(&mut o.commands, |o| server.on_msg(id, s, src, msg, o)));
                 if let Some(s) = next {
                     *state = Cow::Owned(RegisterActorState::Server(s));
                 }
@@ -140,7 +140,7 @@ where
         o: &mut Out<Self>,
     ) {
         if let (RegisterActor::Server(server), RegisterActorState::Server(s)) = (self, &**state) {
-            if let Some(s) = react(s, |s| o.nest(|o| server.on_timeout(id, s, timer, o))) {
+            if let Some(s) = react(s, |s| nest(&mut o.commands, |o| server.on_timeout(id, s, timer, o))) {
                 *state = Cow::Owned(RegisterActorState::Server(s));
             }
         }
@@ -154,7 +154,7 @@ where
         o: &mut Out<Self>,
     ) {
         if let (RegisterActor::Server(server), RegisterActorState::Server(s)) = (self, &**state) {
-            if let Some(s) = react(s, |s| o.nest(|o| server.on_random(id, s, random, o))) {
+            if let Some(s) = react(s, |s| nest(&mut o.commands, |o| server.on_random(id, s, random, o))) {
                 *state = Cow::Owned(RegisterActorState::Server(s));
             }
         }
