@@ -30,6 +30,7 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
 | `stateright/` | `stateright` | `Model`, exact graphs, temporal logic |
 | `checker/` | `sr_checker` | The classic fingerprinting checkers |
 | `semantics/` | `sr_semantics` | Consistency testers and history checkers |
+| `util/` | `sr_util` | Hashable collections, `DenseNatMap`, `VectorClock` |
 | `actors/` | `sr_actors` | Actor models, networks, registers |
 | `protocol/`, `backend/` | `sr_protocol`, `sr_engine` | `stateright/1` and the TL backend |
 | `engine*/`, `history/` | programs | The executables |

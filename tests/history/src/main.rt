@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+//! Port of the original's `tests/history.rs`, with the examples of its `docs/history.md`.
+
+mod decoding;
+mod graphs;
+mod registers;
+
+use sr_semantics::history::{History, Report, Verdict, check};
+
+pub fn run(text: &str) -> Result<Report, String> {
+    check(&History::parse(text)?)
+}
+
+/// The kinds of anomaly in a list of transactions, sorted.
+pub fn anomalies(operations: &str) -> Vec<&'static str> {
+    let report = run(&format!("{{\"kind\":\"transactions\",\"operations\":{}}}", operations)).unwrap();
+    assert_eq!(report.verdict == Verdict::Verified, report.findings.is_empty());
+    let mut kinds = Vec::new();
+    for f in &report.findings {
+        kinds.push(f.kind);
+    }
+    kinds.sort();
+    kinds
+}
+
+fn main() {
+    registers::documented_examples();
+    registers::register_obeys_real_time_and_returns_serialization();
+    registers::register_agrees_with_streaming_oracle();
+    registers::session_compares_only_earlier_versions_of_same_client();
+    registers::both_input_and_search_limits_are_inconclusive();
+    graphs::documented_example();
+    graphs::dependency_classes_overlap_but_not_every_cycle_is_g_single();
+    graphs::long_fork_needs_incomparable_observers();
+    graphs::only_committed_transactions_enter_the_graph();
+    graphs::all_three_vertex_dependency_graphs();
+    decoding::bad_inputs_do_not_pass();
+    decoding::reject_duplicate_items_before_overwriting_evidence();
+    decoding::records_can_be_arrays();
+    decoding::encodes_what_it_decodes();
+}

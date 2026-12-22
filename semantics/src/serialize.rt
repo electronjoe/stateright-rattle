@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+//! The search that both testers share, from Stateright's `LinearizabilityTester`: a depth-first
+//! search over the interleavings of the threads' calls, in thread order. It is exponential in the
+//! number of overlapping calls, so histories in model states have to be small.
+
+use crate::SequentialSpec;
+
+pub(crate) struct Call<'a, Op, Ret> {
+    pub op: &'a Op,
+    /// `None` for a call in flight, which may take effect or not.
+    pub ret: Option<&'a Ret>,
+    /// `(thread, call)` pairs that have to come first.
+    pub after: Vec<(usize, usize)>,
+}
+
+/// The first total order of all returned calls, and perhaps of some in flight, that `init` can go
+/// through. `threads` holds the calls of each thread in order, and only a last one is in flight.
+pub(crate) fn serialize<S>(
+    init: &S,
+    threads: Vec<Vec<Call<'_, S::Op, S::Ret>>>,
+) -> Option<Vec<(S::Op, S::Ret)>>
+where
+    S: Clone + SequentialSpec,
+    S::Op: Clone,
+    S::Ret: Clone,
+{
+    let mut left = 0;
+    for calls in &threads {
+        for call in calls {
+            if call.ret.is_some() {
+                left += 1;
+            }
+        }
+    }
+    let mut next = vec![0; threads.len()];
+    let mut order = Vec::new();
+    if !visit(init, &threads, &mut next, left, &mut order) {
+        return None;
+    }
+    order.reverse();
+    Some(order)
+}
+
+/// Fills `order` backwards while a successful search returns, so a failed one copies nothing.
+fn visit<S>(
+    object: &S,
+    threads: &[Vec<Call<'_, S::Op, S::Ret>>],
+    next: &mut Vec<usize>,
+    left: usize,
+    order: &mut Vec<(S::Op, S::Ret)>,
+) -> bool
+where
+    S: Clone + SequentialSpec,
+    S::Op: Clone,
+    S::Ret: Clone,
+{
+    if left == 0 {
+        return true;
+    }
+    for thread in 0..threads.len() {
+        if next[thread] == threads[thread].len() {
+            continue;
+        }
+        let call = &threads[thread][next[thread]];
+        let mut ready = true;
+        for &(peer, index) in &call.after {
+            ready = ready && next[peer] > index;
+        }
+        if !ready {
+            continue;
+        }
+        let mut object = object.clone();
+        let (invoked, left) = match call.ret {
+            Some(ret) => {
+                if !object.is_valid_step(call.op, ret) {
+                    continue;
+                }
+                (None, left - 1)
+            }
+            None => (Some(object.invoke(call.op)), left),
+        };
+        next[thread] += 1;
+        if visit(&object, threads, next, left, order) {
+            let ret = match (invoked, call.ret) {
+                (Some(ret), _) => ret,
+                (None, Some(ret)) => ret.clone(),
+                (None, None) => unreachable!(),
+            };
+            order.push((call.op.clone(), ret));
+            return true;
+        }
+        next[thread] -= 1;
+    }
+    false
+}

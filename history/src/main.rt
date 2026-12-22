@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+//! `stateright-history`: reads one completed history per line and answers each with one report.
+//! Invalid input ends the stream with status 1.
+
+use sr_semantics::history::{History, check};
+use std::io::{self, BufRead, Write};
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    loop {
+        let mut line = String::new();
+        match input.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("reading standard input: {}", e)),
+        }
+        let mut answer = check(&History::parse(&line)?)?.to_json().render();
+        answer.push('\n');
+        if let Err(e) = out.write_all(answer.as_bytes()) {
+            return Err(format!("writing standard output: {}", e));
+        }
+        if let Err(e) = out.flush() {
+            return Err(format!("writing standard output: {}", e));
+        }
+    }
+}

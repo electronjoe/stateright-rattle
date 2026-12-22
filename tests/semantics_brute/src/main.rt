@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+//! Checks both testers on every history of a few events against the definitions: some order of all
+//! completed operations and any of those in flight is legal and keeps the real-time or the thread
+//! order. The oracle generates each order in full, and only then looks at it.
+
+use sr_semantics::register::{Register, RegisterOp, RegisterRet};
+use sr_semantics::vec::{VecOp, VecRet};
+use sr_semantics::write_once_register::{WORegister, WORegisterOp, WORegisterRet};
+use sr_semantics::{
+    ConsistencyTester, LinearizabilityTester, SequentialConsistencyTester, SequentialSpec,
+};
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+
+/// A spec with the operations and results to try.
+trait Sample: SequentialSpec {
+    fn ops() -> Vec<Self::Op>;
+    fn rets(op: &Self::Op) -> Vec<Self::Ret>;
+}
+
+impl Sample for Register<u8> {
+    fn ops() -> Vec<RegisterOp<u8>> {
+        vec![RegisterOp::Write(1), RegisterOp::Write(2), RegisterOp::Read]
+    }
+
+    fn rets(op: &RegisterOp<u8>) -> Vec<RegisterRet<u8>> {
+        match op {
+            RegisterOp::Write(_) => vec![RegisterRet::WriteOk],
+            RegisterOp::Read => vec![RegisterRet::ReadOk(0), RegisterRet::ReadOk(1), RegisterRet::ReadOk(2)],
+        }
+    }
+}
+
+impl Sample for WORegister<u8> {
+    fn ops() -> Vec<WORegisterOp<u8>> {
+        vec![WORegisterOp::Write(1), WORegisterOp::Write(2), WORegisterOp::Read]
+    }
+
+    fn rets(op: &WORegisterOp<u8>) -> Vec<WORegisterRet<u8>> {
+        match op {
+            WORegisterOp::Write(_) => vec![WORegisterRet::WriteOk, WORegisterRet::WriteFail],
+            WORegisterOp::Read => vec![WORegisterRet::ReadOk(None), WORegisterRet::ReadOk(Some(1))],
+        }
+    }
+}
+
+impl Sample for Vec<u8> {
+    fn ops() -> Vec<VecOp<u8>> {
+        vec![VecOp::Push(1), VecOp::Push(2), VecOp::Pop]
+    }
+
+    fn rets(op: &VecOp<u8>) -> Vec<VecRet<u8>> {
+        match op {
+            VecOp::Push(_) => vec![VecRet::PushOk],
+            VecOp::Pop => vec![VecRet::PopOk(None), VecRet::PopOk(Some(1)), VecRet::PopOk(Some(2))],
+            VecOp::Len => Vec::new(),
+        }
+    }
+}
+
+/// An operation with the times of its events.
+#[derive(Clone)]
+struct Timed<S: SequentialSpec> {
+    thread: usize,
+    start: usize,
+    end: Option<(usize, S::Ret)>,
+    op: S::Op,
+}
+
+struct Counts {
+    histories: usize,
+    linearizable: usize,
+    sequential: usize,
+}
+
+struct Run<S: SequentialSpec> {
+    init: S,
+    threads: usize,
+    events: usize,
+    counts: Counts,
+}
+
+impl<S> Run<S>
+where
+    S: Sample + Clone,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    /// Checks the history so far and each way to go on.
+    fn visit(
+        &mut self,
+        time: usize,
+        history: &Vec<Timed<S>>,
+        strong: &LinearizabilityTester<usize, S>,
+        weak: &SequentialConsistencyTester<usize, S>,
+    ) {
+        let (linearizable, sequential) = orders(&self.init, history);
+        let found = strong.serialized_history();
+        assert_eq!(found.is_some(), linearizable);
+        self.valid(found);
+        assert_eq!(strong.is_consistent(), linearizable);
+        let found = weak.serialized_history();
+        assert_eq!(found.is_some(), sequential);
+        self.valid(found);
+        assert_eq!(strong.len(), history.len());
+        assert_eq!(weak.len(), history.len());
+        self.counts.histories += 1;
+        self.counts.linearizable += linearizable as usize;
+        self.counts.sequential += sequential as usize;
+        if time == self.events {
+            return;
+        }
+        for thread in 0..self.threads {
+            let mut open = None;
+            for (i, call) in history.iter().enumerate() {
+                if call.thread == thread && call.end.is_none() {
+                    open = Some(i);
+                }
+            }
+            if let Some(i) = open {
+                for ret in S::rets(&history[i].op) {
+                    let mut history = history.clone();
+                    history[i].end = Some((time, ret.clone()));
+                    let (mut strong, mut weak) = (strong.clone(), weak.clone());
+                    strong.on_return(thread, ret.clone()).unwrap();
+                    weak.on_return(thread, ret).unwrap();
+                    self.visit(time + 1, &history, &strong, &weak);
+                }
+            } else {
+                for op in S::ops() {
+                    let mut history = history.clone();
+                    history.push(Timed { thread, start: time, end: None, op: op.clone() });
+                    let (mut strong, mut weak) = (strong.clone(), weak.clone());
+                    strong.on_invoke(thread, op.clone()).unwrap();
+                    weak.on_invoke(thread, op).unwrap();
+                    self.visit(time + 1, &history, &strong, &weak);
+                }
+            }
+        }
+    }
+
+    fn valid(&self, found: Option<Vec<(S::Op, S::Ret)>>) {
+        if let Some(order) = found {
+            assert!(self.init.clone().is_valid_history(order));
+        }
+    }
+}
+
+/// Whether a legal order keeps the real-time order, and whether one keeps the thread order.
+fn orders<S>(init: &S, history: &[Timed<S>]) -> (bool, bool)
+where
+    S: Clone + SequentialSpec,
+{
+    let mut found = (false, false);
+    extend(init, history, &mut Vec::new(), &mut found);
+    found
+}
+
+fn extend<S>(init: &S, history: &[Timed<S>], order: &mut Vec<usize>, found: &mut (bool, bool))
+where
+    S: Clone + SequentialSpec,
+{
+    look(init, history, order, found);
+    for i in 0..history.len() {
+        if !order.contains(&i) {
+            order.push(i);
+            extend(init, history, order, found);
+            order.pop();
+        }
+    }
+}
+
+fn look<S>(init: &S, history: &[Timed<S>], order: &[usize], found: &mut (bool, bool))
+where
+    S: Clone + SequentialSpec,
+{
+    for (i, call) in history.iter().enumerate() {
+        if call.end.is_some() && !order.contains(&i) {
+            return;
+        }
+    }
+    let mut object = init.clone();
+    for &i in order {
+        let ret = object.invoke(&history[i].op);
+        if let Some((_, expected)) = &history[i].end {
+            if ret != *expected {
+                return;
+            }
+        }
+    }
+    let (mut real_time, mut in_thread) = (true, true);
+    for (p, &a) in order.iter().enumerate() {
+        for &b in &order[p + 1..] {
+            // `a` comes before `b` in this order.
+            let (a, b) = (&history[a], &history[b]);
+            if let Some((end, _)) = &b.end {
+                real_time = real_time && *end > a.start;
+            }
+            in_thread = in_thread && (a.thread != b.thread || a.start < b.start);
+        }
+    }
+    // Real time orders the operations of one thread too.
+    found.0 = found.0 || real_time;
+    found.1 = found.1 || in_thread;
+}
+
+fn all<S>(init: S, threads: usize, events: usize) -> Counts
+where
+    S: Sample + Clone,
+    S::Op: Clone + Debug,
+    S::Ret: Clone + Debug,
+{
+    let strong = LinearizabilityTester::new(init.clone());
+    let weak = SequentialConsistencyTester::new(init.clone());
+    let counts = Counts { histories: 0, linearizable: 0, sequential: 0 };
+    let mut run = Run { init, threads, events, counts };
+    run.visit(0, &Vec::new(), &strong, &weak);
+    // Neither notion is trivial here, and the first is stricter.
+    let c = &run.counts;
+    println!("{} histories, {} linearizable, {} sequential", c.histories, c.linearizable, c.sequential);
+    assert!(0 < c.linearizable && c.linearizable < c.sequential && c.sequential < c.histories);
+    run.counts
+}
+
+/// Testers are parts of states, so equal ones need equal hashes, and an error makes a difference.
+fn testers_are_states() {
+    fn hash<T: Hash>(v: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+    let read = RegisterOp::Read;
+    let mut a = LinearizabilityTester::new(Register(0));
+    let mut b = a.clone();
+    a.on_invoke(1, read.clone()).unwrap().on_invoke(2, read.clone()).unwrap();
+    b.on_invoke(2, read.clone()).unwrap().on_invoke(1, read.clone()).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(hash(&a), hash(&b));
+    // The order of a return and a call matters to one tester only.
+    let mut c = SequentialConsistencyTester::new(Register(0));
+    let mut d = c.clone();
+    let zero = RegisterRet::ReadOk(0);
+    c.on_invret(1, read.clone(), zero.clone()).unwrap().on_invoke(2, read.clone()).unwrap();
+    d.on_invoke(2, read.clone()).unwrap().on_invret(1, read.clone(), zero.clone()).unwrap();
+    assert_eq!(c, d);
+    assert_eq!(hash(&c), hash(&d));
+    let mut e = a.clone();
+    e.on_return(1, zero.clone()).unwrap().on_invoke(1, read.clone()).unwrap();
+    b.on_return(1, zero).unwrap();
+    assert!(e != b);
+    assert!(a.on_invoke(1, read).is_err());
+    assert!(!a.is_consistent());
+    assert!(a.on_return(1, RegisterRet::ReadOk(0)).is_err());
+}
+
+fn main() {
+    testers_are_states();
+    all(Register(0u8), 2, 6);
+    all(Register(0u8), 3, 5);
+    all(WORegister(None::<u8>), 2, 6);
+    all(Vec::<u8>::new(), 2, 6);
+    all(Vec::<u8>::new(), 3, 5);
+}

@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+//! Checks one bounded execution history at a time. Port of Stateright-TL's `history`.
+//!
+//! The caller supplies the operations, with their intervals or version order. A verdict is about
+//! that history only.
+
+mod json;
+mod transactions;
+
+use crate::SequentialSpec;
+use crate::register::{Register, RegisterOp, RegisterRet};
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_OPERATIONS: usize = 64;
+const MAX_CONFIGURATIONS: usize = 100_000;
+
+/// The operations can be in any order.
+#[derive(Clone, Debug)]
+pub enum History {
+    /// One register with several writers, and any values.
+    Register { initial: u64, operations: Vec<Operation> },
+    /// One versioned object. Values are versions, and none is below `initial`.
+    Session { initial: u64, operations: Vec<Operation> },
+    /// All transactions on versioned items, with the writers of all versions read but zero.
+    Transactions { operations: Vec<Transaction> },
+}
+
+/// A completed operation, from `start` up to but without `end`.
+#[derive(Clone, Debug)]
+pub struct Operation {
+    /// A client has one operation at a time.
+    pub client: u64,
+    pub start: u64,
+    pub end: u64,
+    pub op: Op,
+    /// The value written, or the one that a read returned.
+    pub value: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Read,
+    Write,
+}
+
+/// Reads of items followed by writes. Each item has versions of its own, which start with zero.
+#[derive(Clone, Debug, Default)]
+pub struct Transaction {
+    /// The version that was read of each item, before any write.
+    pub reads: BTreeMap<String, u64>,
+    /// The version written last to each item.
+    pub writes: BTreeMap<String, u64>,
+    /// An aborted transaction can be the source of G1a, but takes no part in cycles.
+    pub aborted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Verified,
+    Violated,
+    /// The history or the search was too large.
+    Inconclusive,
+}
+
+/// The first witness of an anomaly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub kind: &'static str,
+    /// Positions in the input. The last operation of a cycle leads back to the first.
+    pub operations: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub verdict: Verdict,
+    pub findings: Vec<Finding>,
+    /// A serialization of a linearizable register history.
+    pub order: Option<Vec<usize>>,
+    /// Why the verdict is inconclusive.
+    pub reason: Option<String>,
+}
+
+impl Report {
+    fn clean() -> Report {
+        Report { verdict: Verdict::Verified, findings: Vec::new(), order: None, reason: None }
+    }
+
+    fn limit(reason: &str) -> Report {
+        Report {
+            verdict: Verdict::Inconclusive,
+            reason: Some(reason.to_string()),
+            ..Report::clean()
+        }
+    }
+
+    fn found(&self, kind: &str) -> bool {
+        for f in &self.findings {
+            if f.kind == kind {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Keeps only the first witness of each kind.
+    fn record(&mut self, kind: &'static str, operations: Vec<usize>) {
+        if !self.found(kind) {
+            self.verdict = Verdict::Violated;
+            self.findings.push(Finding { kind, operations });
+        }
+    }
+}
+
+/// A malformed history is an error, which isn't a violation. One that is too large is inconclusive.
+pub fn check(history: &History) -> Result<Report, String> {
+    match history {
+        History::Transactions { operations } => transactions::check(operations),
+        History::Register { operations, .. } | History::Session { operations, .. }
+            if operations.len() > MAX_OPERATIONS =>
+        {
+            Ok(Report::limit("at most 64 operations"))
+        }
+        History::Session { initial, operations } => {
+            check_intervals(operations)?;
+            session(*initial, operations)
+        }
+        History::Register { initial, operations } => {
+            check_intervals(operations)?;
+            Ok(register(*initial, operations))
+        }
+    }
+}
+
+fn check_intervals(ops: &[Operation]) -> Result<(), String> {
+    for (i, op) in ops.iter().enumerate() {
+        if op.start >= op.end {
+            return Err(format!("invalid interval at {}", i));
+        }
+        for other in &ops[..i] {
+            if op.client == other.client && op.start < other.end && other.start < op.end {
+                return Err(format!("overlapping operations of client {}", op.client));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn session(initial: u64, ops: &[Operation]) -> Result<Report, String> {
+    let mut report = Report::clean();
+    let mut written = HashSet::new();
+    for (i, op) in ops.iter().enumerate() {
+        if op.value < initial {
+            return Err(format!("version below initial at {}", i));
+        }
+        if op.op == Op::Write {
+            if op.value == initial || !written.insert(op.value) {
+                return Err(format!("duplicate version at {}", i));
+            }
+            continue;
+        }
+        for (j, prev) in ops.iter().enumerate() {
+            if prev.client == op.client && prev.end <= op.start && prev.value > op.value {
+                let kind = match prev.op {
+                    Op::Read => "monotonic-reads",
+                    Op::Write => "read-your-writes",
+                };
+                report.record(kind, vec![j, i]);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// A depth-first search for a legal order that respects real time. Prefixes with the same completed
+/// operations and register have the same continuations, so only the first is searched.
+struct Search<'a> {
+    ops: &'a [Operation],
+    /// The operations that end before each one starts, as a bit set.
+    before: Vec<u64>,
+    seen: HashSet<(u64, u64)>,
+    order: Vec<usize>,
+}
+
+impl<'a> Search<'a> {
+    /// `None` means that there are too many configurations.
+    fn visit(&mut self, done: u64, value: u64) -> Option<bool> {
+        if self.order.len() == self.ops.len() {
+            return Some(true);
+        }
+        if !self.seen.insert((done, value)) {
+            return Some(false);
+        }
+        if self.seen.len() > MAX_CONFIGURATIONS {
+            return None;
+        }
+        for i in 0..self.ops.len() {
+            let bit = 1u64 << i;
+            if done & bit != 0 || self.before[i] & !done != 0 {
+                continue;
+            }
+            let op = &self.ops[i];
+            let (call, ret) = match op.op {
+                Op::Write => (RegisterOp::Write(op.value), RegisterRet::WriteOk),
+                Op::Read => (RegisterOp::Read, RegisterRet::ReadOk(op.value)),
+            };
+            let mut register = Register(value);
+            if register.is_valid_step(&call, &ret) {
+                self.order.push(i);
+                if self.visit(done | bit, register.0)? {
+                    return Some(true);
+                }
+                self.order.pop();
+            }
+        }
+        Some(false)
+    }
+}
+
+fn register(initial: u64, ops: &[Operation]) -> Report {
+    let mut before = Vec::with_capacity(ops.len());
+    for op in ops {
+        let mut bits = 0;
+        for (i, prev) in ops.iter().enumerate() {
+            if prev.end <= op.start {
+                bits |= 1u64 << i;
+            }
+        }
+        before.push(bits);
+    }
+    let mut search = Search { ops, before, seen: HashSet::new(), order: Vec::new() };
+    let mut report = Report::clean();
+    match search.visit(0, initial) {
+        Some(true) => report.order = Some(search.order),
+        Some(false) => report.record("linearizability", (0..ops.len()).collect()),
+        None => return Report::limit("register search exceeded 100000 configurations"),
+    }
+    report
+}

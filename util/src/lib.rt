@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+//! Collections for model states, from Stateright's `util`. The standard `HashMap` and `HashSet`
+//! have no `Hash`, which a state needs.
+
+mod dense_nat_map;
+mod hashable;
+mod vector_clock;
+
+pub use dense_nat_map::DenseNatMap;
+pub use hashable::{HashableHashMap, HashableHashSet};
+pub use vector_clock::VectorClock;
