@@ -52,7 +52,7 @@ pub fn levels(out: &[Vec<usize>], live: &[bool], classes: &[Class]) -> Option<Ve
     }
 }
 
-fn takes(c: &Class, s: usize, slot: usize) -> bool {
+pub fn takes(c: &Class, s: usize, slot: usize) -> bool {
     s < c.taken.len() && slot < c.taken[s].len() && c.taken[s][slot]
 }
 
@@ -71,7 +71,7 @@ fn pack(bits: &mut Vec<u64>, classes: &[Class], words: usize, bit: impl Fn(&Clas
 
 /// The search's ranks never rise along an edge within one rank of the round before. The kernel wants
 /// that of all edges, so each round is numbered by the rank before first and its own rank second.
-fn convert(certificate: &Certificate, states: &[usize], count: usize) -> Vec<Level> {
+pub fn convert(certificate: &Certificate, states: &[usize], count: usize) -> Vec<Level> {
     let mut levels = Vec::new();
     let mut before = vec![0; states.len()];
     for round in &certificate.rounds {

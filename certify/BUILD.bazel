@@ -6,6 +6,7 @@ rattle_library(
         "//json:sr_json",
         "//kernel:sr_kernel",
         "//kernel/fair:sr_kernel_fair",
+        "//kernel/ltl:sr_kernel_ltl",
         "//kernel/word:sr_kernel_word",
         "//protocol:sr_protocol",
         "//stateright",

@@ -19,5 +19,6 @@ if [ "${1:-}" = --dev ]; then
   "$bazel" run --disk_cache="$cache/disk" "$target.dev" -- "$@" 9>&-
   exit
 fi
-[ $# -gt 0 ] || set -- //...
+# Without a target, Bazel would build nothing and call that a success.
+case " $*" in *" //"*) ;; *) set -- "$@" //... ;; esac
 "$bazel" build --disk_cache="$cache/disk" "$@" 9>&-

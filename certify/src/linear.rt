@@ -1,6 +1,6 @@
 #![dialect(Rust)]
-//! Counterexamples to linear properties: the kernel evaluates the formula and the fairness assumptions on
-//! the lasso.
+//! Linear properties. For a counterexample the kernel evaluates the formula and the fairness assumptions on
+//! the lasso, and for a verified one it checks a certificate about all fair runs.
 
 use crate::table::{Path, Table};
 use sr_kernel_word::Op as Row;
@@ -9,8 +9,10 @@ use sr_protocol::{Node, Op, Query, Request};
 /// The protocol's table in the kernel's smaller language. This translation is trusted.
 struct Translation {
     rows: Vec<Row>,
-    /// Which row says what each of the protocol's nodes says.
+    /// Which row says what each of the protocol's nodes says, if it is part of the formula.
     of: Vec<usize>,
+    /// The atoms of the formula by node, and whether each is a step atom.
+    atoms: Vec<Option<bool>>,
 }
 
 impl Translation {
@@ -34,12 +36,34 @@ impl Translation {
         self.row(Row::Or(not, b))
     }
 
-    /// A step atom and a state atom are both columns, by the number of their node. Quantifiers don't occur
-    /// in a linear query, but may in other rows of the table, where any value does.
-    fn new(nodes: &[Node]) -> Translation {
-        let mut t = Translation { rows: Vec::new(), of: Vec::new() };
-        for i in 0..nodes.len() {
+    /// The formula of node `root`. A step atom and a state atom are both columns, by the number of their
+    /// node. Quantifiers don't occur in a linear query.
+    fn new(nodes: &[Node], root: usize) -> Translation {
+        let mut part = vec![false; nodes.len()];
+        part[root] = true;
+        for i in (0..=root).rev() {
+            if part[i] {
+                let arity = nodes[i].op.operands();
+                if arity > 0 {
+                    part[nodes[i].left] = true;
+                }
+                if arity > 1 {
+                    part[nodes[i].right] = true;
+                }
+            }
+        }
+        let mut t = Translation { rows: Vec::new(), of: Vec::new(), atoms: Vec::new() };
+        for i in 0..=root {
             let n = &nodes[i];
+            t.atoms.push(match n.op {
+                Op::State if part[i] => Some(false),
+                Op::Step if part[i] => Some(true),
+                _ => None,
+            });
+            if !part[i] {
+                t.of.push(0);
+                continue;
+            }
             let arity = n.op.operands();
             let a = if arity > 0 { t.of[n.left] } else { 0 };
             let b = if arity > 1 { t.of[n.right] } else { 0 };
@@ -106,7 +130,7 @@ pub fn violated(request: &Request, table: &Table, q: &Query, p: &Path) -> bool {
             return false;
         }
     }
-    let t = Translation::new(&request.nodes);
+    let t = Translation::new(&request.nodes, q.root);
     sr_kernel_word::satisfies(&t.rows, t.of[q.root], &columns, hops.len(), knot) == Some(false)
 }
 
@@ -161,9 +185,23 @@ fn predicate(nodes: &[Node], table: &Table, root: usize) -> Option<Vec<bool>> {
     sets.pop()
 }
 
-/// Checks that every fair run satisfies the query's formula, if it has one of these shapes, where p and q
-/// have no temporal operators: G p, F p, G F p, F G p, G (p -> F q) and "p leads to q".
+/// Checks that every fair run satisfies the query's formula, or `None` if that would take too long.
 pub fn verified(request: &Request, table: &Table, q: &Query) -> Option<bool> {
+    let quick = common(request, table, q);
+    if quick.is_some() {
+        return quick;
+    }
+    let mut classes = Vec::new();
+    for f in &q.fair {
+        classes.push(table.class(f.id, f.strong));
+    }
+    let t = Translation::new(&request.nodes, q.root);
+    table.satisfies(t.rows, t.of[q.root], &t.atoms, classes)
+}
+
+/// The same for these shapes, where p and q have no temporal operators: G p, F p, G F p, F G p,
+/// G (p -> F q) and "p leads to q". They take no product, so a large graph is no problem.
+fn common(request: &Request, table: &Table, q: &Query) -> Option<bool> {
     let nodes = &request.nodes;
     let of = |i: usize| predicate(nodes, table, i);
     let mut classes = Vec::new();

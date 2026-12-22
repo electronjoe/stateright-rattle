@@ -1,6 +1,7 @@
 #![dialect(Rust)]
-use crate::{fair, search};
+use crate::{fair, product, search};
 use sr_kernel_fair::Class;
+use sr_kernel_ltl::Problem;
 use sr_json::Value;
 use sr_protocol::{Request, Row};
 use std::collections::HashMap;
@@ -140,6 +141,50 @@ impl Table {
             }
         }
         false
+    }
+
+    /// By state and slot, whether a state atom or a step atom holds.
+    fn column(&self, atom: usize, step: bool) -> Vec<Vec<bool>> {
+        let mut out = Vec::with_capacity(self.out.len());
+        for s in 0..self.out.len() {
+            let holds = !step && self.holds(s, atom);
+            let mut slots = Vec::with_capacity(self.out[s].len());
+            for slot in 0..self.out[s].len() {
+                slots.push(holds || step && self.taken(s, slot, atom));
+            }
+            out.push(slots);
+        }
+        out
+    }
+
+    /// Whether the kernel confirms that every fair run satisfies row `root` of `rows`, whose atoms are the
+    /// nodes of `atoms`: a step atom for `Some(true)` and a state atom for `Some(false)`. `None` if that
+    /// would take too long.
+    pub fn satisfies(
+        &self,
+        rows: Vec<sr_kernel_word::Op>,
+        root: usize,
+        atoms: &[Option<bool>],
+        classes: Vec<Class>,
+    ) -> Option<bool> {
+        if !self.whole() {
+            return Some(false);
+        }
+        let mut columns = Vec::with_capacity(atoms.len());
+        for i in 0..atoms.len() {
+            columns.push(match atoms[i] {
+                Some(step) => self.column(i, step),
+                None => Vec::new(),
+            });
+        }
+        product::confirm(&Problem {
+            table: rows,
+            root,
+            out: self.out.clone(),
+            roots: self.roots.clone(),
+            atoms: columns,
+            classes,
+        })
     }
 
     pub fn size(&self) -> usize {

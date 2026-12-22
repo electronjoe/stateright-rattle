@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+//! Finds the certificate that every fair run satisfies a formula of linear temporal logic, for
+//! `sr_kernel_ltl::verified`. A node is a state with a guess: a bit for each row whose truth at the next
+//! position matters. As in `search`, mistakes here can't confirm a wrong verdict.
+
+use crate::fair;
+use sr_kernel_ltl::{Certificate, Problem, Round, verified};
+use sr_kernel_word::Op;
+use stateright::temporal::streett::Streett;
+use stateright::temporal::{Limits, Rows};
+
+/// Evaluations of a row that a single pass over the product may take. Beyond it a verdict isn't certified.
+const BUDGET: usize = 50_000_000;
+const MOST_AIMS: usize = 12;
+
+/// Whether the kernel confirms the claim, or `None` if the product is too large to ask. All roots and
+/// targets have to be states.
+pub fn confirm(p: &Problem) -> Option<bool> {
+    let (aims, place) = aims(&p.table);
+    if aims.len() > MOST_AIMS {
+        return None;
+    }
+    let codes = 1usize << aims.len();
+    let mut edges = 0;
+    for row in &p.out {
+        edges += row.len();
+    }
+    let cost = edges.saturating_mul(codes).saturating_mul(p.table.len());
+    if cost > BUDGET || p.out.len().saturating_mul(codes) >= u32::MAX as usize {
+        return None;
+    }
+    let search = Search::new(p, aims, place, codes);
+    let (graph, inside) = search.product();
+    let found = match graph.certificate(&Limits::none()) {
+        Ok(Some(found)) => found,
+        _ => return Some(false),
+    };
+    if cost.saturating_mul(found.rounds.len() + 1) > 4 * BUDGET {
+        return None;
+    }
+    Some(verified(p, &search.certificate(&found, inside)))
+}
+
+/// The rows whose truth at the next position matters, and by row which of them it needs.
+fn aims(table: &[Op]) -> (Vec<usize>, Vec<usize>) {
+    let mut aims: Vec<usize> = Vec::new();
+    let mut place = Vec::with_capacity(table.len());
+    let mut known = vec![usize::MAX; table.len()];
+    for r in 0..table.len() {
+        let aim = match table[r] {
+            Op::Next(f) => f,
+            Op::Until(_, _) | Op::Release(_, _) => r,
+            _ => {
+                place.push(0);
+                continue;
+            }
+        };
+        if known[aim] == usize::MAX {
+            known[aim] = aims.len();
+            aims.push(aim);
+        }
+        place.push(known[aim]);
+    }
+    (aims, place)
+}
+
+struct Search<'a> {
+    p: &'a Problem,
+    aims: Vec<usize>,
+    place: Vec<usize>,
+    codes: usize,
+    /// The untils and releases, which act as weak classes behind the problem's own.
+    waits: Vec<usize>,
+    words: usize,
+}
+
+impl<'a> Search<'a> {
+    fn new(p: &'a Problem, aims: Vec<usize>, place: Vec<usize>, codes: usize) -> Search<'a> {
+        let mut waits = Vec::new();
+        for r in 0..p.table.len() {
+            if matches!(p.table[r], Op::Until(_, _) | Op::Release(_, _)) {
+                waits.push(r);
+            }
+        }
+        let words = (p.classes.len() + waits.len()) / 64 + 1;
+        Search { p, aims, place, codes, waits, words }
+    }
+
+    /// The bit of row `r`'s aim in the code of a guess. The first aim's bit is in front.
+    fn after(&self, r: usize, code: usize) -> bool {
+        code >> (self.aims.len() - 1 - self.place[r]) & 1 == 1
+    }
+
+    /// The truth of all rows when a run leaves `s` by slot `k`.
+    fn values(&self, s: usize, k: usize, code: usize, v: &mut Vec<bool>) {
+        v.clear();
+        for r in 0..self.p.table.len() {
+            let value = match self.p.table[r] {
+                Op::Const(value) => value,
+                Op::Atom(a) => self.p.atoms[a][s][k],
+                Op::Not(f) => !v[f],
+                Op::And(f, g) => v[f] && v[g],
+                Op::Or(f, g) => v[f] || v[g],
+                Op::Next(_) => self.after(r, code),
+                Op::Until(f, g) => v[g] || v[f] && self.after(r, code),
+                Op::Release(f, g) => v[g] && (v[f] || self.after(r, code)),
+            };
+            v.push(value);
+        }
+    }
+
+    /// Appends the classes that an edge takes.
+    fn take(&self, s: usize, k: usize, v: &[bool], bits: &mut Vec<u64>) {
+        let base = bits.len();
+        bits.resize(base + self.words, 0);
+        let own = self.p.classes.len();
+        for j in 0..own + self.waits.len() {
+            let taken = if j < own {
+                fair::takes(&self.p.classes[j], s, k)
+            } else {
+                let r = self.waits[j - own];
+                match self.p.table[r] {
+                    Op::Until(_, g) => !v[r] || v[g],
+                    Op::Release(_, g) => v[r] || !v[g],
+                    _ => true,
+                }
+            };
+            if taken {
+                bits[base + j / 64] |= 1u64 << (j % 64);
+            }
+        }
+    }
+
+    /// The product, and by state and guess the nodes that a run can visit after its first step if it
+    /// violates the formula.
+    fn product(&self) -> (Streett, Vec<Vec<bool>>) {
+        let (p, codes) = (self.p, self.codes);
+        let nodes = p.out.len() * codes;
+        let mut is_root = vec![false; p.out.len()];
+        for &s in &p.roots {
+            is_root[s] = true;
+        }
+        let mut seen = vec![false; nodes];
+        let mut rows = Rows::new();
+        let mut taken = Vec::new();
+        let mut enabled = Vec::with_capacity(nodes * self.words);
+        let mut v = Vec::new();
+        // The edges of one state by the guess at their source.
+        let mut targets: Vec<Vec<u32>> = vec![Vec::new(); codes];
+        let mut marks: Vec<Vec<u64>> = vec![Vec::new(); codes];
+        for s in 0..p.out.len() {
+            for k in 0..p.out[s].len() {
+                for code in 0..codes {
+                    self.values(s, k, code, &mut v);
+                    let mut from = 0;
+                    for &aim in &self.aims {
+                        from = 2 * from + v[aim] as usize;
+                    }
+                    let to = p.out[s][k] * codes + code;
+                    targets[from].push(to as u32);
+                    self.take(s, k, &v, &mut marks[from]);
+                    if is_root[s] && !v[p.root] {
+                        seen[to] = true;
+                    }
+                }
+            }
+            for from in 0..codes {
+                rows.target.extend_from_slice(&targets[from]);
+                rows.close();
+                taken.extend_from_slice(&marks[from]);
+                targets[from].clear();
+                marks[from].clear();
+                self.enable(s, &mut enabled);
+            }
+        }
+        let mut roots = Vec::new();
+        for node in 0..nodes {
+            if seen[node] {
+                roots.push(node as u32);
+            }
+        }
+        let mut todo = roots.clone();
+        while let Some(node) = todo.pop() {
+            for &to in rows.row(node as usize) {
+                if !seen[to as usize] {
+                    seen[to as usize] = true;
+                    todo.push(to);
+                }
+            }
+        }
+        let mut hidden = Vec::with_capacity(nodes);
+        for &yes in &seen {
+            hidden.push(!yes);
+        }
+        let mut strong = Vec::new();
+        for c in &p.classes {
+            strong.push(c.strong);
+        }
+        strong.resize(p.classes.len() + self.waits.len(), false);
+        let graph = Streett { roots, rows, strong, words: self.words, enabled, taken, hidden };
+        (graph, by_state(&seen, codes))
+    }
+
+    /// Appends the classes that are enabled in a state.
+    fn enable(&self, s: usize, bits: &mut Vec<u64>) {
+        let base = bits.len();
+        bits.resize(base + self.words, 0);
+        let own = self.p.classes.len();
+        for j in 0..own + self.waits.len() {
+            if j >= own || self.p.classes[j].enabled[s] {
+                bits[base + j / 64] |= 1u64 << (j % 64);
+            }
+        }
+    }
+
+    fn certificate(self, found: &stateright::temporal::streett::Certificate, inside: Vec<Vec<bool>>) -> Certificate {
+        let nodes = self.p.out.len() * self.codes;
+        let mut all = Vec::with_capacity(nodes);
+        for node in 0..nodes {
+            all.push(node);
+        }
+        let own = self.p.classes.len();
+        let mut rounds = Vec::new();
+        for mut level in fair::convert(found, &all, nodes) {
+            for i in 0..level.blames.len() {
+                let j = level.blames[i];
+                if j >= own && j != usize::MAX {
+                    level.blames[i] = own + self.waits[j - own];
+                }
+            }
+            let component = by_state(&level.component, self.codes);
+            let mut blames = Vec::new();
+            blames.append(&mut level.blames);
+            rounds.push(Round { component, blames });
+        }
+        let mut starts = vec![false; self.p.out.len()];
+        for &s in &self.p.roots {
+            starts[s] = true;
+        }
+        Certificate { aims: self.aims, place: self.place, starts, inside, rounds }
+    }
+}
+
+fn by_state<T: Copy>(nodes: &[T], codes: usize) -> Vec<Vec<T>> {
+    let mut rows = Vec::with_capacity(nodes.len() / codes);
+    let mut at = 0;
+    while at < nodes.len() {
+        rows.push(nodes[at..at + codes].to_vec());
+        at += codes;
+    }
+    rows
+}

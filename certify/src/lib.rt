@@ -7,6 +7,7 @@
 
 mod fair;
 mod linear;
+mod product;
 mod search;
 mod table;
 
