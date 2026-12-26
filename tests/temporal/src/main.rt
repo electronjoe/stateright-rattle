@@ -5,6 +5,7 @@ mod branching;
 mod certificates;
 mod components;
 mod dense;
+mod disk;
 mod graphs;
 mod inclusion;
 mod linear;
@@ -45,6 +46,7 @@ fn main() {
     certificates::damaged();
     progress::leads_to_agrees_with_ltl();
     dense::dense_paths();
+    disk::run();
     branching::losing_recovery_is_a_replayable_prefix();
     branching::possible_recovery_does_not_imply_progress();
     branching::parallel_edges_completion_and_multiple_roots();

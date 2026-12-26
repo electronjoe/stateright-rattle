@@ -1,0 +1,251 @@
+#![dialect(Rust)]
+//! File primitives, recoverable append log and external hash index.
+
+use super::{Limits, Reason};
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+pub(super) const NONE: usize = usize::MAX;
+
+pub(super) fn invalid() -> Reason {
+    Reason::Invalid("checkpoint is damaged or differs from the model, mode, revision or codec".to_string())
+}
+
+pub(super) fn storage(error: io::Error) -> Reason {
+    Reason::Storage(error.to_string())
+}
+
+/// The work files have no directory entry after opening. No stale marks can
+/// survive a cancellation or get reused by a later query.
+pub(super) fn temporary() -> Result<File, Reason> {
+    let dir = std::env::temp_dir();
+    for n in 0..128 {
+        let name = dir.join(format!("sr-rattle-{}-{}.tmp", std::process::id(), n));
+        match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name) {
+            Ok(file) => {
+                fs::remove_file(&name).map_err(storage)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(storage(e)),
+        }
+    }
+    Err(Reason::Storage("cannot create work file".to_string()))
+}
+
+pub(super) fn open(path: &str) -> Result<File, Reason> {
+    if path == ":memory:" {
+        return temporary();
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600).open(path).map_err(storage)?;
+    file.try_lock().map_err(|e| Reason::Storage(e.to_string()))?;
+    if !file.metadata().map_err(storage)?.is_file() {
+        return Err(Reason::Storage("expected a regular file".to_string()));
+    }
+    Ok(file)
+}
+
+pub(super) fn plus(a: usize, b: usize) -> Result<usize, Reason> {
+    a.checked_add(b).ok_or(Reason::Memory)
+}
+
+pub(super) fn times(a: usize, b: usize) -> Result<usize, Reason> {
+    a.checked_mul(b).ok_or(Reason::Memory)
+}
+
+pub(super) fn read(file: &File, offset: usize, count: usize) -> Result<Vec<u8>, Reason> {
+    let mut data = vec![0u8; count];
+    file.read_exact_at(&mut data, offset as u64).map_err(storage)?;
+    Ok(data)
+}
+
+pub(super) fn bytes(words: &[usize]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn words<const N: usize>(file: &File, offset: usize) -> Result<[usize; N], Reason> {
+    let mut buf = [0u8; 128];
+    let size = times(N, 8)?;
+    if size > buf.len() {
+        return Err(Reason::Internal("record too large".to_string()));
+    }
+    file.read_exact_at(&mut buf[..size], offset as u64).map_err(storage)?;
+    let mut row = [0usize; N];
+    for i in 0..N {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&buf[8 * i..8 * i + 8]);
+        row[i] = usize::from_le_bytes(raw);
+    }
+    Ok(row)
+}
+
+/// Dense records of N words. Only the kernel page cache need grow with N * rows.
+pub(super) struct Table<const N: usize>(File);
+
+impl<const N: usize> Table<N> {
+    pub fn new(len: usize) -> Result<Self, Reason> {
+        let file = temporary()?;
+        file.set_len(times(len, N * 8)? as u64).map_err(storage)?;
+        Ok(Table(file))
+    }
+
+    pub fn get(&self, row: usize) -> Result<[usize; N], Reason> {
+        words(&self.0, times(row, N * 8)?)
+    }
+
+    pub fn put(&self, row: usize, data: [usize; N]) -> Result<(), Reason> {
+        self.0.write_all_at(&bytes(&data), times(row, N * 8)? as u64).map_err(storage)
+    }
+}
+
+pub(super) fn hash<T: Hash>(value: &T) -> usize {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish() as usize
+}
+
+/// Linear probing with an explicit equality test on every candidate. The hash
+/// itself never decides whether two states (or product vertices) are equal.
+pub(super) struct Index {
+    buckets: Table<2>,
+    size: usize,
+}
+
+impl Index {
+    pub fn new() -> Result<Self, Reason> {
+        Ok(Index { buckets: Table::new(64)?, size: 64 })
+    }
+
+    pub fn lookup(
+        &self,
+        h: usize,
+        limits: &Limits,
+        equal: impl Fn(usize) -> Result<bool, Reason>,
+    ) -> Result<Option<usize>, Reason> {
+        let mut slot = h % self.size;
+        loop {
+            limits.poll()?;
+            let [key, id] = self.buckets.get(slot)?;
+            if id == 0 {
+                return Ok(None);
+            }
+            if key == h && equal(id - 1)? {
+                return Ok(Some(id - 1));
+            }
+            slot = (slot + 1) % self.size;
+        }
+    }
+
+    fn place(&self, h: usize, value: usize, limits: &Limits) -> Result<(), Reason> {
+        let mut slot = h % self.size;
+        loop {
+            limits.poll()?;
+            if self.buckets.get(slot)?[1] == 0 {
+                return self.buckets.put(slot, [h, value]);
+            }
+            slot = (slot + 1) % self.size;
+        }
+    }
+
+    pub fn insert(&mut self, h: usize, id: usize, limits: &Limits) -> Result<(), Reason> {
+        if id >= self.size / 2 {
+            let size = times(self.size, 2)?;
+            let grown = Index { buckets: Table::new(size)?, size };
+            for i in 0..self.size {
+                limits.poll()?;
+                let [key, value] = self.buckets.get(i)?;
+                if value != 0 {
+                    grown.place(key, value, limits)?;
+                }
+            }
+            *self = grown;
+        }
+        self.place(h, id + 1, limits)
+    }
+}
+
+// Two independent commit slots. Write and sync the data before publishing a
+// new slot. A torn slot leaves the preceding one. Failed attempts may leave a
+// tail after the last committed byte, which is overwritten only after audit.
+const PAGE: usize = 4096;
+const BODY: usize = 2 * PAGE;
+const MAGIC: usize = 0x3152_5354_4449_534b;
+
+pub(super) struct Journal {
+    pub file: File,
+    pub pos: usize,
+    pub head: usize,
+    pub serial: usize,
+    end: usize,
+    restoring: bool,
+}
+
+fn checksum(serial: usize, head: usize, end: usize) -> usize {
+    MAGIC ^ serial.rotate_left(13) ^ head.rotate_left(37) ^ end
+}
+
+impl Journal {
+    pub fn new(file: File) -> Result<Self, Reason> {
+        let len = file.metadata().map_err(storage)?.len() as usize;
+        let mut j = Journal { file, pos: BODY, head: 0, serial: 0, end: BODY, restoring: len != 0 };
+        if len != 0 {
+            if len < BODY {
+                return Err(invalid());
+            }
+            for slot in 0..2 {
+                let [magic, serial, head, end, sum] = words::<5>(&j.file, slot * PAGE)?;
+                if magic == MAGIC && serial > j.serial && checksum(serial, head, end) == sum {
+                    j.serial = serial;
+                    j.head = head;
+                    j.end = end;
+                }
+            }
+            if j.serial == 0 || j.end > len || j.end <= BODY {
+                return Err(invalid());
+            }
+        }
+        Ok(j)
+    }
+
+    /// During recovery all lengths come from the model, never from the file.
+    /// Every committed record must agree byte-for-byte before writing resumes.
+    pub fn emit(&mut self, data: &[u8]) -> Result<(), Reason> {
+        let next = plus(self.pos, data.len())?;
+        if self.restoring {
+            if next > self.end || read(&self.file, self.pos, data.len())?.as_slice() != data {
+                return Err(invalid());
+            }
+        } else {
+            self.file.write_all_at(data, self.pos as u64).map_err(storage)?;
+        }
+        self.pos = next;
+        Ok(())
+    }
+
+    pub fn finish_restore(&mut self) -> Result<(), Reason> {
+        if self.pos != self.end {
+            return Err(invalid());
+        }
+        self.restoring = false;
+        Ok(())
+    }
+
+    pub fn save(&mut self, head: usize) -> Result<(), Reason> {
+        let serial = plus(self.serial, 1)?;
+        self.file.set_len(self.pos as u64).map_err(storage)?;
+        self.file.sync_data().map_err(storage)?;
+        let slot = bytes(&[MAGIC, serial, head, self.pos, checksum(serial, head, self.pos)]);
+        self.file.write_all_at(&slot, ((serial % 2) * PAGE) as u64).map_err(storage)?;
+        self.file.sync_all().map_err(storage)?;
+        self.serial = serial;
+        self.head = head;
+        Ok(())
+    }
+}

@@ -1,0 +1,520 @@
+#![dialect(Rust)]
+//! The external Büchi product and iterative Streett search of Stateright-TL,
+//! temporal/disk/omega.rs. Fixed records and linked arcs replace SQL indexes.
+
+use super::storage::{Index, NONE, Table, bytes, hash, invalid, plus, read, storage, temporary};
+use super::{DiskGraph, DiskState};
+use crate::Model;
+use crate::temporal::product::Tableau;
+use crate::temporal::rows::{put, words_for};
+use crate::temporal::{Edge, Fairness, Formula, Graph, Hop, Limits, Reason, Trace, Verdict, over};
+use std::collections::HashMap;
+use std::fs::File;
+use std::hash::Hash;
+use std::os::unix::fs::FileExt;
+
+/// One temporary graph per search. Obligations, enabledness and acceptance
+/// vectors have variable width and live in a common append-only byte file.
+struct Product<'a> {
+    limits: &'a Limits,
+    nodes: usize,
+    edges: usize,
+    data: File,
+    end: usize,
+    // base, key offset, key size, parent, parent slot, enabled, first out, first in
+    vertices: Table<8>,
+    // source, target, slot, taken, next out, next in
+    arcs: Table<6>,
+}
+
+impl<'a> Product<'a> {
+    fn new(limits: &'a Limits) -> Result<Self, Reason> {
+        Ok(Product {
+            limits, nodes: 0, edges: 0, data: temporary()?, end: 0,
+            vertices: Table::new(0)?, arcs: Table::new(0)?,
+        })
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<usize, Reason> {
+        let offset = self.end;
+        self.end = plus(self.end, data.len())?;
+        self.data.write_all_at(data, offset as u64).map_err(storage)?;
+        Ok(offset)
+    }
+
+    fn intern(&mut self, ids: &mut Index, base: usize, key: &[usize], parent: Hop) -> Result<usize, Reason> {
+        let h = hash(&(base, key));
+        let data = bytes(key);
+        if let Some(id) = ids.lookup(h, self.limits, |id| {
+            let v = self.vertices.get(id)?;
+            Ok(v[0] == base && v[2] == data.len() && read(&self.data, v[1], v[2])? == data)
+        })? {
+            return Ok(id);
+        }
+        let id = self.nodes;
+        if over(self.limits.product_nodes, id) {
+            return Err(Reason::Product);
+        }
+        let at = self.append(&data)?;
+        self.vertices.put(id, [base, at, data.len(), parent.0, parent.1, NONE, NONE, NONE])?;
+        ids.insert(h, id, self.limits)?;
+        self.nodes += 1;
+        Ok(id)
+    }
+
+    fn obligations(&self, id: usize) -> Result<(usize, Vec<usize>), Reason> {
+        let v = self.vertices.get(id)?;
+        let data = read(&self.data, v[1], v[2])?;
+        let mut key = Vec::new();
+        for i in 0..data.len() / 8 {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&data[8 * i..8 * i + 8]);
+            key.push(usize::from_le_bytes(raw));
+        }
+        Ok((v[0], key))
+    }
+
+    fn edge(&mut self, src: usize, dst: usize, slot: usize, taken: &[u8]) -> Result<(), Reason> {
+        if over(self.limits.product_edges, self.edges) {
+            return Err(Reason::Product);
+        }
+        let at = self.append(taken)?;
+        let mut from = self.vertices.get(src)?;
+        let next_out = from[6];
+        from[6] = self.edges;
+        self.vertices.put(src, from)?;
+        // Read the target *after* updating the source for a self-loop.
+        let mut to = self.vertices.get(dst)?;
+        self.arcs.put(self.edges, [src, dst, slot, at, next_out, to[7]])?;
+        to[7] = self.edges;
+        self.vertices.put(dst, to)?;
+        self.edges += 1;
+        Ok(())
+    }
+}
+
+impl<'a, M: Model> DiskGraph<'a, M>
+where
+    M::State: DiskState + Hash + Eq,
+    M::Action: Clone,
+{
+    /// Fair LTL over a persistent graph. Both the feasibility test and the
+    /// negated formula product have independent node and edge budgets.
+    pub fn check(
+        &self,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Verdict {
+        let run = || -> Result<Verdict, Reason> {
+            self.limits.poll()?;
+            if !fs.is_empty() && self.accepting(&Formula::constant(false), fs)?.is_none() {
+                return Err(Reason::NoFairBehavior);
+            }
+            let trace = self.accepting(p, fs)?;
+            self.limits.poll()?;
+            match trace {
+                Some(t) => Ok(Verdict::Violated(t)),
+                None => Ok(Verdict::Verified),
+            }
+        };
+        match run() {
+            Ok(v) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn successors(&self, id: usize, state: &M::State) -> Result<Vec<Edge<M::Action>>, Reason> {
+        let mut actions = Vec::new();
+        self.model.actions(state, &mut actions);
+        let mut edges = Vec::new();
+        for slot in 0..self.states.get(id)?[6] {
+            self.limits.poll()?;
+            let (to, index) = self.edge_at((id, slot))?;
+            let action = match index {
+                Some(i) => Some(actions.get(i).ok_or_else(invalid)?.clone()),
+                None => None,
+            };
+            edges.push(Edge { to, index, action });
+        }
+        if edges.is_empty() {
+            return Err(invalid());
+        }
+        Ok(edges)
+    }
+
+    fn accepting(
+        &self,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Option<Trace>, Reason> {
+        let tableau = Tableau::negated(p)?;
+        let mut strong = Vec::new();
+        for f in fs {
+            strong.push(f.strong);
+        }
+        strong.resize(plus(fs.len(), tableau.untils)?, false);
+        let mut product = Product::new(&self.limits)?;
+        let mut ids = Index::new()?;
+        for base in 0..self.roots {
+            product.intern(&mut ids, base, &[tableau.root], (NONE, NONE))?;
+        }
+        let mut i = 0;
+        while i < product.nodes {
+            self.limits.poll()?;
+            let (base, obligations) = product.obligations(i)?;
+            let source = self.state(base)?;
+            let mut enabled = vec![0u8; strong.len()];
+            // Every until acceptance class is permanently enabled.
+            for j in fs.len()..strong.len() {
+                enabled[j] = 1;
+            }
+            for (k, e) in self.successors(base, &source)?.into_iter().enumerate() {
+                self.limits.poll()?;
+                let target = self.state(e.to)?;
+                let mut taken = vec![0u8; strong.len()];
+                // Include *all* real outgoing transitions in derived enabling,
+                // even when no tableau branch accepts their letter.
+                if let Some(a) = &e.action {
+                    for j in 0..fs.len() {
+                        if (fs[j].taken)(&source, a, &target) {
+                            taken[j] = 1;
+                            enabled[j] = 1;
+                        }
+                    }
+                }
+                let mut letter = vec![0u64; words_for(tableau.atoms.len())];
+                for j in 0..tableau.atoms.len() {
+                    put(&mut letter, j, tableau.atoms[j](&source, e.action.as_ref(), &target));
+                }
+                tableau.expand(&obligations, &letter, &self.limits, |next, met| {
+                    let to = product.intern(&mut ids, e.to, &next, (i, k))?;
+                    for j in 0..met.len() {
+                        taken[fs.len() + j] = if met[j] { 1 } else { 0 };
+                    }
+                    product.edge(i, to, k, &taken)
+                })?;
+            }
+            for j in 0..fs.len() {
+                if let Some(pred) = &fs[j].enabled {
+                    enabled[j] = if pred(&source) { 1 } else { 0 };
+                }
+            }
+            let mut vertex = product.vertices.get(i)?;
+            vertex[5] = product.append(&enabled)?;
+            product.vertices.put(i, vertex)?;
+            i += 1;
+        }
+        drop(ids);
+        let trace = Search::new(&product)?.find(&strong)?;
+        if let Some(t) = &trace {
+            if !self.validate(t, p, fs)? {
+                return Err(Reason::Internal("disk counterexample failed validation".to_string()));
+            }
+        }
+        Ok(trace)
+    }
+
+    /// Independently check only the witness and its immediate neighbors. Keep
+    /// full outgoing rows at all visited states for the fairness calculation.
+    fn validate(
+        &self,
+        trace: &Trace,
+        p: &Formula<M::State, M::Action>,
+        fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<bool, Reason> {
+        if !self.replay(trace)? || trace.cycle.is_empty() {
+            return Ok(false);
+        }
+        let mut ids = HashMap::new();
+        let mut states = Vec::new();
+        let mut out = Vec::new();
+        let mut local = trace.clone();
+        let mut intern = |id: usize| -> Result<usize, Reason> {
+            if let Some(&known) = ids.get(&id) {
+                return Ok(known);
+            }
+            let i = states.len();
+            states.push(self.state(id)?);
+            ids.insert(id, i);
+            Ok(i)
+        };
+        local.start = intern(trace.start)?;
+        for part in [&mut local.prefix, &mut local.cycle] {
+            for hop in part {
+                self.limits.poll()?;
+                let id = hop.0;
+                hop.0 = intern(id)?;
+                while out.len() <= hop.0 {
+                    out.push(Vec::new());
+                }
+                if out[hop.0].is_empty() {
+                    let mut row = self.successors(id, &self.state(id)?)?;
+                    for edge in &mut row {
+                        edge.to = intern(edge.to)?;
+                    }
+                    out[hop.0] = row;
+                }
+            }
+        }
+        while out.len() < states.len() {
+            out.push(Vec::new());
+        }
+        let graph = Graph {
+            model: self.model, mode: self.mode, roots: vec![local.start], states, out,
+            parent: Vec::new(), stats: self.stats, limits: self.limits.clone(),
+        };
+        Ok(graph.fair(&local, fs) && graph.holds(&local, p) == Some(false))
+    }
+}
+
+/// Kosaraju passes, Streett elimination and witness routing share these
+/// file-backed DFS continuations. Only one set of acceptance goals is resident.
+struct Search<'a> {
+    g: &'a Product<'a>,
+    // removed, seen epoch, component, DFS parent, incoming slot, cursor, next member
+    marks: Table<7>,
+    finish: Table<1>,
+    clock: usize,
+    epoch: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Pass {
+    Forward,
+    Reverse(usize),
+    Route(usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct Goal {
+    from: usize,
+    to: usize,
+    hop: Hop,
+}
+
+impl<'a> Search<'a> {
+    fn new(g: &'a Product<'a>) -> Result<Self, Reason> {
+        Ok(Search { g, marks: Table::new(g.nodes)?, finish: Table::new(g.nodes)?, clock: 0, epoch: 0 })
+    }
+
+    fn enter(&self, id: usize, via: Hop, pass: Pass, head: &mut usize) -> Result<(), Reason> {
+        let mut mark = self.marks.get(id)?;
+        mark[1] = self.epoch;
+        mark[3] = via.0;
+        mark[4] = via.1;
+        let v = self.g.vertices.get(id)?;
+        mark[5] = v[6];
+        match pass {
+            Pass::Forward => mark[2] = NONE,
+            Pass::Reverse(c) => {
+                mark[2] = c;
+                mark[5] = v[7];
+                mark[6] = *head;
+                *head = id;
+            }
+            Pass::Route(_, _) => {}
+        }
+        self.marks.put(id, mark)
+    }
+
+    /// Forward search writes postorder, reverse search links a component's
+    /// members, and route search leaves a parent path to a required goal.
+    fn dfs(&mut self, root: usize, pass: Pass) -> Result<usize, Reason> {
+        let mut head = NONE;
+        self.enter(root, (NONE, NONE), pass, &mut head)?;
+        let mut id = root;
+        while id != NONE {
+            self.g.limits.poll()?;
+            if let Pass::Route(_, goal) = pass {
+                if id == goal {
+                    return Ok(head);
+                }
+            }
+            let mut mark = self.marks.get(id)?;
+            if mark[5] == NONE {
+                if matches!(pass, Pass::Forward) {
+                    self.finish.put(self.clock, [id])?;
+                    self.clock += 1;
+                }
+                id = mark[3];
+                continue;
+            }
+            let a = self.g.arcs.get(mark[5])?;
+            let (to, cursor) = if matches!(pass, Pass::Reverse(_)) { (a[0], a[5]) } else { (a[1], a[4]) };
+            mark[5] = cursor;
+            self.marks.put(id, mark)?;
+            let other = self.marks.get(to)?;
+            if other[0] != 0 || other[1] == self.epoch {
+                continue;
+            }
+            if let Pass::Route(c, _) = pass {
+                if other[2] != c {
+                    continue;
+                }
+            }
+            self.enter(to, (id, a[2]), pass, &mut head)?;
+            id = to;
+        }
+        if matches!(pass, Pass::Route(_, _)) {
+            return Err(Reason::Internal("disconnected disk component".to_string()));
+        }
+        Ok(head)
+    }
+
+    fn find(&mut self, strong: &[bool]) -> Result<Option<Trace>, Reason> {
+        loop {
+            self.clock = 0;
+            self.epoch = plus(self.epoch, 1)?;
+            for id in 0..self.g.nodes {
+                self.g.limits.poll()?;
+                let mark = self.marks.get(id)?;
+                if mark[0] == 0 && mark[1] != self.epoch {
+                    self.dfs(id, Pass::Forward)?;
+                }
+            }
+            self.epoch = plus(self.epoch, 1)?;
+            let mut retry = false;
+            while self.clock > 0 {
+                self.g.limits.poll()?;
+                self.clock -= 1;
+                let id = self.finish.get(self.clock)?[0];
+                if self.marks.get(id)?[1] == self.epoch {
+                    continue;
+                }
+                let head = self.dfs(id, Pass::Reverse(id))?;
+                let mut taken = vec![None; strong.len()];
+                let mut disabled = vec![None; strong.len()];
+                let mut enabled = vec![false; strong.len()];
+                let mut first = None;
+                let mut v = head;
+                while v != NONE {
+                    self.g.limits.poll()?;
+                    let node = self.g.vertices.get(v)?;
+                    let on = read(&self.g.data, node[5], strong.len())?;
+                    let mut cursor = node[6];
+                    while cursor != NONE {
+                        self.g.limits.poll()?;
+                        let a = self.g.arcs.get(cursor)?;
+                        cursor = a[4];
+                        if self.marks.get(a[1])?[2] != id {
+                            continue;
+                        }
+                        let goal = Goal { from: v, to: a[1], hop: (node[0], a[2]) };
+                        first = Some(goal);
+                        let hit = read(&self.g.data, a[3], strong.len())?;
+                        for j in 0..strong.len() {
+                            if hit[j] != 0 {
+                                taken[j] = Some(goal);
+                            }
+                            if on[j] == 0 {
+                                disabled[j] = Some(goal);
+                            } else {
+                                enabled[j] = true;
+                            }
+                        }
+                    }
+                    v = self.marks.get(v)?[6];
+                }
+                let Some(edge) = first else {
+                    self.remove(head, None)?;
+                    continue;
+                };
+                let mut goals = vec![edge];
+                let mut reject = false;
+                let mut prune = None;
+                for j in 0..strong.len() {
+                    if let Some(goal) = taken[j] {
+                        goals.push(goal);
+                    } else if strong[j] {
+                        if enabled[j] {
+                            prune = Some(j);
+                        }
+                    } else if let Some(goal) = disabled[j] {
+                        goals.push(goal);
+                    } else {
+                        reject = true;
+                        break;
+                    }
+                }
+                if reject {
+                    self.remove(head, None)?;
+                } else if prune.is_some() {
+                    // Any accepting suffix must eventually avoid the sources
+                    // enabling a strong class that the component never takes.
+                    self.remove(head, prune)?;
+                    retry = true;
+                } else {
+                    return Ok(Some(self.witness(id, &goals)?));
+                }
+            }
+            if !retry {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn remove(&self, head: usize, class: Option<usize>) -> Result<(), Reason> {
+        let mut id = head;
+        let mut removed = false;
+        while id != NONE {
+            self.g.limits.poll()?;
+            let mut mark = self.marks.get(id)?;
+            let discard = match class {
+                None => true,
+                Some(j) => read(&self.g.data, plus(self.g.vertices.get(id)?[5], j)?, 1)?[0] != 0,
+            };
+            if discard {
+                mark[0] = 1;
+                mark[2] = NONE;
+                self.marks.put(id, mark)?;
+                removed = true;
+            }
+            id = mark[6];
+        }
+        if !removed {
+            return Err(Reason::Internal("empty Streett elimination".to_string()));
+        }
+        Ok(())
+    }
+
+    fn path(&self, end: usize, tree: bool) -> Result<(usize, Vec<Hop>), Reason> {
+        let mut id = end;
+        let mut steps = Vec::new();
+        loop {
+            self.g.limits.poll()?;
+            let vertex = self.g.vertices.get(id)?;
+            let (parent, slot) = if tree {
+                (vertex[3], vertex[4])
+            } else {
+                let mark = self.marks.get(id)?;
+                (mark[3], mark[4])
+            };
+            if parent == NONE {
+                steps.reverse();
+                return Ok((vertex[0], steps));
+            }
+            steps.push((self.g.vertices.get(parent)?[0], slot));
+            id = parent;
+        }
+    }
+
+    fn witness(&mut self, component: usize, goals: &[Goal]) -> Result<Trace, Reason> {
+        let entry = goals[0].from;
+        let (start, prefix) = self.path(entry, true)?;
+        let mut cycle = Vec::new();
+        let mut current = entry;
+        for i in 0..=goals.len() {
+            let to = if i == goals.len() { entry } else { goals[i].from };
+            if current != to {
+                self.epoch = plus(self.epoch, 1)?;
+                self.dfs(current, Pass::Route(component, to))?;
+                cycle.extend(self.path(to, false)?.1);
+            }
+            if i < goals.len() {
+                cycle.push(goals[i].hop);
+                current = goals[i].to;
+            }
+        }
+        Ok(Trace { start, prefix, cycle })
+    }
+}

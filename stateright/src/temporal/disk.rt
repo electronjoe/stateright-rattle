@@ -1,0 +1,443 @@
+#![dialect(Rust)]
+//! External-memory BFS, replay and temporal queries. Based on Stateright-TL's
+//! temporal/disk.rs. The log and temporary indexes use Rattle's standard library.
+mod storage;
+mod omega;
+
+use super::{Hop, Limits, Mode, Reason, Stats, Trace, Verdict, over};
+use crate::Model;
+use std::fs::File;
+use std::hash::Hash;
+use storage::{Index, Journal, NONE, Table, bytes, hash, invalid, open, plus, read, storage, times, words};
+
+/// A lossless, deterministic codec for a state. Return None on malformed bytes.
+/// Change the checkpoint revision on any change to the codec or model.
+pub trait DiskState: Sized {
+    fn encode(&self) -> Vec<u8>;
+    fn decode(data: &[u8]) -> Option<Self>;
+}
+
+macro_rules! integer {
+    ($t:ty, $n:literal) => {
+        impl DiskState for $t {
+            fn encode(&self) -> Vec<u8> {
+                self.to_le_bytes().to_vec()
+            }
+            fn decode(data: &[u8]) -> Option<Self> {
+                if data.len() != $n {
+                    return None;
+                }
+                Some(<$t>::from_le_bytes(*data.first_chunk::<$n>()?))
+            }
+        }
+    };
+}
+
+integer!(u8, 1);
+integer!(u16, 2);
+integer!(u32, 4);
+integer!(u64, 8);
+integer!(usize, 8);
+integer!(i8, 1);
+integer!(i16, 2);
+integer!(i32, 4);
+integer!(i64, 8);
+integer!(isize, 8);
+
+impl DiskState for bool {
+    fn encode(&self) -> Vec<u8> {
+        vec![if *self { 1 } else { 0 }]
+    }
+
+    fn decode(data: &[u8]) -> Option<bool> {
+        match data {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl DiskState for Vec<u8> {
+    fn encode(&self) -> Vec<u8> {
+        self.clone()
+    }
+
+    fn decode(data: &[u8]) -> Option<Self> {
+        Some(data.to_vec())
+    }
+}
+
+impl DiskState for String {
+    fn encode(&self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
+
+    fn decode(data: &[u8]) -> Option<Self> {
+        String::from_utf8(data.to_vec()).ok()
+    }
+}
+
+/// A complete, exclusively locked graph. A checkpoint contains an ordered
+/// sequence of state records and edge rows. A separate, disposable disk index
+/// gives constant-size metadata for random access. No state payloads, BFS
+/// queue, visited table or edge lists are retained on the heap between rows.
+pub struct DiskGraph<'a, M: Model> {
+    model: &'a M,
+    mode: Mode,
+    limits: Limits,
+    revision: String,
+    log: Journal,
+    // state offset, length, depth, parent, parent slot, edge offset, edge count
+    states: Table<7>,
+    roots: usize,
+    stats: Stats,
+}
+
+impl<'a, M: Model> DiskGraph<'a, M>
+where
+    M::State: DiskState + Eq + Hash,
+    M::Action: Clone,
+{
+    /// Resume a private local file or start a new one. Use ":memory:" for an
+    /// ephemeral file. A batch is a positive number of whole BFS rows.
+    pub fn explore(
+        model: &'a M,
+        mode: Mode,
+        limits: Limits,
+        path: &str,
+        revision: &str,
+        batch: usize,
+    ) -> Result<Self, Reason> {
+        limits.poll()?;
+        if revision.is_empty() || batch == 0 {
+            return Err(Reason::Invalid("require a revision and positive batch".to_string()));
+        }
+        Self::build(model, mode, limits, open(path)?, revision, batch, false)
+    }
+
+    fn build(
+        model: &'a M,
+        mode: Mode,
+        limits: Limits,
+        file: File,
+        revision: &str,
+        batch: usize,
+        audit: bool,
+    ) -> Result<Self, Reason> {
+        let log = Journal::new(file)?;
+        let fresh = log.serial == 0;
+        if audit && fresh {
+            return Err(invalid());
+        }
+        let mut graph = DiskGraph {
+            model, mode, limits, revision: revision.to_string(), log,
+            states: Table::new(0)?, roots: 0,
+            stats: Stats { states: 0, edges: 0, depth: 0, logical_bytes: 0 },
+        };
+        if let Err(reason) = graph.expand(batch, audit) {
+            // Before the first successful commit there is no prefix to resume.
+            if fresh && graph.log.serial == 0 {
+                graph.log.file.set_len(0).map_err(storage)?;
+            }
+            return Err(reason);
+        }
+        Ok(graph)
+    }
+
+    fn expand(&mut self, batch: usize, audit: bool) -> Result<(), Reason> {
+        let mut ids = Index::new()?;
+        self.limits.poll()?;
+        self.log.emit(&bytes(&[if self.mode == Mode::Tlc { 1 } else { 0 }, self.revision.len()]))?;
+        self.log.emit(self.revision.as_bytes())?;
+        for state in self.model.init_states() {
+            self.intern(&mut ids, state, 0, (NONE, NONE))?;
+        }
+        self.roots = self.stats.states;
+        if self.roots == 0 {
+            return Err(Reason::Invalid("empty initial set".to_string()));
+        }
+        self.log.emit(&bytes(&[self.roots]))?;
+        if self.log.serial == 0 {
+            self.log.save(0)?;
+        } else {
+            // Re-enumerate all committed rows while rebuilding both disk
+            // indexes. No write is possible until the audit passes in full.
+            for i in 0..self.log.head {
+                if i >= self.stats.states {
+                    return Err(invalid());
+                }
+                self.row(&mut ids, i)?;
+            }
+            self.log.finish_restore()?;
+        }
+        let mut head = self.log.head;
+        if audit && head != self.stats.states {
+            return Err(invalid());
+        }
+        while head < self.stats.states {
+            self.row(&mut ids, head)?;
+            head += 1;
+            if head % batch == 0 || head == self.stats.states {
+                self.log.save(head)?;
+            }
+        }
+        self.limits.poll()
+    }
+
+    fn charge(&mut self, amount: usize) -> Result<(), Reason> {
+        let total = plus(self.stats.logical_bytes, amount)?;
+        if self.limits.bytes.is_some_and(|n| total > n) {
+            return Err(Reason::Memory);
+        }
+        self.stats.logical_bytes = total;
+        self.limits.poll()
+    }
+
+    fn intern(
+        &mut self,
+        ids: &mut Index,
+        state: M::State,
+        depth: usize,
+        parent: Hop,
+    ) -> Result<usize, Reason> {
+        if !self.model.within_boundary(&state) {
+            return Err(Reason::Boundary);
+        }
+        let h = hash(&state);
+        if let Some(id) = ids.lookup(h, &self.limits, |i| Ok(self.state(i)? == state))? {
+            return Ok(id);
+        }
+        let id = self.stats.states;
+        if over(self.limits.states, id) {
+            return Err(Reason::States);
+        }
+        if self.limits.depth.is_some_and(|limit| depth > limit) {
+            return Err(Reason::Depth);
+        }
+        let data = state.encode();
+        if M::State::decode(&data).as_ref() != Some(&state) {
+            return Err(Reason::Invalid("lossy state codec".to_string()));
+        }
+        self.charge(plus(data.len(), 40)?)?;
+        self.log.emit(&bytes(&[id, data.len(), depth, parent.0, parent.1]))?;
+        self.states.put(id, [self.log.pos, data.len(), depth, parent.0, parent.1, 0, 0])?;
+        self.log.emit(&data)?;
+        ids.insert(h, id, &self.limits)?;
+        self.stats.states += 1;
+        self.stats.depth = self.stats.depth.max(depth);
+        Ok(id)
+    }
+
+    fn edge(&mut self, row: &mut Vec<usize>, to: usize, index: usize) -> Result<(), Reason> {
+        if over(self.limits.edges, self.stats.edges) {
+            return Err(Reason::Edges);
+        }
+        self.charge(32)?;
+        row.push(to);
+        row.push(index);
+        self.stats.edges += 1;
+        Ok(())
+    }
+
+    fn row(&mut self, ids: &mut Index, id: usize) -> Result<(), Reason> {
+        self.limits.poll()?;
+        let mut meta = self.states.get(id)?;
+        let state = self.state(id)?;
+        let mut actions = Vec::new();
+        self.model.actions(&state, &mut actions);
+        let mut row = Vec::new();
+        for (index, a) in actions.into_iter().enumerate() {
+            self.limits.poll()?;
+            if let Some(to) = self.model.next_state(&state, a) {
+                let target = self.intern(ids, to, meta[2] + 1, (id, row.len() / 2))?;
+                self.edge(&mut row, target, index)?;
+            }
+        }
+        if self.mode == Mode::Tlc || row.is_empty() {
+            self.edge(&mut row, id, NONE)?;
+        }
+        self.log.emit(&bytes(&[id, row.len() / 2]))?;
+        meta[5] = self.log.pos;
+        meta[6] = row.len() / 2;
+        self.log.emit(&bytes(&row))?;
+        self.states.put(id, meta)
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Check the committed graph against a fresh enumeration of the model,
+    /// including roots, parent tree, action order and implicit stutters.
+    pub fn audit(&self) -> Result<(), Reason> {
+        let copy = self.log.file.try_clone().map_err(storage)?;
+        let other = Self::build(self.model, self.mode, self.limits.clone(), copy, &self.revision, 1, true)?;
+        if other.stats != self.stats || other.roots != self.roots {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn state(&self, id: usize) -> Result<M::State, Reason> {
+        if id >= self.stats.states {
+            return Err(invalid());
+        }
+        let meta = self.states.get(id)?;
+        let data = read(&self.log.file, meta[0], meta[1])?;
+        M::State::decode(&data).ok_or_else(invalid)
+    }
+
+    /// The destination ID and the original (unfiltered) action index.
+    pub fn edge_at(&self, hop: Hop) -> Result<(usize, Option<usize>), Reason> {
+        if hop.0 >= self.stats.states {
+            return Err(Reason::Invalid("no such source".to_string()));
+        }
+        let meta = self.states.get(hop.0)?;
+        if hop.1 >= meta[6] {
+            return Err(Reason::Invalid("no such edge".to_string()));
+        }
+        let offset = plus(meta[5], times(hop.1, 16)?)?;
+        let [to, index] = words::<2>(&self.log.file, offset)?;
+        if to >= self.stats.states {
+            return Err(invalid());
+        }
+        Ok((to, if index == NONE { None } else { Some(index) }))
+    }
+
+    /// Replay the selected slots on the model, including the absence of a real
+    /// successor at any Terminal stutter. An invalid trace yields Ok(false).
+    pub fn replay(&self, trace: &Trace) -> Result<bool, Reason> {
+        self.limits.poll()?;
+        let mut id = trace.start;
+        if id >= self.roots || !self.model.init_states().contains(&self.state(id)?) {
+            return Ok(false);
+        }
+        for (part, repeat) in [(&trace.prefix, false), (&trace.cycle, true)] {
+            let entry = id;
+            for &(from, slot) in part {
+                self.limits.poll()?;
+                if id != from || slot >= self.states.get(id)?[6] {
+                    return Ok(false);
+                }
+                let (to, index) = self.edge_at((id, slot))?;
+                let state = self.state(id)?;
+                let mut actions = Vec::new();
+                self.model.actions(&state, &mut actions);
+                if let Some(j) = index {
+                    if j >= actions.len() || self.model.next_state(&state, actions[j].clone()) != Some(self.state(to)?) {
+                        return Ok(false);
+                    }
+                } else {
+                    if to != id {
+                        return Ok(false);
+                    }
+                    if self.mode == Mode::Terminal {
+                        for a in actions {
+                            self.limits.poll()?;
+                            if self.model.next_state(&state, a).is_some() {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                id = to;
+            }
+            if repeat && id != entry {
+                return Ok(false);
+            }
+        }
+        self.limits.poll()?;
+        Ok(true)
+    }
+
+    pub fn invariant(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        match self.scan(p) {
+            Ok(v) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn scan(&self, p: impl Fn(&M::State) -> bool) -> Result<Verdict, Reason> {
+        for id in 0..self.stats.states {
+            self.limits.poll()?;
+            if p(&self.state(id)?) {
+                continue;
+            }
+            let mut start = id;
+            let mut prefix = Vec::new();
+            while start >= self.roots {
+                self.limits.poll()?;
+                let meta = self.states.get(start)?;
+                prefix.push((meta[3], meta[4]));
+                start = meta[3];
+            }
+            prefix.reverse();
+            return Ok(Verdict::Violated(Trace { start, prefix, cycle: Vec::new() }));
+        }
+        self.limits.poll()?;
+        Ok(Verdict::Verified)
+    }
+
+    /// Three-color DFS. Parent and next slot per active vertex replace an
+    /// in-memory stack. Only a returned trace needs space linear in path length.
+    pub fn eventually(&self, p: impl Fn(&M::State) -> bool) -> Verdict {
+        match self.search(p) {
+            Ok(v) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn search(&self, p: impl Fn(&M::State) -> bool) -> Result<Verdict, Reason> {
+        let marks = Table::<3>::new(self.stats.states)?;
+        for start in 0..self.roots {
+            self.limits.poll()?;
+            if marks.get(start)?[0] != 0 {
+                continue;
+            }
+            marks.put(start, [1, NONE, 0])?;
+            let mut id = start;
+            while id != NONE {
+                self.limits.poll()?;
+                let [_, parent, next] = marks.get(id)?;
+                if (next == 0 && p(&self.state(id)?)) || next == self.states.get(id)?[6] {
+                    marks.put(id, [2, parent, next])?;
+                    id = parent;
+                    continue;
+                }
+                let to = self.edge_at((id, next))?.0;
+                marks.put(id, [1, parent, next + 1])?;
+                match marks.get(to)?[0] {
+                    0 => {
+                        marks.put(to, [1, id, 0])?;
+                        id = to;
+                    }
+                    1 => {
+                        let mut prefix = Vec::new();
+                        let mut cycle = Vec::new();
+                        let mut repeating = true;
+                        while id != NONE {
+                            self.limits.poll()?;
+                            let [_, prev, k] = marks.get(id)?;
+                            if repeating {
+                                cycle.push((id, k - 1));
+                            } else {
+                                prefix.push((id, k - 1));
+                            }
+                            if id == to {
+                                repeating = false;
+                            }
+                            id = prev;
+                        }
+                        prefix.reverse();
+                        cycle.reverse();
+                        return Ok(Verdict::Violated(Trace { start, prefix, cycle }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.limits.poll()?;
+        Ok(Verdict::Verified)
+    }
+}
