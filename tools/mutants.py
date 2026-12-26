@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Plants one bug at a time in the kernel and checks that its proofs then fail, so no claim is vacuous.
+"""Plant one bug at a time and check whether the proofs detect that change.
 
     tools/mutants.py [WORD]    only the bugs of that crate, or whose name has WORD
 
-Each bug takes one `bazel build` of its crate. The sources are restored at the end.
+Each bug takes one `bazel build` of its crate. Check the clean source first and
+again after restoration so a broken proof cannot count as detecting a mutation.
 """
 
 import subprocess
@@ -14,6 +15,17 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # crate's folder and target -> (name, text that occurs once, its replacement)
 GRAPH = [
+    ("evidence: report disjoint sets as overlapping", "if one[s] && has(other, s)", "if one[s] || has(other, s)"),
+    ("evidence: omit a requested stutter", "if tlc || targets.len() == 0", "if targets.len() == 0"),
+    ("evidence: self-loop points elsewhere", "targets.push(id);", "targets.push(0);"),
+    ("evidence: flip a state column", "among(row(truth, s), atom) == value", "among(row(truth, s), atom) != value"),
+    ("evidence: ignore initial labels", "    all_in(labels, roots)\n", "    true\n"),
+    ("evidence: refutation outside the roots", "&& among(roots, start) && !has(labels, start)", "&& !has(labels, start)"),
+    ("evidence: missing label refutes", "start < labels.len() && among", "among"),
+    ("evidence: a true label refutes", "&& !has(labels, start)", "&& has(labels, start)"),
+    ("evidence: skip a witness", "} else if !has(witnessed, s) {", "} else if false {"),
+    ("evidence: use the wrong remaining root", " || remaining[i] != s", ""),
+    ("evidence: reverse quantifier polarity", "has(labels, s) == universal", "has(labels, s) != universal"),
     ("invariant skips the predicate", "closed(out, roots, inside) && subset(inside, holds)", "closed(out, roots, inside)"),
     ("invariant skips the certificate", "closed(out, roots, inside) && subset(inside, holds)", "subset(inside, holds)"),
     ("closed skips the roots", "if !all_in(inside, roots) {", "if false {"),
@@ -41,6 +53,8 @@ GRAPH = [
 ]
 
 WORD = [
+    ("evidence: omit all result rows", "    Some(columns)\n", "    Some(Vec::new())\n"),
+    ("evidence: invert the entire word", "columns.push(column),", "columns.push(not_column(&column)),"),
     ("the answer is another position's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, root), knot))"),
     ("the answer is another row's", "Some(bit(row(&columns, root), 0))", "Some(bit(row(&columns, 0), 0))"),
     ("the knot may be past the end", "if knot >= size || !all_long(atoms, size) {", "if !all_long(atoms, size) {"),
@@ -61,6 +75,8 @@ WORD = [
 ]
 
 FAIR = [
+    ("evidence: take a different slot", "Some(wanted) => k == wanted", "Some(wanted) => k != wanted"),
+    ("evidence: disabled without a slot", "k == wanted, None => true", "k == wanted, None => false"),
     ("a run may start outside", "    closed(out, roots, inside) && unfair(out, inside, classes, levels)", "    unfair(out, inside, classes, levels)"),
     ("levels may leave states over", "    is_empty(&live)\n", "    true\n"),
     ("levels aren't checked", "if !peels(out, &live, classes, level) {", "if false {"),
@@ -78,6 +94,8 @@ FAIR = [
 ]
 
 LTL = [
+    ("evidence: project the wrong slot", "column.push(letter(atoms, s, k, a));", "column.push(letter(atoms, s, 0, a));"),
+    ("evidence: project the wrong state", "column.push(letter(atoms, s, k, a));", "column.push(letter(atoms, 0, k, a));"),
     ("the root may be missing", "problem.root >= problem.table.len() || !fits", "!fits"),
     ("the table isn't checked", "|| !fits(&problem.table, certificate) {", "{"),
     ("starts may lack a root", "if !has_all(&certificate.starts, &problem.roots) {", "if false {"),
@@ -104,7 +122,22 @@ LTL = [
     ("strong classes pass no states on", "next.push(bit(live, e) && further);", "next.push(false);"),
 ]
 
+HISTORY = [
+    ("evidence: count committed writes as dirty", "read.aborted && read.version > 0", "!read.aborted && read.version > 0"),
+    ("evidence: accept an update equal to the observed version", "read.version < version", "read.version <= version"),
+    ("evidence: a writer intervenes in its own read", "read.reader != writer", "read.reader == writer"),
+    ("evidence: equal versions form a fork", "a.version > b.version", "a.version >= b.version"),
+    ("evidence: a fork reader can be its writer", "&& a.writer != b.reader", ""),
+    ("evidence: mix sessions", "prev.client == read.client", "prev.client != read.client"),
+    ("evidence: swap anomaly kinds", "prev.write == write", "prev.write != write"),
+    ("evidence: count writes as reads", "&& !read.write", "&& read.write"),
+    ("evidence: miss adjacent intervals", "prev.end <= read.start", "prev.end < read.start"),
+    ("evidence: reject equal versions", "prev.value > read.value", "prev.value >= read.value"),
+    ("evidence: skip every read", "if !consistent_at(ops, write, j)", "if false"),
+]
+
 CRATES = {
+    "kernel/history": ("//kernel/history:sr_kernel_history", HISTORY),
     "kernel": ("//kernel:sr_kernel", GRAPH),
     "kernel/word": ("//kernel/word:sr_kernel_word", WORD),
     "kernel/fair": ("//kernel/fair:sr_kernel_fair", FAIR),
@@ -125,12 +158,15 @@ def main():
     survived = 0
     count = 0
     for folder, (target, bugs) in CRATES.items():
+        selected = [bug for bug in bugs if word == folder or word in bug[0]]
+        if not selected:
+            continue
         file = ROOT / folder / "src/lib.rt"
         sound = file.read_text()
+        if not builds(target):
+            sys.exit(f"{target} fails before any mutation")
         try:
-            for name, old, new in bugs:
-                if word != folder and word not in name:
-                    continue
+            for name, old, new in selected:
                 if sound.count(old) != 1:
                     sys.exit(f"{name}: its text occurs {sound.count(old)} times in {file}")
                 file.write_text(sound.replace(old, new))
@@ -140,6 +176,10 @@ def main():
                 print("ACCEPTED" if accepted else "refused ", f"{folder}: {name}", flush=True)
         finally:
             file.write_text(sound)
+        if not builds(target):
+            sys.exit(f"{target} fails after restoring its source")
+    if not count:
+        sys.exit(f"No mutants match {word!r}")
     print(f"{count - survived} of {count} bugs refused")
     sys.exit(1 if survived else 0)
 
