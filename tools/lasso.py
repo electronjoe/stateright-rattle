@@ -4,7 +4,9 @@
     tools/lasso.py [--worker PATH] -- bin/test-lasso
 
 Rattle currently has no std::process::Command. Each authenticated loopback
-connection gets a fresh worker whose stdin and stdout are that socket. The
+connection gets a fresh worker. Its stdin is the socket and its stdout
+is relayed in chunks after its PID. A final empty chunk carries its exit status
+and the last 8 KiB of diagnostics. The
 supervisor never interprets a graph, query or reply and takes no executable
 names or arguments from the socket.
 """
@@ -51,25 +53,51 @@ class Session(socketserver.BaseRequestHandler):
             conn.settimeout(None)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
-                worker = subprocess.Popen([self.server.worker], stdin=conn, stdout=conn)
+                worker = subprocess.Popen([self.server.worker], stdin=conn,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             except OSError as exc:
                 print(f"Lasso startup failed: {exc}", file=sys.stderr)
                 conn.sendall(struct.pack("<I", 0))
                 return
-            try:
-                conn.sendall(struct.pack("<I", worker.pid))
-                # A closed client must reap even a worker stuck in a search or a blocked write.
-                events = select.poll()
-                events.register(conn, select.POLLRDHUP | select.POLLERR | select.POLLHUP)
-                while not self.server.done.is_set() and worker.poll() is None:
-                    if events.poll(20):
-                        break
-            finally:
-                if worker.poll() is None:
-                    worker.kill()
-                worker.wait()
+            with worker:
+                try:
+                    # Only this thread writes to conn, even before an unsolicited first frame.
+                    conn.sendall(struct.pack("<I", worker.pid))
+                    self.relay(worker)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
         except (ConnectionError, TimeoutError):
             pass
+
+
+    def relay(self, worker):
+        conn = self.request
+        events = select.poll()
+        events.register(conn, select.POLLRDHUP | select.POLLERR | select.POLLHUP)
+        out, err = worker.stdout.fileno(), worker.stderr.fileno()
+        pipes = {out, err}
+        for fd in pipes:
+            events.register(fd, select.POLLIN)
+        tail = b""
+        while pipes and not self.server.done.is_set():
+            for fd, mask in events.poll(20):
+                if fd == conn.fileno():
+                    return
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    pipes.remove(fd)
+                    events.unregister(fd)
+                elif fd == err:
+                    tail = (tail + chunk)[-8192:]
+                else:
+                    conn.sendall(struct.pack("<I", len(chunk)) + chunk)
+        # The client must be able to abandon a child that closed its pipes and kept running.
+        while worker.poll() is None:
+            if self.server.done.is_set() or events.poll(20):
+                return
+        message = f"exit status {worker.returncode} ".encode() + tail
+        conn.sendall(struct.pack("<II", 0, len(message)) + message)
 
 
 class Launcher(socketserver.ThreadingTCPServer):

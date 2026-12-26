@@ -92,6 +92,24 @@ pub enum LassoFailure {
     Interrupted(Reason),
 }
 
+impl Display for LassoFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        use LassoFailure::*;
+        match self {
+            Missing(m) => write!(f, "missing Lasso worker ({})", m),
+            Start(m) => write!(f, "Lasso startup failed ({})", m),
+            Incompatible(m) => write!(f, "incompatible Lasso worker ({})", m),
+            Exited(m) => write!(f, "Lasso worker exited ({})", m),
+            Rejected(m) => write!(f, "Lasso rejected the request ({})", m),
+            Protocol(m) => write!(f, "invalid Lasso answer ({})", m),
+            InvalidTrace(m) => write!(f, "invalid Lasso trace ({})", m),
+            Impure(m) => write!(f, "predicate {:?} changed its answer", m),
+            Unsupported(m) => write!(f, "unsupported by Lasso ({})", m),
+            Interrupted(r) => write!(f, "Lasso interrupted ({:?})", r),
+        }
+    }
+}
+
 impl From<Reason> for LassoFailure {
     fn from(reason: Reason) -> Self {
         LassoFailure::Interrupted(reason)
@@ -103,7 +121,7 @@ impl LassoFailure {
         match self {
             Self::Interrupted(r) => r.clone(),
             Self::Unsupported(m) => Reason::Unsupported(m.clone()),
-            _ => Reason::Internal(format!("Lasso: {:?}", self)),
+            _ => Reason::Internal(self.to_string()),
         }
     }
 }
@@ -182,7 +200,8 @@ impl BackendReport {
     }
 }
 
-fn combine(a: &Verdict, b: &Verdict) -> (Verdict, Consensus) {
+/// Reconcile two LTL verdicts, retaining the first trace on agreement.
+pub fn combine(a: &Verdict, b: &Verdict) -> (Verdict, Consensus) {
     use Verdict::*;
     for v in [a, b] {
         match v {
@@ -341,8 +360,11 @@ impl<'g, 'm, M: Model> Session<'g, 'm, M> {
 
     fn connect(&mut self, limits: &Limits, times: &mut Times) -> Result<WorkerInfo, LassoFailure> {
         if let Some(worker) = &self.worker {
-            return Ok(worker.info.clone());
+            if worker.alive() {
+                return Ok(worker.info.clone());
+            }
         }
+        self.worker = None;
         let start = Instant::now();
         let mut worker = Worker::start(&self.options, limits)?;
         times.startup = start.elapsed();

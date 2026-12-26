@@ -234,8 +234,41 @@ fn receive(stream: &mut TcpStream, n: usize, limits: &Limits) -> Result<Vec<u8>,
     Ok(result)
 }
 
+// The local supervisor sends a PID before forwarding stdout in chunks. No worker
+// output can race this PID. A zero-length chunk is reserved for exit diagnostics.
+struct Stream {
+    socket: TcpStream,
+    left: usize,
+}
+
+impl Stream {
+    fn read(&mut self, n: usize, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            if self.left == 0 {
+                self.left = Reader(&receive(&mut self.socket, 4, limits)?).u32()? as usize;
+                if self.left > 65536 {
+                    return Err(invalid("invalid launcher chunk"));
+                }
+                if self.left == 0 {
+                    let size = Reader(&receive(&mut self.socket, 4, limits)?).u32()? as usize;
+                    if size > 16384 {
+                        return Err(invalid("invalid launcher diagnostics"));
+                    }
+                    let message = receive(&mut self.socket, size, limits)?;
+                    return Err(LassoFailure::Exited(String::from_utf8_lossy(&message).into_owned()));
+                }
+            }
+            let take = self.left.min(n - out.len());
+            out.extend(receive(&mut self.socket, take, limits)?);
+            self.left -= take;
+        }
+        Ok(out)
+    }
+}
+
 pub(super) struct Worker {
-    stream: TcpStream,
+    stream: Stream,
     pid: u32,
     pub info: WorkerInfo,
     pub session: u64,
@@ -251,9 +284,12 @@ impl Worker {
         let missing = || LassoFailure::Missing("launch the application with tools/lasso.py".into());
         let path = std::env::var("STATERIGHT_LASSO").map_err(|_| missing())?;
         if !std::fs::metadata(path.as_str()).is_ok_and(|meta| meta.is_file()) {
-            return Err(LassoFailure::Missing(path));
+            return Err(LassoFailure::Missing(format!("{} is not a file. Install with setup.sh", path)));
         }
         if let Some(expected) = &options.executable {
+            if !std::fs::metadata(expected.as_str()).is_ok_and(|m| m.is_file()) {
+                return Err(LassoFailure::Missing(format!("{} is not a file. Install with setup.sh", expected)));
+            }
             let same = std::fs::canonicalize(expected.as_str()).is_ok_and(|a| {
                 std::fs::canonicalize(path.as_str()).is_ok_and(|b| a == b)
             });
@@ -283,6 +319,7 @@ impl Worker {
         let session = random()?;
         let ids = (session, 0, 0);
         send(&mut stream, &hello(ids), &limits)?;
+        let mut stream = Stream { socket: stream, left: 0 };
         let data = match reply(&mut stream, ids, 129, &limits) {
             Err(LassoFailure::Rejected(m)) => return Err(LassoFailure::Incompatible(m)),
             r => r?,
@@ -290,16 +327,23 @@ impl Worker {
         let mut p = Reader(&data);
         let protocol = p.u32()?;
         if protocol != 1 {
-            return Err(LassoFailure::Incompatible(format!("expected protocol 1, received {}", protocol)));
+            return Err(LassoFailure::Incompatible(format!("expected protocol 1, received {}. Rebuild with setup.sh", protocol)));
         }
         let info = WorkerInfo {
             executable: path, protocol, lasso: p.text()?, lean: p.text()?, sources: p.text()?, target: p.text()?,
         };
         p.end()?;
         if info.lasso != LASSO_REVISION || info.sources != SOURCES {
-            return Err(LassoFailure::Incompatible("Lasso revision or worker sources differ".into()));
+            return Err(LassoFailure::Incompatible("Lasso revision or worker sources differ. Rebuild with setup.sh".into()));
         }
         Ok(Worker { stream, pid, info, session, sent: 0, epoch: 0 })
+    }
+
+    pub fn alive(&self) -> bool {
+        // An idle worker may have exited after its last answer. Probe procfs only on
+        // systems where it is mounted. A death during a new query remains an error.
+        let path = format!("/proc/{}", self.pid);
+        std::fs::metadata("/proc/self").is_err() || std::fs::metadata(path.as_str()).is_ok()
     }
 
     pub fn peak_kib(&self) -> Option<u64> {
@@ -316,7 +360,7 @@ impl Worker {
     pub fn load<M: Model>(
         &mut self, bytes: &[u8], ids: Ids, g: &Graph<M>, limits: &Limits,
     ) -> Result<Duration, LassoFailure> {
-        send(&mut self.stream, bytes, limits)?;
+        send(&mut self.stream.socket, bytes, limits)?;
         let data = reply(&mut self.stream, ids, 130, limits)?;
         let mut p = Reader(&data);
         if p.u64()? != g.states.len() as u64 || p.u64()? != g.stats.edges as u64 {
@@ -329,18 +373,18 @@ impl Worker {
 
     pub fn check(&mut self, frames: &[Vec<u8>], ids: Ids, limits: &Limits) -> Result<Answer, LassoFailure> {
         for f in frames {
-            send(&mut self.stream, f, limits)?;
+            send(&mut self.stream.socket, f, limits)?;
         }
         answer(&reply(&mut self.stream, ids, 133, limits)?)
     }
 }
 
-fn reply(stream: &mut TcpStream, ids: Ids, kind: u8, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
-    let n = Reader(&receive(stream, 8, limits)?).u64()?;
+fn reply(stream: &mut Stream, ids: Ids, kind: u8, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
+    let n = Reader(&stream.read(8, limits)?).u64()?;
     if n < 25 || n > 1 << 30 {
         return Err(invalid("invalid frame length"));
     }
-    let head = receive(stream, 25, limits)?;
+    let head = stream.read(25, limits)?;
     let mut p = Reader(&head);
     let got = p.byte()?;
     if (p.u64()?, p.u64()?, p.u64()?) != ids {
@@ -349,7 +393,7 @@ fn reply(stream: &mut TcpStream, ids: Ids, kind: u8, limits: &Limits) -> Result<
     if got != kind && got != 255 {
         return Err(invalid("unexpected frame kind"));
     }
-    let payload = receive(stream, (n - 25) as usize, limits)?;
+    let payload = stream.read((n - 25) as usize, limits)?;
     if got == 255 {
         let mut p = Reader(&payload);
         let message = p.text()?;
