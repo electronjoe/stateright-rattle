@@ -39,7 +39,7 @@ fn fields<'a>(v: &'a Value, names: &[&str]) -> Result<Vec<Option<&'a Value>>, St
 }
 
 fn required<'a>(v: Option<&'a Value>, name: &str) -> Result<&'a Value, String> {
-    v.ok_or(format!("missing field `{}`", name))
+    v.ok_or_else(|| format!("missing field `{}`", name))
 }
 
 fn number(v: Option<&Value>, name: &str) -> Result<u64, String> {

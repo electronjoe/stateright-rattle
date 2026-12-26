@@ -31,7 +31,7 @@ fn optional<'a>(v: &'a Value, name: &str) -> Result<Option<&'a Value>, String> {
 }
 
 fn number(v: &Value, name: &str) -> Result<usize, String> {
-    field(v, name)?.as_usize().ok_or(format!("`{}` has to be a nonnegative integer", name))
+    field(v, name)?.as_usize().ok_or_else(|| format!("`{}` has to be a nonnegative integer", name))
 }
 
 fn text(v: &Value, name: &str) -> Result<String, String> {
@@ -42,7 +42,7 @@ fn text(v: &Value, name: &str) -> Result<String, String> {
 }
 
 fn list<'a>(v: &'a Value, name: &str) -> Result<&'a [Value], String> {
-    field(v, name)?.as_list().ok_or(format!("`{}` has to be an array", name))
+    field(v, name)?.as_list().ok_or_else(|| format!("`{}` has to be an array", name))
 }
 
 fn numbers(v: &Value, name: &str) -> Result<Vec<usize>, String> {
