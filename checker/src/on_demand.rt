@@ -83,7 +83,10 @@ where
                     }
                 }
                 Command::Run => running = true,
-                Command::Stop => return,
+                Command::Stop => {
+                    c.skip(crate::StopReason::Cancelled);
+                    return;
+                }
             }
         }
         if running {

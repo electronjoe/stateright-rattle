@@ -1,0 +1,282 @@
+#![dialect(Rust)]
+//! Adapted from Stateright-TL's report.rs, checker/worker_group.rs and checker/simulation.rs.
+
+use crate::verdicts::Chain;
+use sr_checker::{
+    Check, CheckerBuilder, HasDiscoveries, Path, ProgressReporter, ProgressWaker, Report,
+    Specification, Status, StopReason, UniformChooser, Verdict,
+};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+use stateright::Property;
+
+pub fn run() {
+    borrowed_reporter_can_request_updates_and_cancel();
+    last_worker_wakes_reporter_without_waiting_for_next_tick();
+    cancellation_during_the_last_expansion_preserves_the_result();
+    cancellation_preserves_established_verdicts();
+    exhaustion_without_discoveries_satisfies_always_and_violates_sometimes();
+    progress_closure_is_not_called_again_after_cancellation();
+    simulation_can_be_conclusive_without_being_exhaustive();
+    stopping_on_one_discovery_leaves_other_properties_unknown();
+    writer_finishes_in_specification_order();
+}
+
+fn chain(properties: &[Property<Chain>]) -> CheckerBuilder<Chain> {
+    Chain(usize::MAX).checker().with_specification(&Specification::new(properties))
+        .unwrap().timeout(Duration::from_secs(5))
+}
+
+struct Request<'s> {
+    updates: usize,
+    finishes: &'s mut usize,
+    caller: thread::ThreadId,
+    waker: Option<ProgressWaker>,
+}
+
+impl ProgressReporter<Chain> for Request<'_> {
+    fn interval(&self) -> Option<Duration> {
+        None
+    }
+
+    fn set_waker(&mut self, waker: ProgressWaker) {
+        self.waker = Some(waker);
+    }
+
+    fn progress(&mut self, r: &Report<'_, Chain>) -> ControlFlow<()> {
+        assert_eq!(thread::current().id(), self.caller);
+        self.updates += 1;
+        assert_eq!(r.status(), Status::Running);
+        assert_eq!(r.verdict("safe"), Ok(Verdict::Unknown));
+        assert!(r.verify_properties().is_err());
+        if self.updates == 1 {
+            self.waker.as_ref().unwrap().wake();
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+
+    fn finish(&mut self, r: &Report<'_, Chain>) {
+        assert_eq!(thread::current().id(), self.caller);
+        assert_eq!(r.status(), Status::Incomplete(StopReason::Cancelled));
+        *self.finishes += 1;
+    }
+}
+
+fn borrowed_reporter_can_request_updates_and_cancel() {
+    for simulation in [false, true] {
+        let mut finishes = 0;
+        let mut reporter = Request {
+            updates: 0,
+            finishes: &mut finishes,
+            caller: thread::current().id(),
+            waker: None,
+        };
+        let builder = chain(&[Property::always("safe", |_, _| true)]);
+        let checker = if simulation {
+            builder.spawn_simulation(42, UniformChooser)
+        } else {
+            builder.spawn_dfs()
+        };
+        let done = checker.check_with_reporter(&mut reporter);
+        assert_eq!(done.status(), Status::Incomplete(StopReason::Cancelled));
+        assert_eq!(reporter.updates, 2);
+        reporter.waker.as_ref().unwrap().wake();
+        assert_eq!(finishes, 1);
+    }
+}
+
+struct Coalesce {
+    waker: Option<ProgressWaker>,
+    visitor: Arc<Barrier>,
+    updates: usize,
+    pending_on_exit: bool,
+}
+
+impl ProgressReporter<Chain> for Coalesce {
+    fn interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(120))
+    }
+
+    fn set_waker(&mut self, waker: ProgressWaker) {
+        self.waker = Some(waker);
+    }
+
+    fn progress(&mut self, _: &Report<'_, Chain>) -> ControlFlow<()> {
+        self.updates += 1;
+        if self.updates == 1 {
+            for _ in 0..1000 {
+                self.waker.as_ref().unwrap().wake();
+            }
+        } else if self.updates == 2 {
+            self.visitor.wait();
+            if self.pending_on_exit {
+                self.waker.as_ref().unwrap().wake();
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn last_worker_wakes_reporter_without_waiting_for_next_tick() {
+    for pending_on_exit in [false, true] {
+        let start = Instant::now();
+        let mut reporter = Coalesce {
+            waker: None,
+            updates: 0,
+            visitor: Arc::new(Barrier::new(2)),
+            pending_on_exit,
+        };
+        let worker = Arc::clone(&reporter.visitor);
+        let done = Chain(0).checker().visitor(move |_: Path<usize, ()>| {
+            worker.wait();
+        }).spawn_bfs().check_with_reporter(&mut reporter);
+        done.assert_exhaustive();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        if pending_on_exit {
+            assert!(reporter.updates == 2 || reporter.updates == 3);
+        } else {
+            assert_eq!(reporter.updates, 2);
+        }
+        reporter.waker.unwrap().wake();
+    }
+}
+
+fn cancellation_during_the_last_expansion_preserves_the_result() {
+    for (property, expected) in [
+        (Property::always("root", |_, _| true), Status::Exhaustive),
+        (Property::sometimes("root", |_, _| true), Status::Conclusive),
+    ] {
+        let ready = Arc::new(Barrier::new(2));
+        let worker = Arc::clone(&ready);
+        let checker = Chain(0).checker().threads(3)
+            .with_specification(&Specification::new(&[property])).unwrap()
+            .visitor(move |_: Path<usize, ()>| { worker.wait(); }).spawn_bfs();
+        let done = checker.check_with_reporter(&mut |r: &Report<'_, Chain>| {
+            ready.wait();
+            assert_eq!(r.status(), Status::Running);
+            ControlFlow::Break(())
+        });
+        assert_eq!(done.status(), expected);
+        done.snapshot().assert_properties();
+    }
+}
+
+struct Cancel<'s>(&'s mut Vec<Status>);
+
+impl ProgressReporter<Chain> for Cancel<'_> {
+    fn interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(1))
+    }
+
+    fn progress(&mut self, r: &Report<'_, Chain>) -> ControlFlow<()> {
+        if r.discoveries().len() < 2 {
+            return ControlFlow::Continue(());
+        }
+        self.0.push(r.status());
+        assert_eq!(r.verdict("zero"), Ok(Verdict::Satisfied));
+        r.assert_discovery("zero", &[]);
+        assert_eq!(r.verdict("positive"), Ok(Verdict::Violated));
+        assert_eq!(r.verdict("safe"), Ok(Verdict::Unknown));
+        assert!(r.verify_no_discovery("safe").is_err());
+        ControlFlow::Break(())
+    }
+
+    fn finish(&mut self, r: &Report<'_, Chain>) {
+        self.0.push(r.status());
+    }
+}
+
+fn cancellation_preserves_established_verdicts() {
+    let mut statuses = Vec::new();
+    let done = chain(&[
+        Property::always("safe", |_, _| true),
+        Property::sometimes("zero", |_, s| *s == 0),
+        Property::always("positive", |_, s| *s > 0),
+    ]).spawn_dfs().check_with_reporter(&mut Cancel(&mut statuses));
+    assert_eq!(statuses, vec![Status::Running, Status::Incomplete(StopReason::Cancelled)]);
+    let r = done.snapshot();
+    assert_eq!(r.status(), statuses[1]);
+    assert_eq!(r.verdict("zero"), Ok(Verdict::Satisfied));
+    assert_eq!(r.verdict("positive"), Ok(Verdict::Violated));
+    assert_eq!(r.verdict("safe"), Ok(Verdict::Unknown));
+}
+
+fn exhaustion_without_discoveries_satisfies_always_and_violates_sometimes() {
+    let spec = Specification::new(&[
+        Property::always("safe", |_, s| *s < 2),
+        Property::sometimes("two", |_, s| *s == 2),
+    ]);
+    let done = Chain(1).checker().with_specification(&spec).unwrap().spawn_bfs().join();
+    let report = done.snapshot();
+    report.assert_exhaustive();
+    report.assert_no_discovery("safe");
+    report.assert_no_discovery("two");
+    assert_eq!(report.verdict("safe"), Ok(Verdict::Satisfied));
+    assert_eq!(report.verdict("two"), Ok(Verdict::Violated));
+    assert!(report.verify_properties().is_err());
+}
+
+fn progress_closure_is_not_called_again_after_cancellation() {
+    let model = Arc::new(Chain(usize::MAX));
+    let caller = thread::current().id();
+    let mut calls = 0;
+    let mut stop = |r: &Report<'_, Chain>| {
+        assert_eq!(thread::current().id(), caller);
+        assert!(std::ptr::eq(r.model(), &*model));
+        calls += 1;
+        ControlFlow::Break(())
+    };
+    for simulation in [false, true] {
+        let builder = CheckerBuilder::shared(Arc::clone(&model)).threads(2).timeout(Duration::from_secs(5));
+        let checker = if simulation { builder.spawn_simulation(42, UniformChooser) } else { builder.spawn_dfs() };
+        let done = checker.check_with_reporter(&mut stop);
+        assert_eq!(done.status(), Status::Incomplete(StopReason::Cancelled));
+        assert!(done.snapshot().verify_properties().is_err());
+    }
+    assert_eq!(calls, 2);
+}
+
+fn simulation_can_be_conclusive_without_being_exhaustive() {
+    let done = chain(&[Property::always("safe", |_, _| true)]).target_state_count(4)
+        .spawn_simulation(42, UniformChooser).join();
+    let r = done.snapshot();
+    assert_eq!(r.status(), Status::Incomplete(StopReason::StateLimit));
+    assert_eq!(r.verdict("safe"), Ok(Verdict::Unknown));
+    assert!(r.verify_no_discovery("safe").is_err());
+    assert!(r.verify_properties().is_err());
+    let done = chain(&[]).target_max_depth(2).spawn_simulation(42, UniformChooser).join();
+    assert_eq!(done.status(), Status::Incomplete(StopReason::DepthLimit));
+    let done = chain(&[Property::sometimes("initial", |_, s| *s == 0)])
+        .spawn_simulation(42, UniformChooser).join();
+    assert_eq!(done.status(), Status::Conclusive);
+    done.snapshot().assert_properties();
+    assert!(!done.is_exhaustive());
+}
+
+fn stopping_on_one_discovery_leaves_other_properties_unknown() {
+    let done = chain(&[
+        Property::sometimes("zero", |_, s| *s == 0),
+        Property::always("safe", |_, _| true),
+    ]).finish_when(HasDiscoveries::Any).spawn_bfs().join();
+    assert_eq!(done.status(), Status::Incomplete(StopReason::FinishWhen));
+    assert_eq!(done.verdict("zero"), Ok(Verdict::Satisfied));
+    assert_eq!(done.verdict("safe"), Ok(Verdict::Unknown));
+}
+
+fn writer_finishes_in_specification_order() {
+    let mut bytes = Vec::new();
+    let mut writer = sr_checker::report::WriteReporter::new(&mut bytes);
+    let done = chain(&[
+        Property::sometimes("zero", |_, s| *s == 0),
+        Property::always("positive", |_, s| *s > 0),
+    ]).spawn_bfs().check_with_reporter(&mut writer);
+    assert_eq!(done.status(), Status::Conclusive);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("Conclusive. states=1, unique=1, depth=1"));
+    assert!(text.find("Satisfied \"zero\"").unwrap() < text.find("Violated \"positive\"").unwrap());
+    assert!(text.contains("Action index path: 0"));
+}

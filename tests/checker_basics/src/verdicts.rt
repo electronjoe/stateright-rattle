@@ -15,7 +15,7 @@ pub fn run() {
     conclusions();
 }
 
-struct Chain(usize);
+pub(super) struct Chain(pub usize);
 
 impl Model for Chain {
     type State = usize;

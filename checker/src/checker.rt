@@ -68,6 +68,14 @@ impl<M: Model> Checker<M> {
         self
     }
 
+    pub(crate) fn progress_waker(&self) -> crate::ProgressWaker {
+        self.shared.progress.clone()
+    }
+
+    pub fn duration(&self) -> std::time::Duration {
+        self.shared.progress.elapsed()
+    }
+
     pub fn model(&self) -> &M {
         &self.shared.model
     }

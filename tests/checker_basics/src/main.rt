@@ -4,6 +4,7 @@
 
 mod boundary;
 mod counts;
+mod progress;
 mod specification;
 mod symmetry;
 mod text;
@@ -26,6 +27,7 @@ fn main() {
     on_demand_skips_reachability();
     boundary::run();
     counts::run();
+    progress::run();
     specification::run();
     symmetry::run();
     text::run();

@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+//! Progress callbacks and snapshots from Stateright-TL's report.rs and checker/worker_group.rs.
+//! The Rattle checker already owns the workers. A single condition variable coordinates
+//! completion, periodic updates and explicit requests without retaining a model in the waker.
+
+use crate::{Checker, DiscoveryClassification, Path, Specification, Status, Verdict};
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use stateright::Model;
+
+struct State {
+    remaining: usize,
+    pending: bool,
+    elapsed: Option<Duration>,
+}
+
+struct Signal {
+    state: Mutex<State>,
+    changed: Condvar,
+    started: Instant,
+}
+
+/// Wake the reporter without blocking until the update. Several requests can share one update.
+#[derive(Clone)]
+pub struct ProgressWaker(Arc<Signal>);
+
+impl ProgressWaker {
+    pub(crate) fn new(workers: usize) -> Self {
+        let state = State { remaining: workers, pending: false, elapsed: None };
+        ProgressWaker(Arc::new(Signal {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            started: Instant::now(),
+        }))
+    }
+
+    pub fn wake(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.remaining > 0 && !state.pending {
+            state.pending = true;
+            self.0.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn complete(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.remaining -= 1;
+        if state.remaining == 0 {
+            state.elapsed = Some(self.0.started.elapsed());
+            self.0.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        self.0.state.lock().unwrap().remaining == 0
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.0.state.lock().unwrap().elapsed.unwrap_or_else(|| self.0.started.elapsed())
+    }
+
+    pub(crate) fn wait(&self, period: Option<Duration>) {
+        let state = self.0.state.lock().unwrap();
+        let asleep = |s: &mut State| s.remaining > 0 && !s.pending;
+        let mut state = match period {
+            Some(t) => self.0.changed.wait_timeout_while(state, t, asleep).unwrap().0,
+            None => self.0.changed.wait_while(state, asleep).unwrap(),
+        };
+        state.pending = false;
+    }
+}
+
+/// A snapshot on the calling thread. Worker updates after capture do not change the verdicts,
+/// counts or discovery paths visible in the callback.
+pub struct Report<'a, M: Model> {
+    checker: &'a Checker<M>,
+    status: Status,
+    states: usize,
+    unique: usize,
+    depth: usize,
+    elapsed: Duration,
+    paths: BTreeMap<&'static str, Path<M::State, M::Action>>,
+    verdicts: BTreeMap<&'static str, Verdict>,
+}
+
+impl<'a, M: Model> Report<'a, M> {
+    pub fn model(&self) -> &M {
+        self.checker.model()
+    }
+
+    pub fn specification(&self) -> Specification<M> {
+        self.checker.specification()
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn checks_reachability(&self) -> bool {
+        self.checker.checks_reachability()
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.states
+    }
+
+    pub fn unique_state_count(&self) -> usize {
+        self.unique
+    }
+
+    pub fn max_depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.elapsed
+    }
+
+    pub fn discoveries(&self) -> &BTreeMap<&'static str, Path<M::State, M::Action>> {
+        &self.paths
+    }
+
+    pub fn verdict(&self, name: &str) -> Result<Verdict, String> {
+        self.verdicts.get(name).copied().ok_or_else(|| format!("Unknown property \"{}\"", name))
+    }
+
+    pub fn verify_no_discovery(&self, name: &str) -> Result<(), String> {
+        if self.verdict(name)? == Verdict::Unknown {
+            return Err(format!("Cannot establish absence for {:?} ({:?})", name, self.status));
+        }
+        if self.paths.contains_key(name) {
+            return Err(format!("Unexpected discovery for {:?}", name));
+        }
+        Ok(())
+    }
+
+    /// Empty specifications require exhaustive traversal. Every other property must be decided.
+    pub fn verify_properties(&self) -> Result<(), String> {
+        if self.verdicts.is_empty() && self.status != Status::Exhaustive {
+            return Err(format!("expected exhaustive exploration ({:?})", self.status));
+        }
+        for (name, verdict) in &self.verdicts {
+            if *verdict != Verdict::Satisfied {
+                return Err(format!("{:?} verdict for {:?} ({:?})", verdict, name, self.status));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn assert_exhaustive(&self) {
+        assert_eq!(self.status, Status::Exhaustive, "expected exhaustive exploration");
+    }
+
+    pub fn assert_properties(&self) {
+        self.verify_properties().unwrap();
+    }
+
+    pub fn assert_no_discovery(&self, name: &str) {
+        self.verify_no_discovery(name).unwrap();
+    }
+}
+
+impl<'a, M: Model> Report<'a, M>
+where
+    M::State: Clone,
+    M::Action: Clone,
+{
+    pub fn discovery(&self, name: &str) -> Option<Path<M::State, M::Action>> {
+        self.paths.get(name).cloned()
+    }
+
+    pub fn discovery_classification(&self, name: &str) -> Option<DiscoveryClassification> {
+        self.checker.discovery_classification(name)
+    }
+
+    pub fn assert_any_discovery(&self, name: &str) -> Path<M::State, M::Action> {
+        self.discovery(name).unwrap_or_else(|| panic!("Discovery for {:?} not found", name))
+    }
+}
+
+/// Called on the thread that invokes `Checker::check_with_reporter`. An update returning
+/// `Break(())` cancels the search. `finish` runs once, after all workers have joined.
+pub trait ProgressReporter<M: Model> {
+    fn set_waker(&mut self, _waker: ProgressWaker) {}
+
+    fn progress(&mut self, report: &Report<'_, M>) -> ControlFlow<()>;
+
+    fn finish(&mut self, _report: &Report<'_, M>) {}
+
+    /// None disables periodic callbacks. A wake or completion still interrupts the wait.
+    fn interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(1))
+    }
+}
+
+impl<M: Model, F: FnMut(&Report<'_, M>) -> ControlFlow<()>> ProgressReporter<M> for F {
+    fn progress(&mut self, snapshot: &Report<'_, M>) -> ControlFlow<()> {
+        self(snapshot)
+    }
+}
+
+impl<M: Model> Checker<M>
+where
+    M::State: Clone,
+    M::Action: Clone,
+{
+    pub fn snapshot(&self) -> Report<'_, M> {
+        let status = self.status();
+        let paths = self.discoveries();
+        let mut verdicts = BTreeMap::new();
+        for p in self.properties() {
+            let v = self.assess(p, paths.contains_key(p.name), status != Status::Running);
+            verdicts.insert(p.name, v);
+        }
+        Report {
+            checker: self,
+            status,
+            states: self.state_count(),
+            unique: self.unique_state_count(),
+            depth: self.max_depth(),
+            elapsed: self.duration(),
+            paths,
+            verdicts,
+        }
+    }
+
+    pub fn check_with_reporter<R: ProgressReporter<M>>(self, reporter: &mut R) -> Self {
+        let waker = self.progress_waker();
+        reporter.set_waker(waker.clone());
+        while !waker.has_ended() {
+            let snapshot = self.snapshot();
+            if snapshot.status() != Status::Running {
+                break;
+            }
+            if reporter.progress(&snapshot).is_break() {
+                self.cancel();
+                break;
+            }
+            waker.wait(reporter.interval());
+        }
+        let done = self.join();
+        reporter.finish(&done.snapshot());
+        done
+    }
+}
+
+impl<'a, M: Model> Report<'a, M>
+where
+    M::State: Clone + PartialEq + std::fmt::Debug + std::hash::Hash,
+    M::Action: Clone + PartialEq + std::fmt::Debug,
+{
+    pub fn verify_discovery(&self, name: &str, actions: &[M::Action]) -> Result<(), String> {
+        if !self.paths.contains_key(name) {
+            return Err(format!("Discovery for {:?} not found", name));
+        }
+        self.checker.verify_discovery(name, actions)
+    }
+
+    pub fn assert_discovery(&self, name: &str, actions: &[M::Action]) {
+        self.verify_discovery(name, actions).unwrap();
+    }
+}
