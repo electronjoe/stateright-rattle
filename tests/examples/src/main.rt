@@ -35,19 +35,24 @@ fn two_phase() {
 
     let checker = TwoPhaseSys { rms: 3 }.checker().spawn_bfs().join();
     assert!(checker.unique_state_count() == 288);
+    let breadth_generated = checker.state_count();
     checker.assert_properties();
     let checker = TwoPhaseSys { rms: 5 }.checker().spawn_dfs().join();
     assert!(checker.unique_state_count() == 8_832);
+    let depth_generated = checker.state_count();
     checker.assert_properties();
     let checker = TwoPhaseSys { rms: 5 }.checker().symmetry().spawn_dfs().join();
     assert!(checker.unique_state_count() == 665);
     checker.assert_properties();
 
     // Exactly the same number, so no two states share a fingerprint.
-    for (rms, states) in [(3, 288), (5, 8_832)] {
+    for (rms, states, generated) in [(3, 288, breadth_generated), (5, 8_832, depth_generated)] {
         let model = TwoPhaseSys { rms };
         let g = graph(&model);
         assert!(g.stats().states == states);
+        // Every state enables at least one action, so each edge is a real
+        // transition. The count must include repeats that search discarded.
+        assert_eq!(generated, g.initial().len() + g.stats().edges);
         assert_safety(&g, &model);
         if rms == 3 {
             for source in g.states() {
@@ -57,7 +62,10 @@ fn two_phase() {
     }
 }
 
-fn two_phase_successors(model: &two_phase_model::TwoPhaseSys, source: &two_phase_model::TwoPhaseState) {
+fn two_phase_successors(
+    model: &two_phase_model::TwoPhaseSys,
+    source: &two_phase_model::TwoPhaseState,
+) {
     let mut actions = Vec::new();
     model.actions(source, &mut actions);
     let mut scratch = source.clone();
