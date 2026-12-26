@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+//! Bounded reuse of deterministic actor reactions in model checking.
+
+use crate::{Actor, Command, Id, Out, nest, react};
+use sr_checker::fingerprint;
+use sr_semantics::{ConsistencyTester, SequentialSpec};
+use std::borrow::Cow;
+use std::fmt::{self, Debug, Formatter};
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// A shared local state. Compare the actual states even on a digest match.
+#[derive(Clone)]
+pub struct Local<S> {
+    value: Arc<S>,
+    digest: u64,
+}
+
+impl<S: Hash> Local<S> {
+    fn new(value: S) -> Self {
+        Local { digest: fingerprint(&value), value: Arc::new(value) }
+    }
+}
+
+impl<S> Deref for Local<S> {
+    type Target = S;
+    fn deref(&self) -> &S { &self.value }
+}
+
+impl<S: Debug> Debug for Local<S> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { self.value.fmt(f) }
+}
+
+impl<S: Eq> PartialEq for Local<S> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value) || (self.digest == other.digest && self.value == other.value)
+    }
+}
+
+impl<S: Eq> Eq for Local<S> {}
+
+impl<S> Hash for Local<S> {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.digest.hash(state); }
+}
+
+struct Entry<A: Actor> {
+    id: Id,
+    src: Id,
+    before: Local<A::State>,
+    msg: A::Msg,
+    after: Option<Local<A::State>>,
+    commands: Vec<Command<A::Msg, A::Timer, A::Random, A::Storage>>,
+}
+
+/// An opt-in model adapter for deterministic, side-effect-free message handlers.
+/// Local state and messages must be immutable values whose equality covers
+/// everything the handler observes. Do not use for live actors or external I/O.
+/// The model still applies commands, delivery rules and history hooks separately
+/// on every transition. Eviction only affects how often the actor runs.
+pub struct Memoized<A: Actor> {
+    actor: A,
+    slots: Mutex<Vec<Option<Entry<A>>>>,
+    capacity: usize,
+}
+
+impl<A: Actor> Memoized<A> {
+    /// Keep at most `capacity` local reactions per actor.
+    pub fn new(actor: A, capacity: usize) -> Self {
+        assert!(capacity > 0);
+        let mut slots = Vec::new();
+        slots.resize_with(capacity, || None);
+        Memoized { actor, slots: Mutex::new(slots), capacity }
+    }
+}
+
+impl<A: Actor> Actor for Memoized<A> {
+    type Msg = A::Msg;
+    type Timer = A::Timer;
+    type State = Local<A::State>;
+    type Storage = A::Storage;
+    type Random = A::Random;
+
+    fn on_start(&self, id: Id, storage: &Option<A::Storage>, out: &mut Out<Self>) -> Self::State {
+        Local::new(nest(&mut out.commands, |o| self.actor.on_start(id, storage, o)))
+    }
+
+    fn on_msg(&self, id: Id, s: &mut Cow<Self::State>, src: Id, msg: A::Msg, out: &mut Out<Self>) {
+        if !out.commands.is_empty() {
+            if let Some(next) = react(s.value.as_ref(), |state| {
+                nest(&mut out.commands, |o| self.actor.on_msg(id, state, src, msg, o))
+            }) { *s = Cow::Owned(Local::new(next)); }
+            return;
+        }
+        let at = fingerprint(&(id, src, s.digest, &msg)) as usize % self.capacity;
+        {
+            let slots = self.slots.lock().unwrap();
+            if let Some(hit) = &slots[at] {
+                if hit.id == id && hit.src == src && hit.msg == msg && hit.before == **s {
+                    if let Some(next) = &hit.after { *s = Cow::Owned(next.clone()); }
+                    out.commands.extend_from_slice(&hit.commands);
+                    return;
+                }
+            }
+        }
+        // No lock is held while running user code. Racing misses are harmless.
+        let next = react(s.value.as_ref(), |state| {
+            nest(&mut out.commands, |o| self.actor.on_msg(id, state, src, msg.clone(), o))
+        }).map(Local::new);
+        let entry = Entry {
+            id, src, before: (**s).clone(), msg, after: next.clone(), commands: out.commands.clone(),
+        };
+        self.slots.lock().unwrap()[at] = Some(entry);
+        if let Some(next) = next { *s = Cow::Owned(next); }
+    }
+
+    fn on_timeout(&self, id: Id, s: &mut Cow<Self::State>, timer: &A::Timer, out: &mut Out<Self>) {
+        if let Some(next) = react(s.value.as_ref(), |state| {
+            nest(&mut out.commands, |o| self.actor.on_timeout(id, state, timer, o))
+        }) { *s = Cow::Owned(Local::new(next)); }
+    }
+
+    fn on_random(&self, id: Id, s: &mut Cow<Self::State>, choice: &A::Random, out: &mut Out<Self>) {
+        if let Some(next) = react(s.value.as_ref(), |state| {
+            nest(&mut out.commands, |o| self.actor.on_random(id, state, choice, o))
+        }) { *s = Cow::Owned(Local::new(next)); }
+    }
+
+    fn name(&self) -> String { self.actor.name() }
+}
+
+/// Share an immutable consistency tester until an operation changes it.
+/// For deterministic testers, internal messages need neither a new
+/// serialization search nor another hash of the entire history.
+pub struct History<T, S, H> {
+    data: Arc<Snapshot<H>>,
+    kind: PhantomData<fn(T) -> S>,
+}
+
+struct Snapshot<H> {
+    history: H,
+    hash: OnceLock<u64>,
+    consistent: OnceLock<bool>,
+}
+
+impl<H> Snapshot<H> {
+    fn new(history: H) -> Self {
+        Snapshot { history, hash: OnceLock::new(), consistent: OnceLock::new() }
+    }
+}
+
+impl<H: Clone> Clone for Snapshot<H> {
+    fn clone(&self) -> Self { Snapshot::new(self.history.clone()) }
+}
+
+impl<T, S, H> History<T, S, H> {
+    pub fn new(history: H) -> Self {
+        History { data: Arc::new(Snapshot::new(history)), kind: PhantomData }
+    }
+
+    fn edit(&mut self) -> &mut H where H: Clone {
+        let data = Arc::make_mut(&mut self.data);
+        data.hash = OnceLock::new();
+        data.consistent = OnceLock::new();
+        &mut data.history
+    }
+}
+
+impl<T, S, H> Clone for History<T, S, H> {
+    fn clone(&self) -> Self {
+        History { data: self.data.clone(), kind: PhantomData }
+    }
+}
+
+impl<T, S, H: Debug> Debug for History<T, S, H> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { self.data.history.fmt(f) }
+}
+
+impl<T, S, H: PartialEq> PartialEq for History<T, S, H> {
+    fn eq(&self, other: &Self) -> bool { self.data.history == other.data.history }
+}
+
+impl<T, S, H: Eq> Eq for History<T, S, H> {}
+
+impl<T, S, H: Hash> Hash for History<T, S, H> {
+    fn hash<F: Hasher>(&self, state: &mut F) {
+        self.data.hash.get_or_init(|| fingerprint(&self.data.history)).hash(state);
+    }
+}
+
+impl<T: Copy, S: SequentialSpec, H: Clone + ConsistencyTester<T, S>> ConsistencyTester<T, S> for History<T, S, H> {
+    fn on_invoke(&mut self, thread: T, op: S::Op) -> Result<&mut Self, String> {
+        self.edit().on_invoke(thread, op)?;
+        Ok(self)
+    }
+
+    fn on_return(&mut self, thread: T, ret: S::Ret) -> Result<&mut Self, String> {
+        self.edit().on_return(thread, ret)?;
+        Ok(self)
+    }
+
+    fn is_consistent(&self) -> bool {
+        *self.data.consistent.get_or_init(|| self.data.history.is_consistent())
+    }
+}

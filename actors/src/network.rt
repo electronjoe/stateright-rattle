@@ -95,24 +95,24 @@ impl<Msg: Ord> Network<Msg> {
 
     /// The checker can append actions directly to its reusable buffer.
     pub(crate) fn for_each_delivery<'a>(&'a self, mut visit: impl FnMut(Envelope<&'a Msg>)) {
+        self.any_deliverable(|e| {
+            visit(e);
+            false
+        });
+    }
+
+    /// Check a predicate without first collecting every deliverable message.
+    pub fn any_deliverable<'a>(&'a self, mut test: impl FnMut(Envelope<&'a Msg>) -> bool) -> bool {
         match self {
-            Network::UnorderedDuplicating(set, _) => {
-                for e in set {
-                    visit(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
-                }
-            }
-            Network::UnorderedNonDuplicating(counts) => {
-                for (e, _) in counts {
-                    visit(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
-                }
-            }
-            Network::Ordered(flows) => {
-                for (&(src, dst), flow) in flows {
-                    if let Some(msg) = flow.first() {
-                        visit(Envelope { src, dst, msg });
-                    }
-                }
-            }
+            Network::UnorderedDuplicating(set, _) => set.iter().any(|e| {
+                test(Envelope { src: e.src, dst: e.dst, msg: &e.msg })
+            }),
+            Network::UnorderedNonDuplicating(counts) => counts.keys().any(|e| {
+                test(Envelope { src: e.src, dst: e.dst, msg: &e.msg })
+            }),
+            Network::Ordered(flows) => flows.iter().any(|(&(src, dst), flow)| {
+                flow.first().is_some_and(|msg| test(Envelope { src, dst, msg }))
+            }),
         }
     }
 

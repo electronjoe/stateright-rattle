@@ -23,9 +23,10 @@
 
 mod udp;
 
+use sr_actors::memo::{History, Memoized};
 use sr_actors::register::{RegisterActor, RegisterMsg};
 use sr_actors::{Actor, ActorModel, Id, Network, Out, majority, model_peers};
-use sr_semantics::LinearizabilityTester;
+use sr_semantics::{ConsistencyTester, LinearizabilityTester};
 use sr_semantics::register::Register;
 use stateright::Expectation;
 use std::borrow::Cow;
@@ -189,21 +190,38 @@ pub type PaxosModel =
     ActorModel<RegisterActor<PaxosActor>, (), LinearizabilityTester<Id, Register<char>>>;
 
 pub fn model(client_count: usize, server_count: usize, network: Network<Msg>) -> PaxosModel {
-    let mut model = ActorModel::new((), LinearizabilityTester::new(Register('\0')));
+    build(client_count, server_count, network, LinearizabilityTester::new(Register('\0')), |a| a)
+}
+
+type CachedHistory = History<Id, Register<char>, LinearizabilityTester<Id, Register<char>>>;
+
+/// The same protocol, sharing deterministic local reactions across global states.
+pub fn cached_model(client_count: usize, server_count: usize, network: Network<Msg>)
+    -> ActorModel<Memoized<RegisterActor<PaxosActor>>, (), CachedHistory>
+{
+    let history = CachedHistory::new(LinearizabilityTester::new(Register('\0')));
+    build(client_count, server_count, network, history, |a| Memoized::new(a, 64))
+}
+
+fn build<A: Actor<Msg = Msg, Timer = ()> + 'static, H: Clone + ConsistencyTester<Id, Register<char>> + 'static>(
+    client_count: usize, server_count: usize, network: Network<Msg>,
+    history: H, wrap: impl Fn(RegisterActor<PaxosActor>) -> A,
+) -> ActorModel<A, (), H> {
+    let mut model = ActorModel::new((), history);
     for i in 0..server_count {
         let peer_ids = model_peers(i, server_count);
-        model = model.actor(RegisterActor::Server(PaxosActor { peer_ids }));
+        model = model.actor(wrap(RegisterActor::Server(PaxosActor { peer_ids })));
     }
     for _ in 0..client_count {
-        model = model.actor(RegisterActor::Client { put_count: 1, server_count });
+        model = model.actor(wrap(RegisterActor::Client { put_count: 1, server_count }));
     }
     model
         .init_network(network)
         .property(Expectation::Always, "linearizable", |_, state| {
-            state.history.serialized_history().is_some()
+            state.history.is_consistent()
         })
         .property(Expectation::Sometimes, "value chosen", |_, state| {
-            state.network.deliverable().iter().any(|e| match e.msg {
+            state.network.any_deliverable(|e| match e.msg {
                 RegisterMsg::GetOk(_, value) => *value != '\0',
                 _ => false,
             })

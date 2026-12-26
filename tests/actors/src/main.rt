@@ -6,6 +6,7 @@ mod clock;
 mod json;
 mod link;
 mod model;
+mod memo;
 mod network;
 mod ping_pong;
 mod registers;
@@ -17,6 +18,7 @@ fn main() {
     network::test();
     ping_pong::test();
     model::test();
+    memo::test();
     any::test();
     clock::test();
     json::test();

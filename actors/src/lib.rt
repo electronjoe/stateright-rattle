@@ -11,6 +11,7 @@
 mod any;
 mod client;
 mod model;
+pub mod memo;
 mod network;
 pub mod ordered_reliable_link;
 pub mod register;

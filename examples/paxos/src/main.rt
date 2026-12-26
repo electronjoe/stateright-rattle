@@ -34,7 +34,7 @@ fn paxos(args: &mut Args) -> Result<(), String> {
     let clients = args.next_or(2)?;
     let network = args.next_or(Network::unordered_nonduplicating())?;
     println!("Model checking Single Decree Paxos with {} clients.", clients);
-    let builder = model(clients, 3, network).checker().threads(example_cli::threads());
+    let builder = paxos_model::cached_model(clients, 3, network).checker().threads(example_cli::threads());
     let checker = match command.as_str() {
         "check-dfs" => builder.spawn_dfs(),
         "check-simulation" => {

@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+use sr_actors::memo::{History, Memoized};
+use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Network, Out, model_timeout};
+use sr_checker::fingerprint;
+use sr_semantics::{ConsistencyTester, LinearizabilityTester};
+use sr_semantics::register::{Register, RegisterOp, RegisterRet};
+use stateright::Model;
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Counter(u8);
+
+impl Hash for Counter {
+    fn hash<H: Hasher>(&self, h: &mut H) { h.write_u8(0); }
+}
+
+struct Machine;
+
+impl Actor for Machine {
+    type State = Counter;
+    type Msg = u8;
+    type Timer = u8;
+    type Storage = u8;
+    type Random = u8;
+
+    fn on_start(&self, id: Id, _: &Option<u8>, out: &mut Out<Self>) -> Counter {
+        for m in 0..4 { out.send(id, m); }
+        Counter(0)
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<Counter>, src: Id, msg: u8, out: &mut Out<Self>) {
+        match msg {
+            0 => return,
+            1 => state.to_mut().0 += 1,
+            2 => out.send(src, state.0),
+            _ => {
+                out.set_timer(1, model_timeout());
+                out.save(state.0);
+                out.choose_random("next".to_string(), vec![1, 2]);
+            }
+        }
+    }
+}
+
+pub fn test() {
+    // Every message and every local state compete for a single cache slot.
+    // Even the local states' hashes are identical.
+    for network in [Network::ordered(), Network::unordered_nonduplicating(), Network::unordered_duplicating()] {
+        let m = ActorModel::new((), 0u32).actor(Memoized::new(Machine, 1))
+            .init_network(network).lossy(true).max_crashes(1)
+            .record_msg_in(|_, h, _| Some(*h + 1))
+            .record_msg_out(|_, h, _| Some(*h + 10));
+        let initial = m.init_states().pop().unwrap();
+        let mut actions = Vec::new();
+        m.actions(&initial, &mut actions);
+        for a in actions {
+            let expected = m.next_state(&initial, a.clone());
+            for accept in [false, true] {
+                let mut parent = initial.clone();
+                let mut called = false;
+                let next = m.next_state_if(&mut parent, a.clone(), |candidate| {
+                    called = true;
+                    assert_eq!(Some(candidate), expected.as_ref());
+                    accept
+                });
+                assert_eq!(called, expected.is_some());
+                assert_eq!(parent, initial);
+                assert_eq!(next.as_ref(), if accept { expected.as_ref() } else { None });
+            }
+        }
+    }
+    let m = ActorModel::new((), ()).actor(Memoized::new(Machine, 1))
+        .init_network(Network::unordered_nonduplicating());
+    let base = m.init_states().pop().unwrap();
+    let deliver = |msg| ActorModelAction::Deliver { src: Id(0), dst: Id(0), msg };
+    let changed = m.next_state(&base, deliver(1)).unwrap();
+    assert_ne!(base.actor_states, changed.actor_states);
+    assert_eq!(fingerprint(&base.actor_states), fingerprint(&changed.actor_states));
+    for state in [&base, &changed, &base] {
+        let reply = m.next_state(state, deliver(2)).unwrap();
+        let messages = reply.network.all();
+        let repeats = messages.iter().filter(|e| *e.msg == state.actor_states[0].0).count();
+        let expected = if state.actor_states[0].0 == 0 { 2 } else { 1 };
+        assert_eq!(repeats, expected);
+    }
+    histories();
+}
+
+fn histories() {
+    let mut first: History<u8, Register<u8>, _> =
+        History::new(LinearizabilityTester::new(Register(0u8)));
+    first.on_invoke(0, RegisterOp::Read).unwrap();
+    assert!(first.is_consistent());
+    let old_hash = fingerprint(&first);
+    let mut fork = first.clone();
+    fork.on_return(0, RegisterRet::ReadOk(7)).unwrap();
+    assert!(!fork.is_consistent());
+    assert_ne!(old_hash, fingerprint(&fork));
+    assert_eq!(old_hash, fingerprint(&first));
+    assert!(first.is_consistent());
+    first.on_return(0, RegisterRet::ReadOk(0)).unwrap();
+    assert!(first.is_consistent());
+    assert!(first.on_return(0, RegisterRet::ReadOk(0)).is_err());
+    assert!(!first.is_consistent());
+}
