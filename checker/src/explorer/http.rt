@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+//! A bounded, one-request-per-connection HTTP server for the local debugger.
+
+use super::View;
+use crate::Checker;
+use std::any::Any;
+use std::fmt::Debug;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use stateright::Model;
+
+const MAX_CLIENTS: usize = 32;
+const MAX_HEADERS: usize = 65536;
+
+pub struct Server {
+    listener: TcpListener,
+    stopped: AtomicBool,
+}
+
+impl Server {
+    pub fn bind(address: impl ToSocketAddrs) -> io::Result<Self> {
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        Ok(Server { listener, stopped: AtomicBool::new(false) })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Stops accepting requests, cancelling and joining a check started by `serve_with_check`.
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn serve_with_check<M>(&self, start: impl FnOnce() -> Checker<M>) -> io::Result<()>
+    where
+        M: Model + Any,
+        M::State: Clone + Debug,
+        M::Action: Clone + Debug,
+    {
+        let checker = start();
+        let result = self.serve(&View::checking(&checker));
+        checker.cancel();
+        let _ = checker.join();
+        result
+    }
+
+    /// Read headers incrementally so an idle browser connection cannot prevent a second
+    /// tab loading. Render model data on the caller's thread only when requested.
+    pub fn serve<M>(&self, view: &View<'_, M>) -> io::Result<()>
+    where
+        M: Model,
+        M::State: Clone + Debug,
+        M::Action: Clone + Debug,
+    {
+        let mut clients = Vec::new();
+        while !self.stopped.load(Ordering::Acquire) {
+            while clients.len() < MAX_CLIENTS {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(true)?;
+                        clients.push(Client { stream, bytes: Vec::new(), since: Instant::now() });
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::ConnectionAborted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut i = 0;
+            while i < clients.len() {
+                // A bad request or disconnected socket only closes that client.
+                if clients[i].pending(view).unwrap_or(false) {
+                    i += 1;
+                } else {
+                    clients.swap_remove(i);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+struct Client {
+    stream: TcpStream,
+    bytes: Vec<u8>,
+    since: Instant,
+}
+
+impl Client {
+    fn pending<M>(&mut self, view: &View<'_, M>) -> io::Result<bool>
+    where
+        M: Model,
+        M::State: Clone + Debug,
+        M::Action: Clone + Debug,
+    {
+        if self.since.elapsed() >= Duration::from_secs(5) {
+            return Ok(false);
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = match self.stream.read(&mut buf) {
+                Ok(0) => return Ok(false),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let start = self.bytes.len().saturating_sub(3);
+            self.bytes.extend_from_slice(&buf[..n]);
+            if self.bytes.len() > MAX_HEADERS {
+                reply(&mut self.stream, "431 Request Header Fields Too Large", "text/plain", "")?;
+                return Ok(false);
+            }
+            if self.bytes[start..].windows(4).any(|s| s == b"\r\n\r\n") {
+                let line = self.bytes.split(|b| *b == b'\n').next().unwrap_or(&[]);
+                let request = std::str::from_utf8(line).unwrap_or("");
+                respond(&mut self.stream, view, request)?;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+fn respond<M>(stream: &mut TcpStream, view: &View<'_, M>, line: &str) -> io::Result<()>
+where
+    M: Model,
+    M::State: Clone + Debug,
+    M::Action: Clone + Debug,
+{
+    let mut words = line.split_whitespace();
+    let method = words.next();
+    let url = words.next();
+    if !matches!(words.next(), Some("HTTP/1.0") | Some("HTTP/1.1")) || words.next().is_some() {
+        return reply(stream, "400 Bad Request", "text/plain", "");
+    }
+    match (method, url) {
+        (Some("GET"), Some("/")) => reply(stream, "200 OK", "text/html", include_str!("../ui/index.htm")),
+        (Some("GET"), Some("/app.css")) => reply(stream, "200 OK", "text/css", include_str!("../ui/app.css")),
+        (Some("GET"), Some("/app.js")) => reply(stream, "200 OK", "text/javascript", include_str!("../ui/app.js")),
+        (Some("GET"), Some("/.status")) => reply(stream, "200 OK", "application/json", &view.status().render()),
+        (Some("GET"), Some(path)) if path == "/.states" || path.starts_with("/.states/") => {
+            match view.states(&path[8..]) {
+                Ok(rows) => reply(stream, "200 OK", "application/json", &rows.render()),
+                Err(e) => reply(stream, "404 Not Found", "text/plain", &e),
+            }
+        }
+        _ => reply(stream, "404 Not Found", "text/plain", ""),
+    }
+}
+
+fn reply(stream: &mut TcpStream, status: &str, mime: &str, body: &str) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let headers = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}; charset=utf-8\r\nContent-Length: {}\r\n\
+         Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'self'; img-src data:; frame-ancestors 'none'\r\n\r\n",
+        status, mime, body.len()
+    );
+    stream.write_all(headers.as_bytes())?;
+    stream.write_all(body.as_bytes())
+}

@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "sr_checker",
     deps = [
+        "//json:sr_json",
         "//stateright",
         "@rattle//library/std",
     ],

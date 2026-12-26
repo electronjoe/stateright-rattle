@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+//! Ported from Stateright-TL's src/explorer.rs. All sockets are loopback and ephemeral.
+
+mod actors;
+mod http;
+
+use checker_models::{BinaryClock, DGraph, Net};
+use sr_checker::{Check, Path, UniformChooser};
+use sr_checker::explorer::View;
+use sr_json::Value;
+use stateright::{Model, Property};
+
+fn main() {
+    clock();
+    local_verdicts();
+    detour();
+    lazy();
+    cycle_and_simulation();
+    actors::smoke_test_states();
+    http::run();
+}
+
+fn clock() {
+    let empty = Vec::new();
+    let view = View::browse(&BinaryClock, &empty);
+    assert!(view.status().get("check").is_none());
+    assert_eq!(view.states("").unwrap(), view.states("/").unwrap());
+    assert_eq!(view.states("/").unwrap().render(),
+        r#"[{"actionIndex":0,"state":"0"},{"actionIndex":1,"state":"1"}]"#);
+    assert_eq!(view.states("/1/0/").unwrap().render(),
+        r#"[{"actionIndex":0,"action":"GoHigh","outcome":"1","state":"1"}]"#);
+    assert_eq!(view.states("/one/two/three").unwrap_err(), "Unable to parse action indices /one/two/three");
+    assert_eq!(view.states("/1/2/3").unwrap_err(), "Unable to find state following action indices /1/2/3");
+    for path in ["/0//0", "/-1", "0/1", "/9999999999999999999999999999999", "/2", "/0/2"] {
+        assert!(view.states(path).is_err());
+    }
+    assert!(Path::try_from_indices(&BinaryClock, [0, 1]).is_none());
+    assert_eq!(Path::try_from_indices(&BinaryClock, [1, 0]).unwrap().into_states(), vec![1, 0]);
+}
+
+fn local_verdicts() {
+    let net = Net(vec![0], vec![(0, 1), (0, 255)], None);
+    let properties = vec![
+        Property::always("not one", |_, s| *s != 1),
+        Property::sometimes("one", |_, s| *s == 1),
+        Property::eventually("later", |_, _| panic!("evaluated a temporal predicate")),
+        Property::always_reachable("reachable", |_, _| panic!("evaluated reachability")),
+    ];
+    let view = View::browse(&net, &properties);
+    let roots = view.states("").unwrap();
+    let root = &roots.as_list().unwrap()[0];
+    assert!(root.get("fingerprint").is_none());
+    for p in root.get("properties").unwrap().as_list().unwrap() {
+        assert_eq!(p.get("verdict"), Some(&Value::text("Unknown")));
+    }
+    let rows = view.states("/0").unwrap();
+    let actions = rows.as_list().unwrap();
+    let actual = actions[0].get("properties").unwrap().as_list().unwrap();
+    for (i, expected) in ["Violated", "Satisfied", "Unknown", "Unknown"].iter().enumerate() {
+        assert_eq!(actual[i].get("verdict"), Some(&Value::text(expected)));
+    }
+    assert_eq!(actions[1].render(), r#"{"actionIndex":1,"action":"255"}"#);
+    assert_eq!(rows, view.states("/0/1").unwrap());
+}
+
+fn detour() {
+    let model = Net(vec![0], vec![(0, 1), (0, 2), (1, 2)], Some(1));
+    let done = model.clone().checker().spawn_bfs().join();
+    let spec = model.properties();
+    for view in [View::browse(&model, &spec), View::checking(&done)] {
+        let rows = view.states("/0").unwrap();
+        let choices = rows.as_list().unwrap();
+        assert!(choices[0].get("properties").is_none());
+        assert!(choices[1].get("properties").is_some());
+        let next = view.states("/0/0").unwrap();
+        let two = &next.as_list().unwrap()[0];
+        assert_eq!(two.get("state"), Some(&Value::text("2")));
+        assert!(two.get("properties").is_none());
+    }
+}
+
+struct Lazy;
+
+impl Model for Lazy {
+    type State = usize;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &usize, a: &mut Vec<()>) {
+        assert_eq!(*s, 0, "queried actions for an unrequested state");
+        a.push(());
+    }
+
+    fn next_state(&self, s: &usize, _: ()) -> Option<usize> {
+        Some(*s + 1)
+    }
+}
+
+fn lazy() {
+    let empty = Vec::new();
+    let view = View::browse(&Lazy, &empty);
+    assert!(view.status().get("model").is_some());
+    assert_eq!(view.states("").unwrap().as_list().unwrap().len(), 1);
+    assert_eq!(view.states("/0").unwrap().as_list().unwrap().len(), 1);
+}
+
+fn cycle_and_simulation() {
+    let graph = || DGraph::with_property(Property::eventually("odd", |_, s| *s % 2 == 1))
+        .with_path(vec![0, 2, 4, 2]);
+    let bfs = graph().checker().spawn_bfs().join();
+    let sim = graph().checker().spawn_simulation(0, UniformChooser).join();
+    for checker in [&bfs, &sim] {
+        let status = View::checking(checker).status();
+        let report = status.get("check").unwrap();
+        assert_eq!(report.get("unique").unwrap().is_null(), !checker.checks_reachability());
+        let property = &report.get("properties").unwrap().as_list().unwrap()[0];
+        assert_eq!(property.get("loopStart"), Some(&Value::number(1)));
+        assert_eq!(property.get("path"), Some(&Value::text("0/0/0/0")));
+        assert_eq!(property.get("verdict"), Some(&Value::text("Violated")));
+    }
+}

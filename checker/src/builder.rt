@@ -9,6 +9,16 @@ use stateright::Model;
 /// Lets you write `model.checker()`.
 pub trait Check: Model {
     fn checker(self) -> CheckerBuilder<Self>;
+
+    /// Serve Explorer on this thread, without starting a search.
+    fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
+    where
+        Self: std::any::Any,
+        Self::State: Clone + std::fmt::Debug,
+        Self::Action: Clone + std::fmt::Debug,
+    {
+        crate::explorer::serve(address, self)
+    }
 }
 
 impl<M: Model> Check for M {

@@ -11,6 +11,12 @@ fn main() {
 
 fn timers(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let address = example_cli::explorer_address(args);
+        let network = args.next_or(Network::unordered_nonduplicating())?;
+        let depth = args.next_or(0)?;
+        return example_cli::explore(address, model(3, network).checker().target_max_depth(depth));
+    }
     match command.as_str() {
         "check" => {
             let network = args.next_or(Network::unordered_nonduplicating())?;
@@ -26,6 +32,7 @@ fn timers(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  timers explore [ADDRESS] [NETWORK] [DEPTH]");
             println!("  timers check [NETWORK] [DEPTH]");
             println!("NETWORK: {}", Network::<PingerMsg>::names().join(" | "));
             println!("Without DEPTH it runs until you stop it or it is out of memory.");

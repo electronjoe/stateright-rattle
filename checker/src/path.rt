@@ -51,6 +51,15 @@ impl<State: Clone, Action: Clone> Path<State, Action> {
         Ok(Path { steps, loop_start: None })
     }
 
+    /// Like Stateright-TL's fallible Explorer replay. Ignored actions repeat the state.
+    pub fn try_from_indices<M>(model: &M, indices: impl IntoIterator<Item = usize>) -> Option<Self>
+    where
+        M: Model<State = State, Action = Action>,
+    {
+        let path: Vec<usize> = indices.into_iter().collect();
+        Self::from_action_indices(model, &path).ok()
+    }
+
     /// Follows actions by value. `None` if the model can't take one of them, or can't start there.
     pub fn from_actions<M>(model: &M, init: State, actions: &[Action]) -> Option<Self>
     where

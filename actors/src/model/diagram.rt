@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+//! Sequence diagrams and transition summaries, ported from Stateright-TL's actor/model.rs.
+
+use super::{Actor, ActorModel, ActorModelAction, ActorModelState, Command, Id, Out, react};
+use std::collections::BTreeMap;
+
+type Action<A> = ActorModelAction<<A as Actor>::Msg, <A as Actor>::Timer, <A as Actor>::Random>;
+
+/// Replay a single reaction without mutating the state or network. The same commands give
+/// both the step description and the origin of each later delivery arrow.
+fn reaction<A: Actor, C, H: Clone>(
+    model: &ActorModel<A, C, H>,
+    state: &ActorModelState<A, H>,
+    action: &Action<A>,
+) -> Option<(Id, Option<A::State>, Out<A>)> {
+    use ActorModelAction::*;
+    let id = match action {
+        Drop(_) => return None,
+        Deliver { dst, .. } => *dst,
+        Timeout(id, _) | Recover(id) | Crash(id) => *id,
+        SelectRandom { actor, .. } => *actor,
+    };
+    let i = usize::from(id);
+    let actor = model.actors.get(i)?;
+    let previous = &**state.actor_states.get(i)?;
+    let mut out = Out::new();
+    let next = match action {
+        Drop(_) | Crash(_) => None,
+        Deliver { src, msg, .. } => {
+            if *state.crashed.get(i)? {
+                return None;
+            }
+            react(previous, |s| actor.on_msg(id, s, *src, msg.clone(), &mut out))
+        }
+        Timeout(_, timer) => react(previous, |s| actor.on_timeout(id, s, timer, &mut out)),
+        SelectRandom { random, .. } => react(previous, |s| actor.on_random(id, s, random, &mut out)),
+        Recover(_) => Some(actor.on_start(id, state.actor_storages.get(i)?, &mut out)),
+    };
+    Some((id, next, out))
+}
+
+pub(super) fn describe<A: Actor, C, H: Clone>(
+    model: &ActorModel<A, C, H>,
+    state: &ActorModelState<A, H>,
+    action: &Action<A>,
+) -> Option<String> {
+    if let ActorModelAction::Drop(e) = action {
+        return Some(format!("DROP: {:?}", e));
+    }
+    let (id, next, out) = reaction(model, state, action)?;
+    let previous = &*state.actor_states[usize::from(id)];
+    let change = match next {
+        Some(s) => format!("NEXT_STATE: {:#?}\n\nPREV_STATE: {:#?}\n", s, previous),
+        None => format!("UNCHANGED: {:#?}\n", previous),
+    };
+    Some(format!("OUT: {:?}\n\n{}", out.commands, change))
+}
+
+/// Actor names and messages are data, even when they contain markup.
+fn xml(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ if c < ' ' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(super) fn draw<A: Actor, C, H: Clone>(
+    model: &ActorModel<A, C, H>,
+    steps: &[(ActorModelState<A, H>, Option<Action<A>>)],
+) -> Option<String> {
+    use ActorModelAction::*;
+    let mut names = Vec::new();
+    let mut spacing = 100usize;
+    for (i, actor) in model.actors.iter().enumerate() {
+        let name = actor.name();
+        let label = if name.is_empty() { i.to_string() } else { format!("{} {}", i, name) };
+        spacing = spacing.max(label.len().checked_mul(10)?);
+        names.push(label);
+    }
+    let width = names.len().checked_mul(spacing)?.checked_add(300)?;
+    let height = steps.len().checked_mul(30)?;
+    let x = |id: Id| usize::from(id).min(names.len()) * spacing;
+    let mut svg = format!(
+        "<svg width='{}' height='{}' viewBox='-20 -20 {} {}' xmlns='http://www.w3.org/2000/svg' \
+         font-family='monospace' font-size='13' fill='#132741'>\
+         <defs><marker id='arrow' markerWidth='12' markerHeight='10' refX='12' refY='5' orient='auto'>\
+         <polygon fill='#005d61' points='0 0, 12 5, 0 10'/></marker></defs>",
+        width, height, width.checked_add(20)?, height.checked_add(20)?
+    );
+    for (i, name) in names.iter().enumerate() {
+        let at = i * spacing;
+        svg.push_str(&format!(
+            "<line x1='{}' y1='0' x2='{}' y2='{}' class='svg-actor-timeline' stroke='#9cb0c0'/>\n\
+             <text x='{}' y='0' class='svg-actor-label'>{}</text>\n",
+            at, at, height, at, xml(name)
+        ));
+    }
+    let mut sent = BTreeMap::new();
+    let mut labels = String::new();
+    for (index, (state, step)) in steps.iter().enumerate() {
+        let Some(action) = step else {
+            continue;
+        };
+        let Some((id, _, out)) = reaction(model, state, action) else {
+            continue;
+        };
+        let y = (index + 1) * 30;
+        let label = match action {
+            Deliver { src, msg, .. } => {
+                let from = sent.get(&(*src, id, msg.clone())).copied().unwrap_or(0);
+                svg.push_str(&format!(
+                    "<line x1='{}' x2='{}' y1='{}' y2='{}' marker-end='url(#arrow)' \
+                     class='svg-event-line' stroke='#005d61'/>\n",
+                    x(*src), x(id), from, y
+                ));
+                format!("{:?}", msg)
+            }
+            Drop(_) => continue,
+            Timeout(_, timer) => format!("Timeout({:?})", timer),
+            Crash(_) => "Crash".to_string(),
+            Recover(_) => "Recover".to_string(),
+            SelectRandom { random, .. } => format!("Random({:?})", random),
+        };
+        if !matches!(action, Deliver { .. }) {
+            svg.push_str(&format!(
+                "<circle cx='{}' cy='{}' r='6' class='svg-event-shape' fill='#005d61'/>\n",
+                x(id), y
+            ));
+        }
+        for command in out.commands {
+            if let Command::Send(dst, msg) = command {
+                sent.insert((id, dst, msg), y);
+            }
+        }
+        labels.push_str(&format!(
+            "<text x='{}' y='{}' class='svg-event-label'>{}</text>\n",
+            x(id) + 8, y, xml(&label)
+        ));
+    }
+    svg.push_str(&labels);
+    svg.push_str("</svg>\n");
+    Some(svg)
+}

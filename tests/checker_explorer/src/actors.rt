@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+use sr_actors::{Actor, ActorModel, Id, Network, Out};
+use sr_checker::explorer::View;
+use sr_json::Value;
+use std::borrow::Cow;
+
+struct Player;
+
+impl Actor for Player {
+    type State = u32;
+    type Msg = &'static str;
+    type Timer = ();
+    type Storage = ();
+    type Random = ();
+
+    fn name(&self) -> String {
+        "<Player & 1>".to_string()
+    }
+
+    fn on_start(&self, id: Id, _: &Option<()>, out: &mut Out<Self>) -> u32 {
+        if id == Id(0) {
+            out.send(Id(1), "Ping<0>");
+        }
+        0
+    }
+
+    fn on_msg(&self, _: Id, state: &mut Cow<u32>, src: Id, _: &'static str, out: &mut Out<Self>) {
+        *state.to_mut() += 1;
+        out.send(src, "Pong");
+    }
+}
+
+pub fn smoke_test_states() {
+    let model = ActorModel::new((), ()).actor(Player).actor(Player)
+        .init_network(Network::unordered_nonduplicating()).lossy(true);
+    let empty = Vec::new();
+    let view = View::browse(&model, &empty);
+    let roots = view.states("").unwrap();
+    let svg = roots.as_list().unwrap()[0].get("svg").unwrap().as_str().unwrap();
+    assert!(svg.contains("&lt;Player &amp; 1&gt;"));
+    let rows = view.states("/0").unwrap();
+    let actions = rows.as_list().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert!(actions[0].get("outcome").unwrap().as_str().unwrap().starts_with("DROP: Envelope"));
+    assert_eq!(actions[1].get("action"), Some(&Value::text("Id(0) → \"Ping<0>\" → Id(1)")));
+    assert_eq!(actions[1].get("outcome"),
+        Some(&Value::text("OUT: [Send(Id(0), \"Pong\")]\n\nNEXT_STATE: 1\n\nPREV_STATE: 0\n")));
+    let rows = view.states("/0/1").unwrap();
+    let svg = rows.as_list().unwrap()[1].get("svg").unwrap().as_str().unwrap();
+    assert!(svg.contains("Ping&lt;0&gt;"));
+    assert!(svg.contains("y1='30' y2='60' marker-end='url(#arrow)'"));
+}

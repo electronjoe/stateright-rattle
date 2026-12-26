@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+use checker_models::{BinaryClock, DGraph};
+use sr_checker::{Check, Path};
+use sr_checker::explorer::{Server, View, serve_with_check};
+use sr_json::{Value, parse};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+use stateright::Property;
+
+pub fn run() {
+    bind_failure_prevents_the_check_from_starting();
+    manual_and_invalid_requests();
+    check_without_progress_updates_still_serves_final_report();
+    can_follow_a_discovery_during_and_after_a_check();
+    concurrent_clients_and_shutdown();
+}
+
+fn request(address: SocketAddr, method: &str, path: &str, status: &str) -> String {
+    let mut client = TcpStream::connect(address).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(client, "{} {} HTTP/1.1\r\nHost: localhost\r\n", method, path).unwrap();
+    client.write_all(b"\r\n").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(status), "unexpected response {}", head);
+    assert!(head.contains(&format!("Content-Length: {}", body.len())));
+    body.to_string()
+}
+
+fn get(address: SocketAddr, path: &str) -> Value {
+    parse(&request(address, "GET", path, "200 OK")).unwrap()
+}
+
+fn report(address: SocketAddr) -> Value {
+    get(address, "/.status").get("check").unwrap().clone()
+}
+
+fn bind_failure_prevents_the_check_from_starting() {
+    let server = Server::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    assert!(serve_with_check::<BinaryClock>(address, || panic!("check started")).is_err());
+}
+
+fn manual_and_invalid_requests() {
+    let server = Arc::new(Server::bind("127.0.0.1:0").unwrap());
+    let address = server.local_addr().unwrap();
+    let stop = Arc::clone(&server);
+    let runner = thread::spawn(move || server.serve(&View::browse(&BinaryClock, &[])).unwrap());
+    // A speculative connection with no request must not block active tabs.
+    let _idle = TcpStream::connect(address).unwrap();
+    assert!(get(address, "/.status").get("check").is_none());
+    assert!(request(address, "GET", "/", "200 OK").contains("Stateright Explorer"));
+    assert!(request(address, "GET", "/app.js", "200 OK").contains("stateright.trace/1"));
+    assert!(request(address, "GET", "/app.css", "200 OK").contains("#diagram"));
+    assert!(request(address, "GET", "/.states/not-a-number", "404").contains("Unable to parse"));
+    assert!(request(address, "GET", "/.states/1/2", "404").contains("Unable to find"));
+    request(address, "GET", "/.statesfoo", "404");
+    request(address, "POST", "/.runtocompletion", "404");
+    assert_eq!(get(address, "/.states/1/0").as_list().unwrap().len(), 1);
+    stop.shutdown();
+    runner.join();
+}
+
+fn check_without_progress_updates_still_serves_final_report() {
+    let server = Arc::new(Server::bind("127.0.0.1:0").unwrap());
+    let address = server.local_addr().unwrap();
+    let stop = Arc::clone(&server);
+    let runner = thread::spawn(move || {
+        server.serve_with_check(|| BinaryClock.checker().spawn_bfs().join()).unwrap()
+    });
+    assert_eq!(report(address).get("status"), Some(&Value::text("Exhaustive")));
+    assert_eq!(get(address, "/.states").as_list().unwrap().len(), 2);
+    stop.shutdown();
+    runner.join();
+}
+
+fn can_follow_a_discovery_during_and_after_a_check() {
+    let server = Arc::new(Server::bind("127.0.0.1:0").unwrap());
+    let address = server.local_addr().unwrap();
+    let stop = Arc::clone(&server);
+    let gate = Arc::new(AtomicBool::new(false));
+    let resume = Arc::clone(&gate);
+    let runner = thread::spawn(move || {
+        server.serve_with_check(|| {
+            DGraph::with_properties(vec![
+                Property::sometimes("one", |_, s| *s == 1),
+                Property::always("in range", |_, s| *s <= 3),
+            ]).with_path(vec![0, 1, 2, 3]).checker().visitor(move |path: Path<u8, u8>| {
+                if *path.last_state() == 2 {
+                    while !gate.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }).spawn_dfs()
+        }).unwrap()
+    });
+    let start = Instant::now();
+    for running in [true, false] {
+        let snapshot = loop {
+            let r = report(address);
+            let properties = r.get("properties").unwrap().as_list().unwrap();
+            if r.get("running") == Some(&Value::Bool(running)) && !properties[0].get("path").unwrap().is_null() {
+                break r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        };
+        let properties = snapshot.get("properties").unwrap().as_list().unwrap();
+        assert_eq!(properties[0].get("verdict"), Some(&Value::text("Satisfied")));
+        let expected = if running { "Unknown" } else { "Satisfied" };
+        assert_eq!(properties[1].get("verdict"), Some(&Value::text(expected)));
+        let path = properties[0].get("path").unwrap().as_str().unwrap();
+        assert_eq!(path, "0/0");
+        let rows = get(address, "/.states/0");
+        assert_eq!(rows.as_list().unwrap()[0].get("state"), Some(&Value::text("1")));
+        resume.store(true, Ordering::Release);
+    }
+    stop.shutdown();
+    runner.join();
+}
+
+fn concurrent_clients_and_shutdown() {
+    let server = Arc::new(Server::bind("127.0.0.1:0").unwrap());
+    let address = server.local_addr().unwrap();
+    let stop = Arc::clone(&server);
+    let runner = thread::spawn(move || {
+        server.serve_with_check(|| BinaryClock.checker().spawn_on_demand()).unwrap()
+    });
+    let mut clients = Vec::new();
+    for _ in 0..24 {
+        clients.push(thread::spawn(move || {
+            assert_eq!(report(address).get("status"), Some(&Value::text("Running")));
+        }));
+    }
+    for client in clients {
+        client.join();
+    }
+    stop.shutdown();
+    runner.join();
+}

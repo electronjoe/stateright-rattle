@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stateright Explorer</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1><a href="/">Stateright Explorer</a></h1>
+    <span id="model"></span>
+    <a href="https://github.com/electronjoe/stateright-rattle/blob/main/docs/explorer.md">Guide</a>
+  </header>
+  <div role="alert" id="error" hidden></div>
+  <section id="check" hidden>
+    <div class="row">
+      <h2>Check results</h2>
+      <strong id="status"></strong>
+      <span id="counts"></span>
+    </div>
+    <ul id="discoveries"></ul>
+  </section>
+  <main>
+    <nav>
+      <h2>Path of actions</h2>
+      <p class="hint">Move with ↑ and ↓ or K and J.</p>
+      <ol id="path"></ol>
+      <h2>Next action choices</h2>
+      <ul id="choices"></ul>
+      <details>
+        <summary>Import temporal trace</summary>
+        <label for="trace-file">Preview a stateright.trace/1 file locally.</label>
+        <input type="file" accept=".json" id="trace-file">
+        <pre id="trace-prefix"></pre>
+        <pre id="trace-cycle"></pre>
+      </details>
+    </nav>
+    <article>
+      <div class="row">
+        <h2 id="title">Current state</h2>
+        <label><input type="checkbox" id="complete"> Complete state</label>
+        <label><input type="checkbox" id="compact"> Compact</label>
+      </div>
+      <section id="verdicts" hidden>
+        <h3>State verdicts</h3>
+        <ul id="local"></ul>
+      </section>
+      <div id="diagram" hidden><img alt="Sequence diagram of the selected path"></div>
+      <pre id="state">Choose an initial state to begin.</pre>
+    </article>
+  </main>
+</body>
+</html>

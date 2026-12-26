@@ -10,6 +10,11 @@ fn main() {
 
 fn two_phase(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let rms = args.next_or(2)?;
+        let address = example_cli::explorer_address(args);
+        return example_cli::explore(address, TwoPhaseSys { rms }.checker());
+    }
     match command.as_str() {
         "check" => {
             let rms = args.next_or(2)?;
@@ -35,6 +40,7 @@ fn two_phase(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  two-phase explore [RESOURCE_MANAGER_COUNT] [ADDRESS]");
             println!("  two-phase check [RESOURCE_MANAGER_COUNT]");
             println!("  two-phase check-sym [RESOURCE_MANAGER_COUNT]");
         }

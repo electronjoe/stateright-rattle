@@ -10,6 +10,11 @@ fn main() {
 
 fn increment_lock(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let threads = args.next_or(3)?;
+        let address = example_cli::explorer_address(args);
+        return example_cli::explore(address, IncrementLock(threads).checker());
+    }
     match command.as_str() {
         "check" => {
             let threads = args.next_or(3)?;
@@ -32,6 +37,7 @@ fn increment_lock(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  increment-lock explore [THREAD_COUNT] [ADDRESS]");
             println!("  increment-lock check [THREAD_COUNT]");
             println!("  increment-lock check-sym [THREAD_COUNT]");
         }

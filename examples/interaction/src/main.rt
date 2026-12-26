@@ -10,6 +10,10 @@ fn main() {
 
 fn interaction(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let address = example_cli::explorer_address(args);
+        return example_cli::explore(address, model().checker().target_max_depth(30));
+    }
     match command.as_str() {
         // Fails, as in the original: a message can be late forever.
         "check" => model()
@@ -21,6 +25,7 @@ fn interaction(args: &mut Args) -> Result<(), String> {
             .verify_properties()?,
         _ => {
             println!("USAGE:");
+            println!("  interaction explore [ADDRESS]");
             println!("  interaction check");
         }
     }

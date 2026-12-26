@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+//! Stateright-TL's Explorer HTTP API. Use `serve` to browse, `serve_with_spec` to evaluate
+//! state predicates, or `serve_with_check` to follow a search and replay its discoveries.
+//! The model may be called on this thread while its workers are running.
+
+mod http;
+
+pub use http::Server;
+use crate::{Checker, Path, Status, Verdict};
+use sr_json::Value;
+use std::any::{Any, type_name};
+use std::fmt::Debug;
+use std::io;
+use std::net::ToSocketAddrs;
+use stateright::{Expectation, Model, Property};
+
+pub fn serve<M>(address: impl ToSocketAddrs, model: &M) -> io::Result<()>
+where
+    M: Model + Any,
+    M::State: Clone + Debug,
+    M::Action: Clone + Debug,
+{
+    serve_with_spec(address, model, &[])
+}
+
+/// Only violated invariants and witnessed `sometimes` properties have local verdicts.
+pub fn serve_with_spec<M>(
+    address: impl ToSocketAddrs,
+    model: &M,
+    properties: &[Property<M>],
+) -> io::Result<()>
+where
+    M: Model + Any,
+    M::State: Clone + Debug,
+    M::Action: Clone + Debug,
+{
+    Server::bind(address)?.serve(&View::browse(model, properties))
+}
+
+/// Bind before starting workers. After completion the report remains available.
+pub fn serve_with_check<M>(
+    address: impl ToSocketAddrs,
+    start: impl FnOnce() -> Checker<M>,
+) -> io::Result<()>
+where
+    M: Model + Any,
+    M::State: Clone + Debug,
+    M::Action: Clone + Debug,
+{
+    Server::bind(address)?.serve_with_check(start)
+}
+
+/// An Explorer session usable from an embedded server or directly by a test.
+pub struct View<'a, M: Model> {
+    model: &'a M,
+    properties: &'a [Property<M>],
+    checker: Option<&'a Checker<M>>,
+    name: &'a str,
+}
+
+impl<'a, M: Model> View<'a, M> {
+    pub fn browse(model: &'a M, properties: &'a [Property<M>]) -> Self
+    where
+        M: Any,
+    {
+        View::named(type_name::<M>(), model, properties)
+    }
+
+    /// Use a display name for borrowed models that do not implement `Any`.
+    pub fn named(name: &'a str, model: &'a M, properties: &'a [Property<M>]) -> Self {
+        View { model, properties, checker: None, name }
+    }
+
+    pub fn checking(checker: &'a Checker<M>) -> Self
+    where
+        M: Any,
+    {
+        View {
+            model: checker.model(),
+            properties: checker.properties(),
+            checker: Some(checker),
+            name: type_name::<M>(),
+        }
+    }
+
+    /// Snapshot the check before looking at discoveries. If the last worker finished
+    /// meanwhile we report Running once more, never a verdict missing its witness.
+    pub fn status(&self) -> Value {
+        let mut root = vec![("model", Value::text(self.name))];
+        if let Some(checker) = self.checker {
+            let status = checker.status();
+            let running = status == Status::Running;
+            let discoveries = checker.indices();
+            let mut properties = Vec::new();
+            for p in self.properties {
+                let discovery = discoveries.get(p.name);
+                let verdict = checker.assess(p, discovery.is_some(), !running);
+                let mut path = Value::Null;
+                let mut start = Value::Null;
+                if let Some((indices, cycle)) = discovery {
+                    let mut text = String::new();
+                    for i in indices {
+                        if !text.is_empty() {
+                            text.push('/');
+                        }
+                        text.push_str(&i.to_string());
+                    }
+                    path = Value::Text(text);
+                    if let Some(i) = cycle {
+                        start = Value::number(*i);
+                    }
+                }
+                properties.push(Value::object(vec![
+                    ("name", Value::text(p.name)),
+                    ("verdict", Value::Text(format!("{:?}", verdict))),
+                    ("path", path),
+                    ("loopStart", start),
+                ]));
+            }
+            let unique = if checker.checks_reachability() {
+                Value::number(checker.unique_state_count())
+            } else {
+                Value::Null
+            };
+            root.push(("check", Value::object(vec![
+                ("status", Value::Text(format!("{:?}", status))),
+                ("running", Value::Bool(running)),
+                ("states", Value::number(checker.state_count())),
+                ("unique", unique),
+                ("depth", Value::number(checker.max_depth())),
+                ("properties", Value::List(properties)),
+            ])));
+        }
+        Value::object(root)
+    }
+}
+
+impl<'a, M: Model> View<'a, M>
+where
+    M::State: Clone + Debug,
+    M::Action: Clone + Debug,
+{
+    /// Follow the path after `/.states`. The first index chooses an initial state.
+    pub fn states(&self, path: &str) -> Result<Value, String> {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let mut rows = Vec::new();
+        if path.is_empty() {
+            for (i, init) in self.model.init_states().into_iter().enumerate() {
+                let mut fields = vec![("actionIndex", Value::number(i))];
+                self.describe(&mut fields, &init, true);
+                if let Some(svg) = self.model.as_svg(&[(init, None)]) {
+                    fields.push(("svg", Value::Text(svg)));
+                }
+                rows.push(Value::object(fields));
+            }
+            return Ok(Value::List(rows));
+        }
+
+        let invalid = || format!("Unable to parse action indices {}", path);
+        let mut indices = Vec::new();
+        for part in path.strip_prefix('/').ok_or_else(|| invalid())?.split('/') {
+            indices.push(part.parse::<usize>().map_err(|_| invalid())?);
+        }
+        let mut steps = Path::from_action_indices(self.model, &indices)
+            .map_err(|_| format!("Unable to find state following action indices {}", path))?
+            .into_vec();
+        // An excluded ancestor prunes this path for the checker, even on re-entry.
+        let visible = self.properties.is_empty() || steps.iter().all(|(s, _)| self.model.within_boundary(s));
+        let last = steps.len() - 1;
+        let mut actions = Vec::new();
+        self.model.actions(&steps[last].0, &mut actions);
+        for (i, action) in actions.into_iter().enumerate() {
+            let mut fields = vec![
+                ("actionIndex", Value::number(i)),
+                ("action", Value::Text(self.model.format_action(&action))),
+            ];
+            if let Some(state) = self.model.next_state(&steps[last].0, action.clone()) {
+                if let Some(outcome) = self.model.format_step(&steps[last].0, action.clone()) {
+                    fields.push(("outcome", Value::Text(outcome)));
+                }
+                self.describe(&mut fields, &state, visible);
+                steps[last].1 = Some(action);
+                steps.push((state, None));
+                if let Some(svg) = self.model.as_svg(&steps) {
+                    fields.push(("svg", Value::Text(svg)));
+                }
+                steps.pop();
+                steps[last].1 = None;
+            }
+            rows.push(Value::object(fields));
+        }
+        Ok(Value::List(rows))
+    }
+
+    fn describe(&self, fields: &mut Vec<(&'static str, Value)>, state: &M::State, visible: bool) {
+        fields.push(("state", Value::Text(format!("{:#?}", state))));
+        if !visible || self.properties.is_empty() || !self.model.within_boundary(state) {
+            return;
+        }
+        let mut results = Vec::new();
+        for p in self.properties {
+            let verdict = match p.expectation {
+                Expectation::Always if !(p.condition)(self.model, state) => Verdict::Violated,
+                Expectation::Sometimes if (p.condition)(self.model, state) => Verdict::Satisfied,
+                _ => Verdict::Unknown,
+            };
+            results.push(Value::object(vec![
+                ("name", Value::text(p.name)),
+                ("verdict", Value::Text(format!("{:?}", verdict))),
+            ]));
+        }
+        fields.push(("properties", Value::List(results)));
+    }
+}

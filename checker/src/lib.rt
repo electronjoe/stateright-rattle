@@ -15,6 +15,7 @@ mod bits;
 mod builder;
 mod checker;
 mod control;
+pub mod explorer;
 mod falsify;
 mod fingerprint;
 mod has_discoveries;

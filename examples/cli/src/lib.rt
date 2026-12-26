@@ -43,3 +43,19 @@ pub fn threads() -> usize {
         Err(_) => 1,
     }
 }
+
+/// Bind on loopback by default. A caller may select a different address explicitly.
+pub fn explorer_address(args: &mut Args) -> String {
+    args.subcommand().unwrap_or_else(|| "127.0.0.1:3000".to_string())
+}
+
+pub fn explore<M>(address: String, builder: sr_checker::CheckerBuilder<M>) -> Result<(), String>
+where
+    M: stateright::Model + std::any::Any + Send + Sync + 'static,
+    M::State: std::hash::Hash + Clone + PartialEq + std::fmt::Debug + Send + 'static,
+    M::Action: Clone + PartialEq + std::fmt::Debug,
+{
+    let server = sr_checker::explorer::Server::bind(address).map_err(|e| e.to_string())?;
+    println!("Stateright Explorer at http://{}/", server.local_addr().map_err(|e| e.to_string())?);
+    server.serve_with_check(|| builder.spawn_dfs()).map_err(|e| e.to_string())
+}

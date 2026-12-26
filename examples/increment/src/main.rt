@@ -10,6 +10,11 @@ fn main() {
 
 fn increment(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let threads = args.next_or(3)?;
+        let address = example_cli::explorer_address(args);
+        return example_cli::explore(address, Increment(threads).checker());
+    }
     match command.as_str() {
         "check" => {
             let threads = args.next_or(3)?;
@@ -32,6 +37,7 @@ fn increment(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  increment explore [THREAD_COUNT] [ADDRESS]");
             println!("  increment check [THREAD_COUNT]");
             println!("  increment check-sym [THREAD_COUNT]");
         }

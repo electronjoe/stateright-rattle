@@ -1,4 +1,5 @@
 #![dialect(Rust)]
+mod diagram;
 use crate::{Actor, ActorModelState, Command, Envelope, Id, Network, Out, react};
 use stateright::{Expectation, Fairness, Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
@@ -348,6 +349,14 @@ impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
 
     fn within_boundary(&self, state: &Self::State) -> bool {
         (self.within_boundary)(&self.cfg, state)
+    }
+
+    fn format_step(&self, state: &Self::State, action: Self::Action) -> Option<String> {
+        diagram::describe(self, state, &action)
+    }
+
+    fn as_svg(&self, steps: &[(Self::State, Option<Self::Action>)]) -> Option<String> {
+        diagram::draw(self, steps)
     }
 
     fn format_action(&self, action: &Self::Action) -> String {

@@ -11,6 +11,12 @@ fn main() {
 
 fn raft(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "explore" {
+        let servers = args.next_or(3)?;
+        let address = example_cli::explorer_address(args);
+        let network = args.next_or(Network::unordered_nonduplicating())?;
+        return example_cli::explore(address, model(servers, network).checker().target_max_depth(12));
+    }
     match command.as_str() {
         "check" => {
             let servers = args.next_or(3)?;
@@ -26,6 +32,7 @@ fn raft(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  raft explore [SERVER_COUNT] [ADDRESS] [NETWORK]");
             println!("  raft check [SERVER_COUNT] [DEPTH] [NETWORK]");
             println!("NETWORK: {}", Network::<RaftMessage>::names().join(" | "));
         }
