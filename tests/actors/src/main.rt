@@ -3,6 +3,7 @@
 
 mod any;
 mod clock;
+mod json;
 mod link;
 mod model;
 mod network;
@@ -17,6 +18,7 @@ fn main() {
     model::test();
     any::test();
     clock::test();
+    json::test();
     link::test();
     registers::test();
     spawn::test();

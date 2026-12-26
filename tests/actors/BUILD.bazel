@@ -5,6 +5,10 @@ rattle_binary(
     deps = [
         "//actors:sr_actors",
         "//checker:sr_checker",
+        "//examples/linearizable_register:linearizable_register_model",
+        "//examples/lww_register:lww_register_model",
+        "//examples/paxos:paxos_model",
+        "//examples/udp:example_udp",
         "//semantics:sr_semantics",
         "//stateright",
         "//tests/support:test_support",

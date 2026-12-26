@@ -4,6 +4,7 @@ rattle_library(
     name = "linearizable_register_model",
     deps = [
         "//actors:sr_actors",
+        "//examples/udp:example_udp",
         "//semantics:sr_semantics",
         "//stateright",
         "@rattle//library/std",
@@ -17,6 +18,7 @@ rattle_binary(
         "//actors:sr_actors",
         "//checker:sr_checker",
         "//examples/cli:example_cli",
+        "//examples/udp:example_udp",
         "@rattle//library/std",
     ],
 )

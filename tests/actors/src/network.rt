@@ -1,10 +1,13 @@
 #![dialect(Rust)]
 use sr_actors::{ActorModel, Envelope, Id, Network, Script, majority, model_peers};
+use sr_actors::{Command, LossyNetwork, Out, is_no_op, is_no_op_with_timer, model_timeout, peer_ids};
 use stateright::Property;
+use std::borrow::Cow;
 use test_support::graph;
 
 pub fn test() {
     helpers();
+    reactions();
     names();
     lists();
     script();
@@ -17,8 +20,29 @@ fn helpers() {
     assert!(majority(4) == 3);
     assert!(majority(5) == 3);
     assert!(model_peers(1, 3) == vec![Id(0), Id(2)]);
+    let ids = Id::vec_from(0usize..3);
+    assert!(peer_ids(ids[1], &ids).copied().collect::<Vec<_>>() == model_peers(1, 3));
+    let m = ActorModel::<Script<char>>::new((), ()).lossy_network(LossyNetwork::Yes);
+    assert!(m.lossy && !m.lossy_network(LossyNetwork::No).lossy);
     assert!(Id::first(2) == vec![Id(0), Id(1)]);
     assert!(format!("{:#?}", Id(3)) == "Id(3)");
+}
+
+fn reactions() {
+    let mut out = Out::<Script<char>>::default();
+    let s = Cow::Borrowed(&0usize);
+    assert!(is_no_op(&s, &out));
+    out.set_timer((), model_timeout());
+    assert!(!is_no_op(&s, &out) && is_no_op_with_timer(&s, &out, &()));
+    assert!(!is_no_op_with_timer(&Cow::Owned(0), &out, &()));
+    let mut inner = Out::<Script<char>>::new();
+    let ids = Id::first(3);
+    inner.broadcast(peer_ids(Id(1), &ids), &'x');
+    out.append(&mut inner);
+    assert!(inner.is_empty() && out.len() == 3);
+    assert!(!is_no_op_with_timer(&s, &out, &()));
+    let copy = out.into_iter().collect::<Out<Script<char>>>();
+    assert!(copy[1] == Command::Send(Id(0), 'x') && copy[2] == Command::Send(Id(2), 'x'));
 }
 
 fn names() {
@@ -51,6 +75,14 @@ fn lists() {
     assert!(n.len() == 2 && values(n.all()) == "AB" && values(n.deliverable()) == "AB");
     let n = Network::unordered_nonduplicating().with(sent());
     assert!(n.len() == 3 && values(n.all()) == "ABB" && values(n.deliverable()) == "AB");
+    let ordered = Network::new_ordered(sent());
+    assert!(values(ordered.iter_all().collect()) == "BAB");
+    assert!(values(ordered.iter_deliverable().collect()) == "B");
+    assert!(Network::new_unordered_nonduplicating(sent()) == n);
+    let dropped = Envelope { src: Id(2), dst: Id(1), msg: 'X' };
+    let restored = Network::new_unordered_duplicating_with_last_msg(sent(), Some(dropped));
+    let fresh = Network::new_unordered_duplicating(sent());
+    assert!(restored != fresh && restored.all() == fresh.all());
 }
 
 fn script() {

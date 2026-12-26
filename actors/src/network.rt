@@ -42,6 +42,26 @@ impl<Msg: Ord> Network<Msg> {
         Network::UnorderedNonDuplicating(BTreeMap::new())
     }
 
+    pub fn new_ordered(envelopes: impl IntoIterator<Item = Envelope<Msg>>) -> Self {
+        Self::ordered().with(envelopes)
+    }
+
+    pub fn new_unordered_duplicating(envelopes: impl IntoIterator<Item = Envelope<Msg>>) -> Self {
+        Self::unordered_duplicating().with(envelopes)
+    }
+
+    /// Restores a snapshot including its last delivery. The message may since have been dropped.
+    pub fn new_unordered_duplicating_with_last_msg(
+        envelopes: impl IntoIterator<Item = Envelope<Msg>>,
+        last: Option<Envelope<Msg>>,
+    ) -> Self {
+        Self::UnorderedDuplicating(BTreeSet::new(), last).with(envelopes)
+    }
+
+    pub fn new_unordered_nonduplicating(envelopes: impl IntoIterator<Item = Envelope<Msg>>) -> Self {
+        Self::unordered_nonduplicating().with(envelopes)
+    }
+
     /// The names that [`FromStr`] accepts.
     pub fn names() -> [&'static str; 3] {
         ["ordered", "unordered_duplicating", "unordered_nonduplicating"]
@@ -101,6 +121,14 @@ impl<Msg: Ord> Network<Msg> {
             }
         }
         list
+    }
+
+    pub fn iter_deliverable(&self) -> impl Iterator<Item = Envelope<&Msg>> {
+        self.deliverable().into_iter()
+    }
+
+    pub fn iter_all(&self) -> impl Iterator<Item = Envelope<&Msg>> {
+        self.all().into_iter()
     }
 
     /// The number of messages, counting copies.

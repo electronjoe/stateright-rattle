@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+//! The JSON representation of the LWW register in Stateright-TL.
+
+use crate::{LwwRegister, Value};
+use example_udp::{Json, Wire};
+
+impl Wire for LwwRegister {
+    fn to_json(&self) -> Json {
+        let value = match self.value {
+            Value::A => "A",
+            Value::B => "B",
+            Value::C => "C",
+        };
+        Json::object(vec![
+            ("value", Json::text(value)),
+            ("timestamp", Json::Other(self.timestamp.to_string())),
+            ("updater_id", Json::number(self.updater_id)),
+        ])
+    }
+
+    fn from_json(input: &Json) -> Option<Self> {
+        let value = match input.get("value")?.as_str()? {
+            "A" => Value::A,
+            "B" => Value::B,
+            "C" => Value::C,
+            _ => return None,
+        };
+        let timestamp = match input.get("timestamp")? {
+            Json::Uint(n) => *n as u128,
+            Json::Other(text) => text.parse::<u128>().ok()?,
+            _ => return None,
+        };
+        Some(LwwRegister { value, timestamp, updater_id: input.get("updater_id")?.as_usize()? })
+    }
+}

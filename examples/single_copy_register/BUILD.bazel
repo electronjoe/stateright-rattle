@@ -17,6 +17,7 @@ rattle_binary(
         "//actors:sr_actors",
         "//checker:sr_checker",
         "//examples/cli:example_cli",
+        "//examples/udp:example_udp",
         "@rattle//library/std",
     ],
 )

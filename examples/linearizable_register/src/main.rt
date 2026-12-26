@@ -11,6 +11,9 @@ fn main() {
 
 fn linearizable_register(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "spawn" {
+        return example_udp::spawn(args.next_or(3000)?, 3, |peers| linearizable_register_model::AbdActor { peers });
+    }
     match command.as_str() {
         "check" => {
             let clients = args.next_or(2)?;
@@ -24,6 +27,7 @@ fn linearizable_register(args: &mut Args) -> Result<(), String> {
         }
         _ => {
             println!("USAGE:");
+            println!("  linearizable-register spawn [PORT]");
             println!("  linearizable-register check [CLIENT_COUNT] [NETWORK]");
             println!("NETWORK: {}", Network::<Msg>::names().join(" | "));
         }

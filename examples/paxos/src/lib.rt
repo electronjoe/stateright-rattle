@@ -21,6 +21,8 @@
 //! A new term can start at any time. Here each client request starts one. That is how the algorithm
 //! is usually described, though requests at the same time then compete.
 
+mod udp;
+
 use sr_actors::register::{RegisterActor, RegisterMsg};
 use sr_actors::{Actor, ActorModel, Id, Network, Out, majority, model_peers};
 use sr_semantics::LinearizabilityTester;
@@ -175,7 +177,7 @@ impl Actor for PaxosActor {
                 let prepare = PaxosMsg::Prepare { ballot: state.ballot };
                 o.broadcast(&self.peer_ids, &RegisterMsg::Internal(prepare));
             }
-            RegisterMsg::Internal(msg) if !state.is_decided => {
+            RegisterMsg::Internal(msg) if !state.is_decided && self.peer_ids.contains(&src) => {
                 self.internal(id, state, src, msg, o)
             }
             _ => (),

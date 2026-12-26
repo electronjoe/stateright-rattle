@@ -4,6 +4,8 @@
 //! Each node writes and changes its clock as it likes. Ported from Stateright's
 //! `examples/lww-register.rs`.
 
+mod udp;
+
 use sr_actors::{Actor, ActorModel, Id, Network, Out};
 use stateright::Expectation;
 use std::borrow::Cow;

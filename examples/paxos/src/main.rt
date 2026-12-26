@@ -12,8 +12,12 @@ fn main() {
 
 fn paxos(args: &mut Args) -> Result<(), String> {
     let command = args.subcommand().unwrap_or_default();
+    if command == "spawn" {
+        return example_udp::spawn(args.next_or(3000)?, 3, |peer_ids| paxos_model::PaxosActor { peer_ids });
+    }
     if !["check", "check-bfs", "check-dfs", "check-simulation"].contains(&command.as_str()) {
         println!("USAGE:");
+        println!("  paxos spawn [PORT]");
         println!("  paxos check-dfs [CLIENT_COUNT] [NETWORK]");
         println!("  paxos check-bfs [CLIENT_COUNT] [NETWORK]");
         println!("  paxos check-simulation [CLIENT_COUNT] [NETWORK]");

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "example_udp",
+    deps = [
+        "//actors:sr_actors",
+        "//json:sr_json",
+        "@rattle//library/std",
+    ],
+)

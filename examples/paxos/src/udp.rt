@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+//! The JSON representation of the single-decree Paxos messages in Stateright-TL.
+
+use crate::{Ballot, PaxosMsg, Proposal};
+use example_udp::{Json, Wire, character, tagged, variant};
+use sr_actors::Id;
+
+fn ballot_json(b: Ballot) -> Json {
+    Json::List(vec![Json::Uint(b.0 as u64), Json::Uint(b.1.0)])
+}
+
+fn proposal_json(p: Proposal) -> Json {
+    Json::List(vec![Json::Uint(p.0), Json::Uint(p.1.0), Json::Text(p.2.to_string())])
+}
+
+fn read_ballot(value: &Json) -> Option<Ballot> {
+    let [round, id] = value.as_list()? else { return None };
+    Some((u32::try_from(round.as_u64()?).ok()?, Id(id.as_u64()?)))
+}
+
+fn read_proposal(value: &Json) -> Option<Proposal> {
+    let [request, id, ch] = value.as_list()? else { return None };
+    Some((request.as_u64()?, Id(id.as_u64()?), character(ch)?))
+}
+
+impl Wire for PaxosMsg {
+    fn to_json(&self) -> Json {
+        let single = |ballot| Json::object(vec![("ballot", ballot_json(ballot))]);
+        let pair = |b, p| Json::object(vec![("ballot", ballot_json(b)), ("proposal", proposal_json(p))]);
+        match self {
+            PaxosMsg::Prepare { ballot } => tagged("Prepare", single(*ballot)),
+            PaxosMsg::Accepted { ballot } => tagged("Accepted", single(*ballot)),
+            PaxosMsg::Prepared { ballot, last_accepted } => {
+                let last = match last_accepted {
+                    Some((b, p)) => Json::List(vec![ballot_json(*b), proposal_json(*p)]),
+                    None => Json::Null,
+                };
+                tagged("Prepared", Json::object(vec![
+                    ("ballot", ballot_json(*ballot)), ("last_accepted", last),
+                ]))
+            }
+            PaxosMsg::Accept { ballot, proposal } => tagged("Accept", pair(*ballot, *proposal)),
+            PaxosMsg::Decided { ballot, proposal } => tagged("Decided", pair(*ballot, *proposal)),
+        }
+    }
+
+    fn from_json(value: &Json) -> Option<Self> {
+        let (name, body) = variant(value)?;
+        let ballot = read_ballot(body.get("ballot")?)?;
+        Some(match name {
+            "Prepare" => PaxosMsg::Prepare { ballot },
+            "Accepted" => PaxosMsg::Accepted { ballot },
+            "Prepared" => {
+                let last_accepted = match body.get("last_accepted") {
+                    None | Some(Json::Null) => None,
+                    Some(previous) => {
+                        let [b, p] = previous.as_list()? else { return None };
+                        Some((read_ballot(b)?, read_proposal(p)?))
+                    }
+                };
+                PaxosMsg::Prepared { ballot, last_accepted }
+            }
+            "Accept" => PaxosMsg::Accept { ballot, proposal: read_proposal(body.get("proposal")?)? },
+            "Decided" => PaxosMsg::Decided { ballot, proposal: read_proposal(body.get("proposal")?)? },
+            _ => return None,
+        })
+    }
+}

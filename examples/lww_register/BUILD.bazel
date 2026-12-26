@@ -4,6 +4,7 @@ rattle_library(
     name = "lww_register_model",
     deps = [
         "//actors:sr_actors",
+        "//examples/udp:example_udp",
         "//stateright",
         "@rattle//library/std",
     ],
@@ -15,6 +16,7 @@ rattle_binary(
         ":lww_register_model",
         "//checker:sr_checker",
         "//examples/cli:example_cli",
+        "//examples/udp:example_udp",
         "@rattle//library/std",
     ],
 )

@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+//! The JSON representation of the ABD messages in Stateright-TL.
+
+use crate::{AbdMsg, Seq};
+use example_udp::{Json, Wire, character, tagged, variant};
+use sr_actors::Id;
+
+impl Wire for AbdMsg {
+    fn to_json(&self) -> Json {
+        let record = |id, seq: Seq, ch: char| {
+            let seq = Json::List(vec![Json::Uint(seq.0), Json::Uint(seq.1.0)]);
+            Json::List(vec![Json::Uint(id), seq, Json::Text(ch.to_string())])
+        };
+        match self {
+            AbdMsg::Query(id) => tagged("Query", Json::Uint(*id)),
+            AbdMsg::AckRecord(id) => tagged("AckRecord", Json::Uint(*id)),
+            AbdMsg::AckQuery(id, seq, ch) => tagged("AckQuery", record(*id, *seq, *ch)),
+            AbdMsg::Record(id, seq, ch) => tagged("Record", record(*id, *seq, *ch)),
+        }
+    }
+
+    fn from_json(value: &Json) -> Option<Self> {
+        let (name, body) = variant(value)?;
+        Some(match name {
+            "Query" => AbdMsg::Query(body.as_u64()?),
+            "AckRecord" => AbdMsg::AckRecord(body.as_u64()?),
+            "AckQuery" | "Record" => {
+                let [id, seq, ch] = body.as_list()? else { return None };
+                let [clock, actor] = seq.as_list()? else { return None };
+                let seq = (clock.as_u64()?, Id(actor.as_u64()?));
+                let (id, ch) = (id.as_u64()?, character(ch)?);
+                if name == "Record" { AbdMsg::Record(id, seq, ch) } else { AbdMsg::AckQuery(id, seq, ch) }
+            }
+            _ => return None,
+        })
+    }
+}

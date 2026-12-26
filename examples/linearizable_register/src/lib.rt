@@ -5,6 +5,8 @@
 //! Stateright's `examples/linearizable-register.rs`, which recommends [this
 //! overview](http://muratbuffalo.blogspot.com/2012/05/replicatedfault-tolerant-atomic-storage.html).
 
+mod udp;
+
 use sr_actors::register::{RegisterActor, RegisterMsg};
 use sr_actors::{Actor, ActorModel, Id, Network, Out, majority, model_peers};
 use sr_semantics::LinearizabilityTester;
@@ -167,7 +169,10 @@ impl Actor for AbdActor {
             RegisterMsg::Get(request) if state.phase.is_none() => {
                 self.query(id, state, request, src, None, o)
             }
-            RegisterMsg::Internal(msg) => self.internal(id, state, src, msg, o),
+            // Only the other replicas participate in the quorum protocol.
+            RegisterMsg::Internal(msg) if self.peers.contains(&src) => {
+                self.internal(id, state, src, msg, o)
+            }
             _ => (),
         }
     }

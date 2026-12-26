@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+//! Loopback servers for the register examples, using the JSON formats of Stateright-TL.
+
+use sr_actors::register::RegisterMsg;
+use sr_actors::{Actor, Id};
+pub use sr_json::Value as Json;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+pub trait Wire: Sized {
+    fn to_json(&self) -> Json;
+    fn from_json(value: &Json) -> Option<Self>;
+}
+
+pub fn encode<T: Wire>(message: &T) -> Result<Vec<u8>, String> {
+    Ok(message.to_json().render().into_bytes())
+}
+
+pub fn decode<T: Wire>(bytes: &[u8]) -> Result<T, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8".to_string())?;
+    let value = sr_json::parse(text)?;
+    T::from_json(&value).ok_or_else(|| "invalid register message".to_string())
+}
+
+pub fn spawn<A>(port: u16, count: u16, make: impl Fn(Vec<Id>) -> A) -> Result<(), String>
+where
+    A: Actor<Msg: Wire, Storage = ()> + Send,
+{
+    if port == 0 || count == 0 || port.checked_add(count - 1).is_none() {
+        return Err(format!("need {} consecutive ports starting at 1 or higher", count));
+    }
+    let mut ids = Vec::new();
+    for i in 0..count {
+        ids.push(Id::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + i)));
+    }
+    let mut actors = Vec::new();
+    for &id in &ids {
+        let peers = ids.iter().copied().filter(|peer| *peer != id).collect();
+        println!("Starting UDP actor at {}", id);
+        actors.push((id, make(peers)));
+    }
+    sr_actors::spawn(encode, decode, encode, decode, actors)
+}
+
+/// Serde's external enum tag, such as `{"Get":2}`.
+pub fn tagged(name: &str, payload: Json) -> Json {
+    Json::object(vec![(name, payload)])
+}
+
+pub fn variant(value: &Json) -> Option<(&str, &Json)> {
+    let Json::Object(fields) = value else { return None };
+    let [(name, payload)] = fields.as_slice() else { return None };
+    Some((name.as_str(), payload))
+}
+
+pub fn character(value: &Json) -> Option<char> {
+    let mut chars = value.as_str()?.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() { Some(ch) } else { None }
+}
+
+impl Wire for () {
+    fn to_json(&self) -> Json {
+        Json::Null
+    }
+
+    fn from_json(value: &Json) -> Option<()> {
+        if value.is_null() { Some(()) } else { None }
+    }
+}
+
+impl<I: Wire> Wire for RegisterMsg<u64, char, I> {
+    fn to_json(&self) -> Json {
+        let pair = |id, ch: char| Json::List(vec![Json::Uint(id), Json::Text(ch.to_string())]);
+        match self {
+            RegisterMsg::Internal(msg) => tagged("Internal", msg.to_json()),
+            RegisterMsg::Get(id) => tagged("Get", Json::Uint(*id)),
+            RegisterMsg::PutOk(id) => tagged("PutOk", Json::Uint(*id)),
+            RegisterMsg::Put(id, ch) => tagged("Put", pair(*id, *ch)),
+            RegisterMsg::GetOk(id, ch) => tagged("GetOk", pair(*id, *ch)),
+        }
+    }
+
+    fn from_json(value: &Json) -> Option<Self> {
+        let (name, body) = variant(value)?;
+        Some(match name {
+            "Internal" => RegisterMsg::Internal(I::from_json(body)?),
+            "Get" => RegisterMsg::Get(body.as_u64()?),
+            "PutOk" => RegisterMsg::PutOk(body.as_u64()?),
+            "Put" | "GetOk" => {
+                let [id, ch] = body.as_list()? else { return None };
+                let (id, ch) = (id.as_u64()?, character(ch)?);
+                if name == "Put" { RegisterMsg::Put(id, ch) } else { RegisterMsg::GetOk(id, ch) }
+            }
+            _ => return None,
+        })
+    }
+}

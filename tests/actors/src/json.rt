@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+//! The register examples use the same external tags and tuple shapes as Rust's serde_json.
+
+use example_udp::{Wire, decode, encode};
+use linearizable_register_model::{AbdMsg, Msg as Abd};
+use lww_register_model::{LwwRegister, Value};
+use paxos_model::{Msg as Paxos, PaxosMsg};
+use sr_actors::Id;
+use sr_actors::register::RegisterMsg::*;
+
+fn check<T: Wire + PartialEq>(msg: T, json: &str) {
+    assert!(encode(&msg).unwrap() == json.as_bytes());
+    assert!(decode::<T>(json.as_bytes()).unwrap() == msg);
+}
+
+pub fn test() {
+    check(Abd::Put(1, 'X'), r#"{"Put":[1,"X"]}"#);
+    check(Abd::Get(2), r#"{"Get":2}"#);
+    check(Abd::GetOk(2, '雪'), r#"{"GetOk":[2,"雪"]}"#);
+    check(Abd::PutOk(1), r#"{"PutOk":1}"#);
+    check(Internal(AbdMsg::Query(1)), r#"{"Internal":{"Query":1}}"#);
+    check(Internal(AbdMsg::AckQuery(1, (2, Id(3)), 'A')), r#"{"Internal":{"AckQuery":[1,[2,3],"A"]}}"#);
+    check(Internal(AbdMsg::Record(1, (2, Id(3)), 'A')), r#"{"Internal":{"Record":[1,[2,3],"A"]}}"#);
+    check(Internal(AbdMsg::AckRecord(1)), r#"{"Internal":{"AckRecord":1}}"#);
+    let ballot = (1, Id(2));
+    let proposal = (3, Id(4), 'V');
+    check(Internal(PaxosMsg::Prepare { ballot }), r#"{"Internal":{"Prepare":{"ballot":[1,2]}}}"#);
+    check(
+        Internal(PaxosMsg::Prepared { ballot, last_accepted: None }),
+        r#"{"Internal":{"Prepared":{"ballot":[1,2],"last_accepted":null}}}"#,
+    );
+    check(
+        Internal(PaxosMsg::Prepared { ballot, last_accepted: Some((ballot, proposal)) }),
+        r#"{"Internal":{"Prepared":{"ballot":[1,2],"last_accepted":[[1,2],[3,4,"V"]]}}}"#,
+    );
+    check(
+        Internal(PaxosMsg::Accept { ballot, proposal }),
+        r#"{"Internal":{"Accept":{"ballot":[1,2],"proposal":[3,4,"V"]}}}"#,
+    );
+    check(Internal(PaxosMsg::Accepted { ballot }), r#"{"Internal":{"Accepted":{"ballot":[1,2]}}}"#);
+    check(
+        Internal(PaxosMsg::Decided { ballot, proposal }),
+        r#"{"Internal":{"Decided":{"ballot":[1,2],"proposal":[3,4,"V"]}}}"#,
+    );
+    check(
+        LwwRegister { value: Value::C, timestamp: u128::MAX, updater_id: 9 },
+        r#"{"value":"C","timestamp":340282366920938463463374607431768211455,"updater_id":9}"#,
+    );
+    assert!(decode::<Abd>(&[255]).is_err());
+    for bad in [
+        r#"{"Put":[0,"XY"]}"#,
+        r#"{"Put":[0,""]}"#,
+        r#"{"Get":0,"PutOk":1}"#,
+        r#"{"Get":-1}"#,
+        r#"{"Internal":{"AckQuery":[1,[2],"C"]}}"#,
+        r#"{"Internal":{"Prepare":{"ballot":[4294967296,1]}}}"#,
+    ] {
+        assert!(decode::<Abd>(bad.as_bytes()).is_err());
+        assert!(decode::<Paxos>(bad.as_bytes()).is_err());
+    }
+}
