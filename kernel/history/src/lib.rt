@@ -1,0 +1,62 @@
+#![targets("x86_64-linux")]
+#![total]
+//! Versioned sessions. Time intervals are half open. Positions refer to input order,
+//! which may differ from real time. The caller validates the history's input format.
+
+#[derive(Clone, Copy)]
+#[total]
+pub struct Access {
+    pub client: u64,
+    pub start: u64,
+    pub end: u64,
+    pub write: bool,
+    pub value: u64,
+}
+
+/// The exact two positions establish a violation of read-your-writes (write = true)
+/// or monotonic reads (write = false).
+pub fn regression(ops: &[Access], write: bool, before: usize, after: usize) -> bool
+    ensures sound { result ≡ true → specs.Regression ops.now write before after }
+    ensures absent { result ≡ false → ¬ specs.Regression ops.now write before after }
+{
+    if before >= ops.len() || after >= ops.len() {
+        return false;
+    }
+    let prev = ops[before];
+    let read = ops[after];
+    prev.write == write && !read.write && prev.client == read.client
+        && prev.end <= read.start && prev.value > read.value
+}
+
+/// Every read observes at least the version of every earlier operation of the
+/// indicated kind by this client. The check includes concurrent clients and ties.
+pub fn consistent(ops: &[Access], write: bool) -> bool
+    ensures sound {
+        result ≡ true → (i j : ℕ) → i < length ops.now → j < length ops.now
+        → ¬ specs.Regression ops.now write i j
+    }
+{
+    let mut j = 0;
+    while j < ops.len() {
+        if !consistent_at(ops, write, j) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn consistent_at(ops: &[Access], write: bool, j: usize) -> bool
+    ensures sound {
+        result ≡ true → (i : ℕ) → i < length ops.now → ¬ specs.Regression ops.now write i j
+    }
+{
+    let mut i = 0;
+    while i < ops.len() {
+        if regression(ops, write, i, j) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

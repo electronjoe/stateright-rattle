@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.sr_kernel_history.crate.needs use regression-returns-then-after-len-clause-absent-goal
+from RattleGenerated.Prelude use inl, inr
+
+pub ruleset default_tactic = (with_elements)
+
+pub regression-returns-then-after-len-clause-absent {𝓁} : regression-returns-then-after-len-clause-absent-goal {𝓁}
+regression-returns-then-after-len-clause-absent known _ bad = elim known.after-if-before-len-2.branch [
+  | inl way ↦ omega (at_bound known.args.ops.now known.args.before bad.2, known.len.ensures.value, way.if-before-len.is)
+  | inr way ↦ omega (at_bound known.args.ops.now known.args.after bad.3,
+      way.len-else-before-len.ensures.value, way.if-after-len.is)
+]

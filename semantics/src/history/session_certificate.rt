@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+//! Validate each cited session anomaly and establish absence for every omitted kind.
+
+use super::{History, MAX_OPERATIONS, Op, Operation, Report, Verdict, check_intervals, check_versions};
+use sr_kernel_history::{Access, consistent, regression};
+
+/// Accept any genuine witness. Which of several witnesses appears first is a search detail.
+pub fn certify_session(history: &History, report: &Report) -> Result<Verdict, String> {
+    let History::Session { initial, operations } = history else {
+        return Err("expected a session history".into());
+    };
+    if operations.len() > MAX_OPERATIONS {
+        return Err("at most 64 session operations".into());
+    }
+    check_intervals(operations)?;
+    check_versions(*initial, operations)?;
+    confirm(operations, report)
+}
+
+pub(super) fn confirm(ops: &[Operation], report: &Report) -> Result<Verdict, String> {
+    if report.verdict == Verdict::Inconclusive || report.order.is_some() || report.reason.is_some()
+        || (report.verdict == Verdict::Verified) != report.findings.is_empty()
+    {
+        return Err("expected a conclusive session report".into());
+    }
+    let rows: Vec<Access> = ops.iter().map(|op| Access {
+        client: op.client, start: op.start, end: op.end, write: op.op == Op::Write, value: op.value,
+    }).collect();
+    let mut seen = [false; 2];
+    for f in &report.findings {
+        let write = match f.kind {
+            "monotonic-reads" => false,
+            "read-your-writes" => true,
+            _ => return Err("unknown session anomaly".into()),
+        };
+        if seen[write as usize] || f.operations.len() != 2
+            || !regression(&rows, write, f.operations[0], f.operations[1])
+        {
+            return Err(format!("invalid {} finding", f.kind));
+        }
+        seen[write as usize] = true;
+    }
+    for write in [false, true] {
+        if !seen[write as usize] && !consistent(&rows, write) {
+            return Err("missing session anomaly".into());
+        }
+    }
+    Ok(report.verdict)
+}

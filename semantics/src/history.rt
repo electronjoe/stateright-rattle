@@ -6,9 +6,11 @@
 
 mod json;
 mod register_certificate;
+mod session_certificate;
 mod transactions;
 
 pub use register_certificate::certify_register;
+pub use session_certificate::certify_session;
 pub use transactions::certify_transaction_cycles;
 
 use crate::SequentialSpec;
@@ -126,11 +128,17 @@ pub fn check(history: &History) -> Result<Report, String> {
         }
         History::Session { initial, operations } => {
             check_intervals(operations)?;
-            session(*initial, operations)
+            let report = session(*initial, operations)?;
+            session_certificate::confirm(operations, &report)?;
+            Ok(report)
         }
         History::Register { initial, operations } => {
             check_intervals(operations)?;
-            Ok(register(*initial, operations))
+            let report = register(*initial, operations);
+            if report.verdict != Verdict::Inconclusive {
+                certify_register(history, &report)?;
+            }
+            Ok(report)
         }
     }
 }
@@ -149,8 +157,7 @@ fn check_intervals(ops: &[Operation]) -> Result<(), String> {
     Ok(())
 }
 
-fn session(initial: u64, ops: &[Operation]) -> Result<Report, String> {
-    let mut report = Report::clean();
+fn check_versions(initial: u64, ops: &[Operation]) -> Result<(), String> {
     let mut written = HashSet::new();
     for (i, op) in ops.iter().enumerate() {
         if op.value < initial {
@@ -160,8 +167,16 @@ fn session(initial: u64, ops: &[Operation]) -> Result<Report, String> {
             if op.value == initial || !written.insert(op.value) {
                 return Err(format!("duplicate version at {}", i));
             }
-            continue;
         }
+    }
+    Ok(())
+}
+
+fn session(initial: u64, ops: &[Operation]) -> Result<Report, String> {
+    check_versions(initial, ops)?;
+    let mut report = Report::clean();
+    for (i, op) in ops.iter().enumerate() {
+        if op.op == Op::Write { continue; }
         for (j, prev) in ops.iter().enumerate() {
             if prev.client == op.client && prev.end <= op.start && prev.value > op.value {
                 let kind = match prev.op {

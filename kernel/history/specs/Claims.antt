@@ -1,0 +1,11 @@
+from Rattle.sr_kernel_history.types use Access
+from RattleGenerated.Prelude use Bool, List, Some, false, ℕ, ◌≡◌, ◌≤◌, ◌<◌
+from native.List use get_elem?
+
+-- A read goes backwards relative to an earlier operation of the same session.
+-- At a shared endpoint the earlier operation is already complete.
+abbrev pub Regression : List Access → Bool → ℕ → ℕ → Type 0
+Regression ops write i j = (prev read : Access)
+    × (get_elem? ops i ≡ Some prev) × (get_elem? ops j ≡ Some read)
+    × (prev.write ≡ write) × (read.write ≡ false) × (prev.client ≡ read.client)
+    × (prev.end ≤ read.start) × (read.value < prev.value)

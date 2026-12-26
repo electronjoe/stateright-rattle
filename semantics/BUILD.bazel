@@ -5,6 +5,7 @@ rattle_library(
     deps = [
         "//json:sr_json",
         "//kernel:sr_kernel",
+        "//kernel/history:sr_kernel_history",
         "@rattle//library/std",
     ],
 )

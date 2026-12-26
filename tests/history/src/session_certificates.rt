@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+
+use sr_semantics::history::{History, Op, Operation, Report, Verdict, certify_session, check};
+
+fn op(client: u64, start: u64, op: Op, value: u64) -> Operation {
+    Operation { client, start, end: start + 1, op, value }
+}
+
+pub fn test() {
+    // Input order is deliberately different from real time. Both kinds of
+    // earlier access precede the stale read, one ending exactly at its start.
+    let h = History::Session { initial: 0, operations: vec![
+        op(0, 2, Op::Read, 1), op(0, 1, Op::Read, 3), op(0, 0, Op::Write, 2),
+        op(1, 0, Op::Write, u64::MAX),
+    ] };
+    let report = check(&h).unwrap();
+    assert_eq!(report.findings.len(), 2);
+    assert_eq!(certify_session(&h, &report), Ok(Verdict::Violated));
+    let clean = Report { verdict: Verdict::Verified, findings: vec![], order: None, reason: None };
+    assert!(certify_session(&h, &clean).is_err());
+    for i in 0..2 {
+        let mut short = report.clone();
+        short.findings.remove(i);
+        assert!(certify_session(&h, &short).is_err());
+        let mut twice = report.clone();
+        twice.findings.push(report.findings[i].clone());
+        assert!(certify_session(&h, &twice).is_err());
+        for pair in [vec![], vec![0], vec![0, 1], vec![0, 0], vec![3, 0], vec![usize::MAX, 0], vec![0, usize::MAX]] {
+            let mut wrong = report.clone();
+            wrong.findings[i].operations = pair;
+            assert!(certify_session(&h, &wrong).is_err());
+        }
+        let mut swapped = report.clone();
+        swapped.findings[i].operations = report.findings[1 - i].operations.clone();
+        assert!(certify_session(&h, &swapped).is_err());
+    }
+    for write in [false, true] {
+        for first in 1..=4 {
+            for last in 0..=4 {
+                for client in [0, 1] {
+                    let h = History::Session { initial: 0, operations: vec![
+                        op(0, 0, if write { Op::Write } else { Op::Read }, first),
+                        op(client, 1, Op::Read, last),
+                    ] };
+                    let ok = client != 0 || first <= last;
+                    assert_eq!(certify_session(&h, &clean).is_ok(), ok);
+                    let actual = check(&h).unwrap();
+                    assert_eq!(certify_session(&h, &actual).unwrap() == Verdict::Verified, ok);
+                }
+            }
+        }
+    }
+    let bad = History::Session { initial: 1, operations: vec![op(0, 0, Op::Read, 0)] };
+    assert!(certify_session(&bad, &clean).is_err());
+}

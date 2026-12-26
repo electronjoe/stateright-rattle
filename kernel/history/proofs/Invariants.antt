@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.sr_kernel_history.crate.given use consistent-given, consistent_at-given
+from Rattle.sr_kernel_history.specs use Regression
+from RattleGenerated.Prelude use length, ℕ, ◌<◌, ◌-◌
+
+abbrev pub consistent {𝓁} : consistent-given {𝓁, _}
+consistent = record {
+  loop-j = λ now. (i j : ℕ) → i < length now.ops.now → j < now.j → ¬ Regression now.ops.now now.write i j;
+  loop-j-measure = λ now. length now.ops - now.j;
+}
+
+abbrev pub consistent_at {𝓁} : consistent_at-given {𝓁, _}
+consistent_at = record {
+  loop-i = λ now. (i : ℕ) → i < now.i → ¬ Regression now.ops.now now.write i now.j;
+  loop-i-measure = λ now. length now.ops - now.i;
+}
