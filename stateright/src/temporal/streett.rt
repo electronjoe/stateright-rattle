@@ -401,10 +401,40 @@ impl Streett {
         true
     }
 
-    /// The nodes from which some run is accepted. No class may be strong.
+    /// The nodes from which some run is accepted. With strong classes,
+    /// remove enabling states only from the recurring part. They remain
+    /// available on finite prefixes in the original graph.
     pub fn accepting(&self, limits: &Limits) -> Result<Vec<bool>, Reason> {
         if self.strong.contains(&true) {
-            return Err(Reason::Internal("labels need weak classes".to_string()));
+            let (mut parts, mut todo) = self.start();
+            let mut seeds = Vec::new();
+            while !todo.is_empty() {
+                let mut left = Vec::new();
+                let mut at = 0;
+                while let Some(base) = parts.next(&todo, &mut at, limits)? {
+                    let nodes = &parts.open[base..];
+                    match self.missing(nodes, &parts.region) {
+                        None => seeds.extend_from_slice(nodes),
+                        Some(Missing::Class(j)) if self.strong[j as usize] => {
+                            for &v in nodes {
+                                if has(self.enabled(v as usize), j as usize) {
+                                    parts.region[v as usize] = GONE;
+                                } else {
+                                    left.push(v);
+                                }
+                            }
+                        }
+                        _ => (),
+                    }
+                    parts.open.truncate(base);
+                }
+                parts.again(&left);
+                todo = left;
+            }
+            limits.poll()?;
+            let mut blocked = self.hidden.clone();
+            if blocked.is_empty() { blocked.resize(self.nodes(), false); }
+            return super::rows::reached(&self.rows.reversed(), &seeds, &blocked, limits);
         }
         let (mut parts, todo) = self.start();
         let mut good = vec![false; self.nodes()];

@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+//! CTL evidence following Stateright-TL temporal/ctl_cert.rs. A certificate
+//! claims labels and ranks only. Supply the intended problem independently.
+//! The validator uses forward edges and no search or predecessor counters.
+
+use super::ctl::{Expr, Paths};
+use super::{Ctl, Graph, Reason};
+use crate::Model;
+use sr_json::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtlEvidence {
+    pub labels: Vec<bool>,
+    /// Empty for pointwise and next. Until uses discovery ranks, and
+    /// globally uses those of the complementary until. Goals have rank 0.
+    pub ranks: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtlCertificate {
+    pub rows: Vec<CtlEvidence>,
+}
+
+/// Completed successor rows, initial IDs and a formula DAG in postorder.
+/// Atoms contain their truth tables. Names are deliberately absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtlProblem {
+    edges: Vec<Vec<usize>>,
+    roots: Vec<usize>,
+    nodes: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Node {
+    Atom(Vec<bool>),
+    Not(usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Next(bool, usize),
+    Until(bool, usize, usize),
+    Globally(bool, usize),
+}
+
+impl<'a, M: Model> Graph<'a, M> {
+    /// Evaluate each distinct atom independently of certificate generation.
+    pub fn ctl_problem(&self, f: &Ctl<M::State>) -> Result<CtlProblem, Reason> {
+        let mut edges = Vec::with_capacity(self.out.len());
+        for row in &self.out {
+            self.limits.poll()?;
+            let mut destinations = Vec::with_capacity(row.len());
+            for edge in row {
+                destinations.push(edge.to);
+            }
+            edges.push(destinations);
+        }
+        let mut nodes = Vec::new();
+        let mut ids: HashMap<usize, usize> = HashMap::new();
+        for term in f.postorder(&self.limits, false)? {
+            self.limits.poll()?;
+            let id = |child: &Ctl<M::State>| ids[&child.address()];
+            let node = match &*term.0 {
+                Expr::Constant(value) => Node::Atom(vec![*value; self.states.len()]),
+                Expr::State(_, test) => Node::Atom(self.truth(test)?),
+                Expr::Not(a) => Node::Not(id(a)),
+                Expr::And(a, b) => Node::And(id(a), id(b)),
+                Expr::Or(a, b) => Node::Or(id(a), id(b)),
+                Expr::Next(p, a) => Node::Next(*p == Paths::All, id(a)),
+                Expr::Until(p, a, b) => Node::Until(*p == Paths::All, id(a), id(b)),
+                Expr::Globally(p, a) => Node::Globally(*p == Paths::All, id(a)),
+            };
+            ids.insert(term.address(), nodes.len());
+            nodes.push(node);
+        }
+        self.limits.poll()?;
+        Ok(CtlProblem { edges, roots: self.roots.clone(), nodes })
+    }
+}
+
+fn pre(row: &[usize], all: bool, predicate: impl Fn(usize) -> bool) -> bool {
+    for &to in row {
+        if predicate(to) != all {
+            return !all;
+        }
+    }
+    all
+}
+
+impl Node {
+    fn well_formed(&self, id: usize, n: usize) -> bool {
+        match self {
+            Node::Atom(table) => table.len() == n,
+            Node::Not(a) | Node::Next(_, a) | Node::Globally(_, a) => *a < id,
+            Node::And(a, b) | Node::Or(a, b) | Node::Until(_, a, b) => *a < id && *b < id,
+        }
+    }
+
+    fn check(&self, s: usize, row: &[usize], previous: &[CtlEvidence], ev: &CtlEvidence) -> bool {
+        let value = ev.labels[s];
+        let label = |i: usize| previous[i].labels[s];
+        let (all, guard, goal, dual) = match self {
+            Node::Atom(table) => return value == table[s],
+            Node::Not(a) => return value != label(*a),
+            Node::And(a, b) => return value == (label(*a) && label(*b)),
+            Node::Or(a, b) => return value == (label(*a) || label(*b)),
+            Node::Next(all, a) => return value == pre(row, *all, |t| previous[*a].labels[t]),
+            Node::Until(all, a, b) => (*all, label(*a), label(*b), false),
+            Node::Globally(all, a) => (!*all, true, !label(*a), true),
+        };
+        let member = |t: usize| ev.labels[t] != dual;
+        let rank = ev.ranks[s];
+        if goal {
+            member(s) && rank == 0
+        } else if member(s) {
+            // Strict descent prevents a cycle from justifying itself.
+            guard && pre(row, all, |t| member(t) && ev.ranks[t] < rank)
+        } else {
+            // Closure forbids leaving out a predecessor that has to join.
+            rank == 0 && !(guard && pre(row, all, member))
+        }
+    }
+}
+
+impl CtlProblem {
+    /// Verify every subformula and return the checked root labels in state order.
+    /// A violated query can have a valid certificate.
+    pub fn validate<'a>(&self, cert: &'a CtlCertificate) -> Result<&'a [bool], Reason> {
+        let n = self.edges.len();
+        let bad_graph = || Reason::Invalid("invalid completed CTL graph".to_string());
+        if self.roots.is_empty() || self.roots.iter().any(|&r| r >= n) {
+            return Err(bad_graph());
+        }
+        for row in &self.edges {
+            if row.is_empty() || row.iter().any(|&to| to >= n) {
+                return Err(bad_graph());
+            }
+        }
+        if self.nodes.is_empty() || cert.rows.len() != self.nodes.len() {
+            return Err(Reason::Invalid("invalid CTL row count".to_string()));
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            let ev = &cert.rows[i];
+            let ranked = matches!(node, Node::Until(_, _, _) | Node::Globally(_, _));
+            if !node.well_formed(i, n)
+                || ev.labels.len() != n
+                || ev.ranks.len() != (if ranked { n } else { 0 })
+                || ev.ranks.iter().any(|&r| r >= n)
+            {
+                return Err(Reason::Invalid(format!("malformed CTL row {}", i)));
+            }
+            for (s, row) in self.edges.iter().enumerate() {
+                if !node.check(s, row, &cert.rows[..i], ev) {
+                    return Err(Reason::Invalid(format!("invalid CTL row {} at state {}", i, s)));
+                }
+            }
+        }
+        Ok(&cert.rows[self.nodes.len() - 1].labels)
+    }
+
+    pub fn satisfies(&self, cert: &CtlCertificate) -> Result<bool, Reason> {
+        let labels = self.validate(cert)?;
+        Ok(self.roots.iter().all(|&s| labels[s]))
+    }
+
+    /// Emit a Lean module for small instances using Stateright-TL's BranchCTL.
+    /// The proof concerns the printed tables. No model strings enter the source.
+    pub fn lean_source(&self, cert: &CtlCertificate) -> Result<String, Reason> {
+        let holds = self.satisfies(cert)?;
+        let n = self.edges.len();
+        let mut out = "import BranchCTL\nopen BranchCTL\nnamespace CTLInstance\n".to_string();
+        out.push_str(&format!("def g : Graph {n} := fun s =>\n"));
+        out.push_str(&format!("  ({:?} : List (List (Fin {n}))).getD s.val []\n", self.edges));
+        out.push_str(&format!("def roots : List (Fin {n}) := {:?}\n", self.roots));
+        for (i, node) in self.nodes.iter().enumerate() {
+            let ev = &cert.rows[i];
+            let body = match node {
+                Node::Atom(a) => format!(".atom (fun s => ({a:?} : List Bool).getD s.val false)"),
+                Node::Not(a) => format!(".neg f{a}"),
+                Node::And(a, b) => format!(".conj f{a} f{b}"),
+                Node::Or(a, b) => format!(".disj f{a} f{b}"),
+                Node::Next(all, a) => format!(".next {all} f{a}"),
+                Node::Until(all, a, b) => format!(".until {all} f{a} f{b}"),
+                Node::Globally(all, a) => format!(".globally {all} f{a}"),
+            };
+            out.push_str(&format!("def f{i} : Formula {n} := {body}\n"));
+            out.push_str(&format!("def x{i} : Label {n} := fun s =>\n"));
+            out.push_str(&format!("  ({:?} : List Bool).getD s.val false\n", ev.labels));
+            out.push_str(&format!("theorem row{i} (s : Fin {n}) : x{i} s = true ↔ Holds g f{i} s :=\n"));
+            out.push_str(&format!("  checkLabels_sound g f{i} x{i} (by decide) s\n"));
+            let args = match node {
+                Node::Until(all, a, b) => format!("{all} x{a} x{b} x{i}"),
+                Node::Globally(all, a) => format!("{} (fun _ => true) (fun s => !(x{a} s)) (fun s => !(x{i} s))", !*all),
+                _ => continue,
+            };
+            out.push_str(&format!("def r{i} : Fin {n} → Nat := fun s =>\n"));
+            out.push_str(&format!("  ({:?} : List Nat).getD s.val 0\n", ev.ranks));
+            out.push_str(&format!("example : checkUntil g {args} r{i} = true := by decide\n"));
+        }
+        let k = self.nodes.len() - 1;
+        let verdict = if holds { "verified" } else { "violated" };
+        let sign = if holds { "" } else { "¬ " };
+        out.push_str(&format!("theorem {verdict} : {sign}(∀ s ∈ roots, Holds g f{k} s) := by\n"));
+        out.push_str(&format!("  simp only [← row{k}, ← List.all_eq_true]\n  decide\nend CTLInstance\n"));
+        Ok(out)
+    }
+}
+
+// Match the externally tagged serde_json representation used by Stateright-TL.
+// Enforce exact field counts as well as looking up the required fields to
+// reject both duplicate and unknown keys. Shape and truth are separate checks.
+pub(super) fn malformed() -> Reason {
+    Reason::Invalid("malformed CTL JSON".to_string())
+}
+
+pub(super) fn fields(value: &Value, count: usize) -> Result<(), Reason> {
+    match value {
+        Value::Object(entries) if entries.len() == count => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+pub(super) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], Reason> {
+    value.get(key).and_then(|v| v.as_list()).ok_or_else(malformed)
+}
+
+fn numbers(values: &[usize]) -> Value {
+    let mut result = Vec::with_capacity(values.len());
+    for &i in values {
+        result.push(Value::number(i));
+    }
+    Value::List(result)
+}
+
+pub(super) fn booleans(values: &[bool]) -> Value {
+    let mut result = Vec::with_capacity(values.len());
+    for &b in values {
+        result.push(Value::Bool(b));
+    }
+    Value::List(result)
+}
+
+fn decode_numbers(values: &[Value]) -> Result<Vec<usize>, Reason> {
+    let mut result = Vec::with_capacity(values.len());
+    for v in values {
+        result.push(v.as_usize().ok_or_else(malformed)?);
+    }
+    Ok(result)
+}
+
+pub(super) fn decode_booleans(values: &[Value]) -> Result<Vec<bool>, Reason> {
+    let mut result = Vec::with_capacity(values.len());
+    for v in values {
+        result.push(v.as_bool().ok_or_else(malformed)?);
+    }
+    Ok(result)
+}
+
+impl CtlEvidence {
+    pub fn to_json(&self) -> Value {
+        Value::object(vec![("labels", booleans(&self.labels)), ("ranks", numbers(&self.ranks))])
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, Reason> {
+        fields(value, 2)?;
+        Ok(CtlEvidence {
+            labels: decode_booleans(field(value, "labels")?)?,
+            ranks: decode_numbers(field(value, "ranks")?)?,
+        })
+    }
+}
+
+impl CtlCertificate {
+    pub fn to_json(&self) -> Value {
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for ev in &self.rows {
+            rows.push(ev.to_json());
+        }
+        Value::object(vec![("rows", Value::List(rows))])
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, Reason> {
+        fields(value, 1)?;
+        let mut rows = Vec::new();
+        for ev in field(value, "rows")? {
+            rows.push(CtlEvidence::from_json(ev)?);
+        }
+        Ok(CtlCertificate { rows })
+    }
+}
+
+impl Node {
+    fn to_json(&self) -> Value {
+        let unary = |all, id| Value::List(vec![Value::Bool(all), Value::number(id)]);
+        let pair = match self {
+            Node::Atom(bits) => ("Atom", booleans(bits)),
+            Node::Not(i) => ("Not", Value::number(*i)),
+            Node::And(a, b) => ("And", numbers(&[*a, *b])),
+            Node::Or(a, b) => ("Or", numbers(&[*a, *b])),
+            Node::Next(all, a) => ("Next", unary(*all, *a)),
+            Node::Globally(all, a) => ("Globally", unary(*all, *a)),
+            Node::Until(all, a, b) => ("Until", Value::List(vec![Value::Bool(*all), Value::number(*a), Value::number(*b)])),
+        };
+        Value::object(vec![pair])
+    }
+
+    fn from_json(value: &Value) -> Result<Self, Reason> {
+        let Value::Object(entries) = value else { return Err(malformed()); };
+        if entries.len() != 1 {
+            return Err(malformed());
+        }
+        let (name, body) = &entries[0];
+        let id = |v: &Value| v.as_usize().ok_or_else(malformed);
+        if name == "Not" {
+            return Ok(Node::Not(id(body)?));
+        }
+        let args = body.as_list().ok_or_else(malformed)?;
+        let all = |v: &Value| v.as_bool().ok_or_else(malformed);
+        match (name.as_str(), args) {
+            ("Atom", table) => Ok(Node::Atom(decode_booleans(table)?)),
+            ("And", [a, b]) => Ok(Node::And(id(a)?, id(b)?)),
+            ("Or", [a, b]) => Ok(Node::Or(id(a)?, id(b)?)),
+            ("Next", [p, a]) => Ok(Node::Next(all(p)?, id(a)?)),
+            ("Globally", [p, a]) => Ok(Node::Globally(all(p)?, id(a)?)),
+            ("Until", [p, a, b]) => Ok(Node::Until(all(p)?, id(a)?, id(b)?)),
+            _ => Err(malformed()),
+        }
+    }
+}
+
+impl CtlProblem {
+    pub fn to_json(&self) -> Value {
+        let mut edges = Vec::with_capacity(self.edges.len());
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for row in &self.edges {
+            edges.push(numbers(row));
+        }
+        for node in &self.nodes {
+            nodes.push(node.to_json());
+        }
+        Value::object(vec![
+            ("edges", Value::List(edges)),
+            ("roots", numbers(&self.roots)),
+            ("nodes", Value::List(nodes)),
+        ])
+    }
+
+    /// Parse the tables. Call validate with separately supplied evidence
+    /// before interpreting any labels, including those of initial states.
+    pub fn from_json(value: &Value) -> Result<Self, Reason> {
+        fields(value, 3)?;
+        let mut edges = Vec::new();
+        let mut nodes = Vec::new();
+        for row in field(value, "edges")? {
+            edges.push(decode_numbers(row.as_list().ok_or_else(malformed)?)?);
+        }
+        for node in field(value, "nodes")? {
+            nodes.push(Node::from_json(node)?);
+        }
+        Ok(CtlProblem { edges, roots: decode_numbers(field(value, "roots")?)?, nodes })
+    }
+}

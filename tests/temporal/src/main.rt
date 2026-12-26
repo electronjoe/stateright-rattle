@@ -4,8 +4,10 @@
 mod branching;
 mod certificates;
 mod components;
+mod ctl_cert;
 mod dense;
 mod disk;
+mod fair_ctl_star;
 mod graphs;
 mod inclusion;
 mod linear;
@@ -41,6 +43,7 @@ fn main() {
     words::seeded_words();
     components::partitions();
     components::queries();
+    ctl_cert::run();
     components::parallel_avoiding_paths();
     components::parallel_fairness_keeps_enabling_exits();
     components::parallel_check_agrees();
@@ -49,6 +52,7 @@ fn main() {
     progress::leads_to_agrees_with_ltl();
     dense::dense_paths();
     disk::run();
+    fair_ctl_star::run();
     branching::losing_recovery_is_a_replayable_prefix();
     branching::possible_recovery_does_not_imply_progress();
     branching::parallel_edges_completion_and_multiple_roots();

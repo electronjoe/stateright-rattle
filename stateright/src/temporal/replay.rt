@@ -7,7 +7,11 @@ use sr_json::Value;
 impl<'a, M: Model> Graph<'a, M> {
     /// Whether the trace starts at a root, follows edges of the graph and closes its cycle.
     pub fn connected(&self, t: &Trace) -> bool {
-        if !self.roots.contains(&t.start) {
+        self.roots.contains(&t.start) && self.connected_from(t)
+    }
+
+    pub(super) fn connected_from(&self, t: &Trace) -> bool {
+        if t.start >= self.states.len() {
             return false;
         }
         match self.walk(t.start, &t.prefix) {
@@ -154,5 +158,27 @@ impl Trace {
             ("prefix", slots(&self.prefix)),
             ("cycle", slots(&self.cycle)),
         ])
+    }
+}
+
+impl Trace {
+    /// Decode slots only. Check connectivity against the intended graph before use.
+    pub fn from_json(value: &Value) -> Result<Self, super::Reason> {
+        use super::ctl_cert::{fields, field, malformed};
+        fields(value, 3)?;
+        let hops = |part: &[Value]| -> Result<Vec<Hop>, super::Reason> {
+            let mut out = Vec::new();
+            for v in part {
+                let h = v.as_list().ok_or_else(malformed)?;
+                if h.len() != 2 { return Err(malformed()); }
+                out.push((h[0].as_usize().ok_or_else(malformed)?, h[1].as_usize().ok_or_else(malformed)?));
+            }
+            Ok(out)
+        };
+        Ok(Trace {
+            start: value.get("start").and_then(|i| i.as_usize()).ok_or_else(malformed)?,
+            prefix: hops(field(value, "prefix")?)?,
+            cycle: hops(field(value, "cycle")?)?,
+        })
     }
 }

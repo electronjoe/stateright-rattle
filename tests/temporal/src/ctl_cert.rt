@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+//! The four Stateright-TL tests/ctl_cert.rs scenarios, worklist regression
+//! tests from temporal/ctl.rs and checks of the externally tagged wire format.
+
+use crate::net::{Net, complete, graph, net, relation};
+use sr_json::{Value, parse};
+use stateright::temporal::{Ctl, CtlCertificate, CtlProblem, Graph, Limits, Mode, Reason, Verdict};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub fn run() {
+    all_three_state_graphs_and_both_completion_modes();
+    reject_circular_membership_and_omitted_membership();
+    serialized_evidence_is_checked_against_separate_inputs();
+    shared_subformulas_and_cancellation();
+    universal_scan_counts_parallel_edges_and_skips_blocked_predecessors();
+    cancellation_stops_before_the_first_predecessor();
+    wire_format();
+}
+
+fn atom(mask: u8) -> Ctl<u8> {
+    Ctl::state("shared name", move |s: &u8| mask >> *s & 1 == 1)
+}
+
+fn all_three_state_graphs_and_both_completion_modes() {
+    let p = atom(2);
+    let q = atom(4);
+    let queries = [
+        p.clone().ef().ag(),
+        p.clone().af().eg(),
+        p.clone().ex().eu(q.clone().ax()),
+        q.clone().au(p.clone().eg()),
+        p.clone().or(!q.clone()).and(p.clone().ag()),
+    ];
+    for mask in 0..512 {
+        let m = Net(vec![0, 1, 2], relation(mask), None);
+        for mode in [Mode::Terminal, Mode::Tlc] {
+            let g = complete(&m, mode);
+            for f in &queries {
+                let cert = g.ctl_certificate(f).unwrap();
+                let problem = g.ctl_problem(f).unwrap();
+                let labels = problem.validate(&cert).unwrap();
+                assert_eq!(labels, g.ctl_labels(f).unwrap().as_slice());
+                let star = f.as_ctl_star().unwrap();
+                assert_eq!(labels, g.kernel_ctl_star_labels(&star, &[]).unwrap().as_slice());
+                assert_eq!(labels, g.ctl_star_labels(&star).unwrap().as_slice());
+                assert_eq!(problem.satisfies(&cert).unwrap(), g.check_ctl(f) == Verdict::Verified);
+                assert_eq!(CtlProblem::from_json(&problem.to_json()).unwrap(), problem);
+                assert_eq!(CtlCertificate::from_json(&cert.to_json()).unwrap(), cert);
+            }
+        }
+    }
+}
+
+fn reject_circular_membership_and_omitted_membership() {
+    let m = net(&[0, 1, 2], &[(0, 0), (1, 2), (1, 2)]);
+    let g = graph(&m);
+    for f in [atom(4).ef(), atom(4).af()] {
+        let problem = g.ctl_problem(&f).unwrap();
+        let cert = g.ctl_certificate(&f).unwrap();
+        assert_eq!(problem.validate(&cert).unwrap(), &[false, true, true]);
+        assert!(!problem.satisfies(&cert).unwrap());
+        assert!(problem.lean_source(&cert).unwrap().contains("theorem violated"));
+        let mut bad = cert.clone();
+        let row = bad.rows.last_mut().unwrap();
+        row.labels[0] = true;
+        row.ranks[0] = 1;
+        assert!(problem.validate(&bad).is_err());
+        assert!(problem.lean_source(&bad).is_err());
+        let mut bad = cert.clone();
+        let row = bad.rows.last_mut().unwrap();
+        row.labels[1] = false;
+        row.ranks[1] = 0;
+        assert!(problem.validate(&bad).is_err());
+        let mut bad = cert;
+        bad.rows.last_mut().unwrap().ranks[1] = 0;
+        assert!(problem.validate(&bad).is_err());
+    }
+}
+
+fn serialized_evidence_is_checked_against_separate_inputs() {
+    let m = net(&[0], &[(0, 1)]);
+    let g = graph(&m);
+    let f = atom(2).af();
+    let problem = g.ctl_problem(&f).unwrap();
+    let cert = g.ctl_certificate(&f).unwrap();
+    let wire = cert.to_json().render();
+    let restored = CtlCertificate::from_json(&parse(&wire).unwrap()).unwrap();
+    assert_eq!(restored, cert);
+    assert!(problem.satisfies(&restored).unwrap());
+    let other = complete(&m, Mode::Tlc);
+    assert!(other.ctl_problem(&f).unwrap().validate(&cert).is_err());
+    assert!(g.ctl_problem(&atom(1).af()).unwrap().validate(&cert).is_err());
+    for i in 0..cert.rows.len() {
+        let mut bad = cert.clone();
+        bad.rows[i].labels[0] ^= true;
+        assert!(problem.validate(&bad).is_err());
+        let mut bad = cert.clone();
+        bad.rows[i].labels.pop();
+        assert!(problem.validate(&bad).is_err());
+        let mut bad = cert.clone();
+        bad.rows[i].ranks.push(usize::MAX);
+        assert!(problem.validate(&bad).is_err());
+    }
+    let mut bad = cert.clone();
+    bad.rows.pop();
+    assert!(problem.validate(&bad).is_err());
+    for (key, replacement) in [
+        ("roots", "[2]"),
+        ("edges", "[[1],[]]"),
+        ("edges", "[[2],[1]]"),
+        ("nodes", r#"[{"Not":0},{"Not":0},{"Not":1}]"#),
+    ] {
+        let mut wire = problem.to_json();
+        if let Value::Object(fields) = &mut wire {
+            for (k, v) in fields {
+                if k == key {
+                    *v = parse(replacement).unwrap();
+                }
+            }
+        }
+        let invalid = CtlProblem::from_json(&wire).unwrap();
+        assert!(invalid.validate(&cert).is_err());
+    }
+}
+
+fn shared_subformulas_and_cancellation() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = Limits { cancel: Some(cancel.clone()), ..Limits::none() };
+    let m = net(&[0], &[]);
+    let g = Graph::explore(&m, Mode::Terminal, limits).unwrap();
+    let mut f = atom(1);
+    for _ in 0..64 {
+        f = f.clone().and(f);
+    }
+    let cert = g.ctl_certificate(&f).unwrap();
+    assert_eq!(cert.rows.len(), 65);
+    assert!(g.ctl_problem(&f).unwrap().satisfies(&cert).unwrap());
+    assert_eq!(g.ctl_star_labels(&f.as_ctl_star().unwrap()).unwrap(), vec![true]);
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(g.ctl_problem(&f), Err(Reason::Cancelled));
+    assert_eq!(g.ctl_certificate(&f), Err(Reason::Cancelled));
+    for _ in 0..260 {
+        f = f.ax();
+    }
+    assert!(matches!(f.as_ctl_star(), Err(Reason::Unsupported(_))));
+}
+
+fn universal_scan_counts_parallel_edges_and_skips_blocked_predecessors() {
+    let m = net(&[0, 1, 2, 3], &[(0, 1), (1, 2), (1, 2), (2, 2), (3, 2)]);
+    let g = graph(&m);
+    let f = atom(7).au(atom(4));
+    let cert = g.ctl_certificate(&f).unwrap();
+    assert_eq!(cert.rows[2].ranks, vec![2, 1, 0, 0]);
+    assert_eq!(cert.rows[2].labels, vec![true, true, true, false]);
+    assert_eq!(g.ctl_labels(&f).unwrap(), cert.rows[2].labels);
+    assert!(g.ctl_problem(&f).unwrap().validate(&cert).is_ok());
+}
+
+fn cancellation_stops_before_the_first_predecessor() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = Limits { cancel: Some(cancel.clone()), ..Limits::none() };
+    let m = net(&[0, 1], &[(0, 1), (1, 1)]);
+    let g = Graph::explore(&m, Mode::Terminal, limits).unwrap();
+    let f = Ctl::state("goal", move |s: &u8| {
+        if *s == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        *s == 1
+    }).af();
+    assert_eq!(g.ctl_certificate(&f), Err(Reason::Cancelled));
+}
+
+fn wire_format() {
+    let m = net(&[0], &[(0, 1)]);
+    let g = graph(&m);
+    let f = atom(2).af();
+    let p = g.ctl_problem(&f).unwrap();
+    let c = g.ctl_certificate(&f).unwrap();
+    assert_eq!(p.to_json().render(),
+        r#"{"edges":[[1],[1]],"roots":[0],"nodes":[{"Atom":[true,true]},{"Atom":[false,true]},{"Until":[true,0,1]}]}"#);
+    assert_eq!(c.to_json().render(),
+        r#"{"rows":[{"labels":[true,true],"ranks":[]},{"labels":[false,true],"ranks":[]},{"labels":[true,true],"ranks":[1,0]}]}"#);
+    let lean = p.lean_source(&c).unwrap();
+    assert!(lean.contains("theorem verified") && lean.contains("checkUntil g true x0 x1 x2 r2"));
+    assert!(!lean.contains("shared name"));
+    for bad in [
+        r#"{"rows":[],"rows":[]}"#,
+        r#"{"rows":[],"extra":false}"#,
+        r#"{"rows":[{"labels":[1],"ranks":[]}]}"#,
+        r#"{"rows":[{"labels":[],"ranks":[-1]}]}"#,
+    ] {
+        assert!(CtlCertificate::from_json(&parse(bad).unwrap()).is_err());
+    }
+    for bad in [
+        r#"{"edges":[],"roots":[],"nodes":[{"Not":false}]}"#,
+        r#"{"edges":[],"roots":[],"nodes":[{"And":[1]}]}"#,
+        r#"{"edges":[],"roots":[],"nodes":[{"Until":[false,0,1,2]}]}"#,
+        r#"{"edges":[],"roots":[],"nodes":[{"Unknown":true}]}"#,
+    ] {
+        assert!(CtlProblem::from_json(&parse(bad).unwrap()).is_err());
+    }
+}

@@ -4,6 +4,7 @@
 
 mod basic;
 mod ctl;
+mod ctl_cert;
 mod ctl_star;
 mod dense;
 mod evidence;
@@ -31,7 +32,8 @@ use std::time::Instant;
 
 pub use basic::{Hop, Trace, Verdict};
 pub use ctl::Ctl;
-pub use ctl_star::CtlStar;
+pub use ctl_cert::{CtlCertificate, CtlEvidence, CtlProblem};
+pub use ctl_star::{CtlStar, CtlStarCertificate, PathWitness};
 pub use dense::dense_eventually;
 pub use evidence::EvidenceValue;
 pub use disk::{DiskGraph, DiskState};

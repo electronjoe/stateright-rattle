@@ -3,7 +3,10 @@
 //! states from which its path formula may start.
 
 use super::product::Tableau;
-use super::{Formula, Graph, Reason, Verdict};
+use super::{Formula, Graph, Reason, Verdict, Fairness, Trace};
+use super::streett::Streett;
+use super::rows::has;
+use sr_json::Value;
 use crate::Model;
 use std::collections::HashMap;
 use std::ops::Not;
@@ -111,8 +114,41 @@ impl<S: 'static> CtlStar<S> {
 /// A path formula over states by number.
 type Path = Formula<usize, ()>;
 
+/// Stateright-TL fair CTL* evidence. The prefix before `from` reaches the
+/// state where the requested path starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathWitness {
+    pub trace: Trace,
+    pub from: usize,
+}
+
+/// One row of positive witnesses per distinct existential quantifier, in
+/// postorder. A final row establishes feasibility when assumptions are present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtlStarCertificate {
+    pub labels: Vec<bool>,
+    pub feasible: Vec<bool>,
+    pub rows: Vec<Vec<Trace>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Shared,
+    Serial,
+    Audited,
+}
+
+enum Evidence {
+    Ignore,
+    Collect(Vec<Vec<Trace>>),
+    Replay(Vec<Vec<Trace>>),
+}
+
 struct Evaluator<'a, 'm, M: Model> {
     graph: &'a Graph<'m, M>,
+    shared: Option<Streett>,
+    serial: Option<Streett>,
+    evidence: Evidence,
     labels: HashMap<usize, Rc<Vec<bool>>>,
     paths: HashMap<usize, Path>,
 }
@@ -153,7 +189,7 @@ impl<'a, 'm, M: Model> Evaluator<'a, 'm, M> {
             }
             Expr::Exists(a) => {
                 let path = self.path(a, depth + 1)?;
-                out = self.graph.starts(path)?;
+                out = self.quantify(&path)?;
             }
             _ => return Err(Reason::Invalid("unquantified CTL* path formula".to_string())),
         }
@@ -186,17 +222,196 @@ impl<'a, 'm, M: Model> Evaluator<'a, 'm, M> {
     }
 }
 
+// Port of Stateright-TL's shared and serial batch decisions. The two
+// products have different expansion and acceptance algorithms. Neither is
+// the Lean translation of the Rust code.
+impl<'a, 'm, M: Model> Evaluator<'a, 'm, M> {
+    fn new(
+        graph: &'a Graph<'m, M>, fs: &[Fairness<M::State, M::Action>], search: Search,
+    ) -> Result<Self, Reason> {
+        let shared = if search == Search::Serial { None } else { Some(graph.classes(fs)?) };
+        let serial = if search == Search::Shared { None } else { Some(graph.classes(fs)?) };
+        Ok(Evaluator {
+            graph, shared, serial, evidence: Evidence::Ignore,
+            labels: HashMap::new(), paths: HashMap::new(),
+        })
+    }
+
+    fn quantify(&mut self, path: &Path) -> Result<Vec<bool>, Reason> {
+        let g = self.graph;
+        let mut seeds = Vec::with_capacity(g.states.len());
+        for i in 0..g.states.len() { seeds.push(i as u32); }
+        let negated = !path.clone();
+        let mut labels = Vec::new();
+        if let Some(base) = &self.shared {
+            let tableau = Tableau::negated(&negated)?;
+            let product = g.product(&tableau, base, &seeds, |test, s, k| test(&s, None, &g.out[s][k].to))?;
+            labels = product.graph.accepting(&g.limits)?;
+            labels.truncate(seeds.len());
+        }
+        if let Some(base) = &self.serial {
+            let row = g.serial_row(path, &negated, base, seeds, &mut self.evidence)?;
+            if self.shared.is_some() && labels != row {
+                return Err(Reason::Internal("CTL* searches disagree on an existential row".to_string()));
+            }
+            labels = row;
+        }
+        g.limits.poll()?;
+        Ok(labels)
+    }
+
+    fn roots(
+        &mut self, f: &CtlStar<M::State>, fair: bool,
+    ) -> Result<(Vec<bool>, Vec<bool>), Reason> {
+        let labels = self.state(f, 0)?;
+        let feasible = if fair { self.quantify(&Path::constant(true))? } else { vec![true; labels.len()] };
+        self.graph.limits.poll()?;
+        Ok((labels.to_vec(), feasible))
+    }
+
+    fn witness(
+        &mut self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>], id: usize,
+    ) -> Result<Option<PathWitness>, Reason> {
+        let g = self.graph;
+        if id >= g.states.len() {
+            return Err(Reason::Invalid("no such state".to_string()));
+        }
+        let path = self.path(f, 0)?;
+        let negated = !path.clone();
+        let tableau = Tableau::negated(&negated)?;
+        let Some(base) = &self.shared else {
+            return Err(Reason::Internal("missing witness tables".to_string()));
+        };
+        let product = g.product(&tableau, base, &[id as u32], |test, s, k| test(&s, None, &g.out[s][k].to))?;
+        let Some(lasso) = product.graph.find(&g.limits)? else { return Ok(None); };
+        let mut suffix = product.trace(lasso);
+        if suffix.start != id || !g.valid_path(&suffix, &path, base) {
+            return Err(Reason::Internal("invalid CTL* path".to_string()));
+        }
+        let mut t = g.path(id);
+        let from = t.prefix.len();
+        t.prefix.append(&mut suffix.prefix);
+        t.cycle = suffix.cycle;
+        if !g.fair(&t, fs) {
+            return Err(Reason::Internal("unfair CTL* witness".to_string()));
+        }
+        g.limits.poll()?;
+        Ok(Some(PathWitness { trace: t, from }))
+    }
+
+    // A Boolean connective can have more than one decisive operand. Prefer
+    // one that can be explained by a single path, in expression order.
+    fn explanation(&self, f: &CtlStar<M::State>, s: usize, value: bool) -> Option<CtlStar<M::State>> {
+        match &*f.0 {
+            Expr::Not(p) => self.explanation(p, s, !value),
+            Expr::Exists(p) if value => Some(p.clone()),
+            Expr::And(a, b) | Expr::Or(a, b) if matches!(&*f.0, Expr::Or(_, _)) == value => {
+                for child in [a, b] {
+                    if self.labels[&child.address()][s] == value {
+                        if let Some(p) = self.explanation(child, s, value) {
+                            return Some(p);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
 impl<'a, M: Model> Graph<'a, M> {
-    /// The truth of a CTL* state formula at each state, in the order of [`states`](Self::states).
-    /// Paths need not be fair. The product limits apply to each distinct quantifier.
-    pub fn ctl_star_labels(&self, f: &CtlStar<M::State>) -> Result<Vec<bool>, Reason> {
-        let mut e = Evaluator { graph: self, labels: HashMap::new(), paths: HashMap::new() };
-        let labels = e.state(f, 0)?;
+    fn valid_path(&self, t: &Trace, path: &Path, base: &Streett) -> bool {
+        if !self.connected_from(t) || t.cycle.is_empty() { return false; }
+        for j in 0..base.strong.len() {
+            let mut requested = !base.strong[j];
+            let mut taken = false;
+            for &(s, k) in &t.cycle {
+                let enabled = has(base.enabled(s), j);
+                requested = if base.strong[j] { requested || enabled } else { requested && enabled };
+                taken = taken || has(base.taken(base.rows.start[s] + k), j);
+            }
+            if requested && !taken { return false; }
+        }
+        self.word(t, path, |test, s, k| test(&s, None, &self.out[s][k].to))
+    }
+
+    // Replay a supplied set of positives, then search the unresolved roots
+    // together. One witness removes exactly one root. Absence is checked, never
+    // inferred from missing evidence.
+    fn serial_row(
+        &self, path: &Path, negated: &Path, base: &Streett, mut roots: Vec<u32>, evidence: &mut Evidence,
+    ) -> Result<Vec<bool>, Reason> {
+        let tableau = Tableau::serial(negated)?;
+        let mut labels = vec![false; roots.len()];
+        let mut found = Vec::new();
+        if let Evidence::Replay(rows) = evidence {
+            let Some(row) = rows.pop() else {
+                return Err(Reason::Invalid("missing CTL* evidence row".to_string()));
+            };
+            for t in row {
+                self.limits.poll()?;
+                if t.start >= labels.len() || labels[t.start] || !self.valid_path(&t, path, base) {
+                    return Err(Reason::Invalid("invalid CTL* witness".to_string()));
+                }
+                labels[t.start] = true;
+            }
+            roots.retain(|s| !labels[*s as usize]);
+        }
+        while !roots.is_empty() {
+            self.limits.poll()?;
+            let product = self.product(&tableau, base, &roots, |test, s, k| test(&s, None, &self.out[s][k].to))?;
+            let Some(lasso) = product.graph.find(&self.limits)? else { break; };
+            if matches!(evidence, Evidence::Replay(_)) {
+                return Err(Reason::Invalid("omitted CTL* witness".to_string()));
+            }
+            let t = product.trace(lasso);
+            if !self.valid_path(&t, path, base) || labels[t.start] {
+                return Err(Reason::Internal("CTL* witness failed replay".to_string()));
+            }
+            labels[t.start] = true;
+            roots.retain(|s| *s as usize != t.start);
+            if matches!(evidence, Evidence::Collect(_)) { found.push(t); }
+        }
+        if let Evidence::Collect(rows) = evidence { rows.push(found); }
+        Ok(labels)
+    }
+
+    fn star_labels(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>], search: Search,
+    ) -> Result<Vec<bool>, Reason> {
+        let mut ev = Evaluator::new(self, fs, search)?;
+        let labels = ev.state(f, 0)?;
+        self.limits.poll()?;
         Ok(labels.to_vec())
     }
 
-    /// Checks a CTL* state formula at all initial states. A violation only names a failing initial
-    /// state, since no trace can prove a branching claim wrong.
+    pub fn ctl_star_labels(&self, f: &CtlStar<M::State>) -> Result<Vec<bool>, Reason> {
+        self.fair_ctl_star_labels(f, &[])
+    }
+
+    /// Restrict every path quantifier to fair paths, including nested ones.
+    pub fn fair_ctl_star_labels(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Vec<bool>, Reason> {
+        self.star_labels(f, fs, Search::Shared)
+    }
+
+    /// Serial signed-tableau search. This API follows Stateright-TL's kernel
+    /// semantics. The Rattle implementation has no Lean proof.
+    pub fn kernel_ctl_star_labels(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Vec<bool>, Reason> {
+        self.star_labels(f, fs, Search::Serial)
+    }
+
+    /// Independently evaluate each existential row before reusing it.
+    pub fn audited_ctl_star_labels(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<Vec<bool>, Reason> {
+        self.star_labels(f, fs, Search::Audited)
+    }
+
     pub fn check_ctl_star(&self, f: &CtlStar<M::State>) -> Verdict {
         match self.ctl_star_labels(f) {
             Ok(labels) => self.holds_initially(&labels),
@@ -204,20 +419,111 @@ impl<'a, M: Model> Graph<'a, M> {
         }
     }
 
-    /// The states from which some path satisfies the formula.
-    fn starts(&self, path: Path) -> Result<Vec<bool>, Reason> {
-        // The tableau accepts violations.
-        let negated = !path;
-        let tableau = Tableau::negated(&negated)?;
-        let base = self.classes(&[])?;
-        let mut seeds = Vec::with_capacity(self.states.len());
-        for s in 0..self.states.len() {
-            seeds.push(s as u32);
+    pub fn check_fair_ctl_star(&self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>]) -> Verdict {
+        self.star_verdict(f, fs, Search::Shared).unwrap_or_else(Verdict::Inconclusive)
+    }
+
+    pub fn check_kernel_ctl_star(&self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>]) -> Verdict {
+        self.star_verdict(f, fs, Search::Serial).unwrap_or_else(Verdict::Inconclusive)
+    }
+
+    pub fn check_audited_ctl_star(&self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>]) -> Verdict {
+        self.star_verdict(f, fs, Search::Audited).unwrap_or_else(Verdict::Inconclusive)
+    }
+
+    fn decide_roots(&self, labels: &[bool], feasible: &[bool]) -> Verdict {
+        let mut missing = false;
+        for &i in &self.roots {
+            if !feasible[i] { missing = true; }
+            else if !labels[i] { return Verdict::Violated(self.path(i)); }
         }
-        let product = self.product(&tableau, &base, &seeds, |test, s, k| test(&s, None, &self.out[s][k].to))?;
-        let mut good = product.graph.accepting(&self.limits)?;
-        // The seeds come first.
-        good.truncate(self.states.len());
-        Ok(good)
+        if missing { Verdict::Inconclusive(Reason::NoFairBehavior) } else { Verdict::Verified }
+    }
+
+    fn star_verdict(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>], search: Search,
+    ) -> Result<Verdict, Reason> {
+        let mut ev = Evaluator::new(self, fs, search)?;
+        let (labels, feasible) = ev.roots(f, !fs.is_empty())?;
+        let verdict = self.decide_roots(&labels, &feasible);
+        if search == Search::Shared {
+            if let Verdict::Violated(t) = &verdict {
+                if let Some(p) = ev.explanation(f, t.start, false) {
+                    match ev.witness(&p, fs, t.start) {
+                        Ok(Some(w)) => return Ok(Verdict::Violated(w.trace)),
+                        Ok(None) => return Err(Reason::Internal("label without a path".to_string())),
+                        Err(Reason::Timeout | Reason::Cancelled | Reason::Product) => (),
+                        Err(r) => return Err(r),
+                    }
+                }
+            }
+        }
+        Ok(verdict)
+    }
+
+    pub fn ctl_star_witness(
+        &self, path: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>], id: usize,
+    ) -> Result<Option<PathWitness>, Reason> {
+        Evaluator::new(self, fs, Search::Shared)?.witness(path, fs, id)
+    }
+
+    pub fn ctl_star_certificate(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<CtlStarCertificate, Reason> {
+        let mut ev = Evaluator::new(self, fs, Search::Serial)?;
+        ev.evidence = Evidence::Collect(Vec::new());
+        let (labels, feasible) = ev.roots(f, !fs.is_empty())?;
+        match ev.evidence {
+            Evidence::Collect(rows) => Ok(CtlStarCertificate { labels, feasible, rows }),
+            _ => Err(Reason::Internal("missing certificate".to_string())),
+        }
+    }
+
+    pub fn validate_ctl_star(
+        &self, f: &CtlStar<M::State>, fs: &[Fairness<M::State, M::Action>], cert: CtlStarCertificate,
+    ) -> Result<Verdict, Reason> {
+        let mut ev = Evaluator::new(self, fs, Search::Serial)?;
+        let mut rows = cert.rows;
+        rows.reverse();
+        ev.evidence = Evidence::Replay(rows);
+        let (labels, feasible) = ev.roots(f, !fs.is_empty())?;
+        if labels != cert.labels || feasible != cert.feasible ||
+            !matches!(&ev.evidence, Evidence::Replay(rest) if rest.is_empty()) {
+            return Err(Reason::Invalid("inconsistent CTL* evidence".to_string()));
+        }
+        Ok(self.decide_roots(&labels, &feasible))
+    }
+}
+
+impl CtlStarCertificate {
+    pub fn to_json(&self) -> Value {
+        use super::ctl_cert::booleans;
+        let mut rows = Vec::new();
+        for row in &self.rows {
+            let mut traces = Vec::new();
+            for t in row { traces.push(t.to_json()); }
+            rows.push(Value::List(traces));
+        }
+        Value::object(vec![
+            ("labels", booleans(&self.labels)), ("feasible", booleans(&self.feasible)), ("rows", Value::List(rows)),
+        ])
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, Reason> {
+        use super::ctl_cert::{fields, field, decode_booleans, malformed};
+        fields(value, 3)?;
+        let mut rows = Vec::new();
+        for row in field(value, "rows")? {
+            let mut traces = Vec::new();
+            for t in row.as_list().ok_or_else(malformed)? {
+                traces.push(Trace::from_json(t)?);
+            }
+            rows.push(traces);
+        }
+        Ok(CtlStarCertificate {
+            labels: decode_booleans(field(value, "labels")?)?,
+            feasible: decode_booleans(field(value, "feasible")?)?,
+            rows,
+        })
     }
 }

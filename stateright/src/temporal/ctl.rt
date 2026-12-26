@@ -2,19 +2,19 @@
 //! CTL by labelling the states with each subformula, innermost first, on the complete graph.
 
 use super::rows::Rows;
-use super::{Graph, Reason, Verdict};
+use super::{CtlCertificate, CtlEvidence, CtlStar, Graph, Limits, Reason, Verdict};
 use crate::Model;
 use std::collections::HashMap;
 use std::ops::Not;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Paths {
+pub(super) enum Paths {
     All,
     Some,
 }
 
-enum Expr<S> {
+pub(super) enum Expr<S> {
     Constant(bool),
     State(String, Box<dyn Fn(&S) -> bool>),
     Not(Ctl<S>),
@@ -27,7 +27,7 @@ enum Expr<S> {
 
 /// A CTL state formula. Clones share subformulas, and predicates have to be pure. Path quantifiers
 /// range over all infinite paths, without fairness.
-pub struct Ctl<S>(Rc<Expr<S>>);
+pub struct Ctl<S>(pub(super) Rc<Expr<S>>);
 
 impl<S> Clone for Ctl<S> {
     fn clone(&self) -> Self {
@@ -47,7 +47,7 @@ impl<S> Ctl<S> {
         Ctl(Rc::new(e))
     }
 
-    fn address(&self) -> usize {
+    pub(super) fn address(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
     }
 
@@ -118,6 +118,70 @@ impl<S> Ctl<S> {
     pub fn ag(self) -> Self {
         Ctl::new(Expr::Globally(Paths::All, self))
     }
+
+    /// Distinct terms in left-to-right DAG postorder. Repeated atoms are
+    /// identified by shared allocation, never by their descriptive names.
+    pub(super) fn postorder(&self, limits: &Limits, star: bool) -> Result<Vec<&Self>, Reason> {
+        let mut order = Vec::new();
+        let mut seen = HashMap::new();
+        let mut work = vec![(self, false, 0usize)];
+        while let Some((term, ready, depth)) = work.pop() {
+            limits.poll()?;
+            if star && depth > 256 {
+                return Err(Reason::Unsupported("CTL* depth exceeds 256".to_string()));
+            }
+            if seen.contains_key(&term.address()) {
+                continue;
+            }
+            if ready {
+                seen.insert(term.address(), ());
+                order.push(term);
+                continue;
+            }
+            work.push((term, true, depth));
+            match &*term.0 {
+                Expr::Constant(_) | Expr::State(_, _) => (),
+                Expr::Not(a) | Expr::Next(_, a) | Expr::Globally(_, a) => work.push((a, false, depth + 1)),
+                Expr::And(a, b) | Expr::Or(a, b) | Expr::Until(_, a, b) => {
+                    work.push((b, false, depth + 1));
+                    work.push((a, false, depth + 1));
+                }
+            }
+        }
+        Ok(order)
+    }
+}
+
+impl<S: 'static> Ctl<S> {
+    /// Embed CTL into CTL* on the same completed graph without fairness.
+    /// Sharing is preserved. The CTL* evaluator's depth bound still applies.
+    pub fn as_ctl_star(&self) -> Result<CtlStar<S>, Reason> {
+        let mut cache: HashMap<usize, CtlStar<S>> = HashMap::new();
+        let quantify = |paths: Paths, p: CtlStar<S>| {
+            if paths == Paths::All { p.forall() } else { p.exists() }
+        };
+        for term in self.postorder(&Limits::none(), true)? {
+            let sub = |f: &Ctl<S>| cache[&f.address()].clone();
+            let result = match &*term.0 {
+                Expr::Constant(v) => CtlStar::constant(*v),
+                Expr::State(name, _) => {
+                    let atom = term.clone();
+                    CtlStar::state(name.clone(), move |s| match &*atom.0 {
+                        Expr::State(_, test) => test(s),
+                        _ => unreachable!(),
+                    })
+                }
+                Expr::Not(a) => !sub(a),
+                Expr::And(a, b) => sub(a).and(sub(b)),
+                Expr::Or(a, b) => sub(a).or(sub(b)),
+                Expr::Next(p, a) => quantify(*p, sub(a).next()),
+                Expr::Until(p, a, b) => quantify(*p, sub(a).until(sub(b))),
+                Expr::Globally(p, a) => quantify(*p, sub(a).always()),
+            };
+            cache.insert(term.address(), result);
+        }
+        cache.remove(&self.address()).ok_or_else(|| Reason::Internal("no CTL* embedding".to_string()))
+    }
 }
 
 fn negate(v: &[bool]) -> Vec<bool> {
@@ -163,30 +227,35 @@ impl<'a, M: Model> Graph<'a, M> {
 
     /// The truth of a CTL formula at each state, in the order of [`states`](Self::states).
     pub fn ctl_labels(&self, f: &Ctl<M::State>) -> Result<Vec<bool>, Reason> {
+        self.ctl_evaluate(f, None)
+    }
+
+    /// Export a row of labels per distinct subformula and discovery ranks
+    /// for the least fixed points. See CtlProblem::validate for independent checks.
+    pub fn ctl_certificate(&self, f: &Ctl<M::State>) -> Result<CtlCertificate, Reason> {
+        let mut cert = CtlCertificate { rows: Vec::new() };
+        self.ctl_evaluate(f, Some(&mut cert))?;
+        Ok(cert)
+    }
+
+    fn ctl_evaluate(
+        &self,
+        f: &Ctl<M::State>,
+        mut cert: Option<&mut CtlCertificate>,
+    ) -> Result<Vec<bool>, Reason> {
         self.limits.poll()?;
         let rows = self.rows()?;
         let reverse = rows.reversed();
         let mut values: HashMap<usize, Vec<bool>> = HashMap::new();
-        let mut work = vec![(f, false)];
-        while let Some((term, ready)) = work.pop() {
+        for term in f.postorder(&self.limits, false)? {
             self.limits.poll()?;
-            if values.contains_key(&term.address()) {
-                continue;
+            let mut ranks = Vec::new();
+            let record = if cert.is_some() { Some(&mut ranks) } else { None };
+            let value = self.label(term, &rows, &reverse, &values, record)?;
+            if let Some(c) = &mut cert {
+                c.rows.push(CtlEvidence { labels: value.clone(), ranks });
             }
-            if ready {
-                let value = self.label(term, &rows, &reverse, &values)?;
-                values.insert(term.address(), value);
-                continue;
-            }
-            work.push((term, true));
-            match &*term.0 {
-                Expr::Constant(_) | Expr::State(_, _) => (),
-                Expr::Not(a) | Expr::Next(_, a) | Expr::Globally(_, a) => work.push((a, false)),
-                Expr::And(a, b) | Expr::Or(a, b) | Expr::Until(_, a, b) => {
-                    work.push((b, false));
-                    work.push((a, false));
-                }
-            }
+            values.insert(term.address(), value);
         }
         self.limits.poll()?;
         match values.remove(&f.address()) {
@@ -201,6 +270,7 @@ impl<'a, M: Model> Graph<'a, M> {
         rows: &Rows,
         reverse: &Rows,
         values: &HashMap<usize, Vec<bool>>,
+        ranks: Option<&mut Vec<usize>>,
     ) -> Result<Vec<bool>, Reason> {
         let n = self.states.len();
         let mut out = Vec::with_capacity(n);
@@ -233,12 +303,12 @@ impl<'a, M: Model> Graph<'a, M> {
             }
             Expr::Until(paths, a, b) => {
                 let guard = &values[&a.address()];
-                out = self.reaching(rows, reverse, *paths, Some(guard), values[&b.address()].clone())?;
+                out = self.reaching(rows, reverse, *paths, Some(guard), values[&b.address()].clone(), ranks)?;
             }
             Expr::Globally(paths, a) => {
                 // EG p = !AF !p and AG p = !EF !p.
                 let dual = if *paths == Paths::All { Paths::Some } else { Paths::All };
-                out = negate(&self.reaching(rows, reverse, dual, None, negate(&values[&a.address()]))?);
+                out = negate(&self.reaching(rows, reverse, dual, None, negate(&values[&a.address()]), ranks)?);
             }
         }
         Ok(out)
@@ -253,7 +323,12 @@ impl<'a, M: Model> Graph<'a, M> {
         paths: Paths,
         guard: Option<&Vec<bool>>,
         goal: Vec<bool>,
+        mut ranks: Option<&mut Vec<usize>>,
     ) -> Result<Vec<bool>, Reason> {
+        let mut discovery = 0;
+        if let Some(r) = &mut ranks {
+            r.resize(goal.len(), 0);
+        }
         let mut out = goal;
         let mut work = Vec::new();
         let mut needed = Vec::with_capacity(out.len());
@@ -276,6 +351,10 @@ impl<'a, M: Model> Graph<'a, M> {
                 }
                 needed[p] -= 1;
                 if needed[p] == 0 {
+                    if let Some(r) = &mut ranks {
+                        discovery += 1;
+                        r[p] = discovery;
+                    }
                     out[p] = true;
                     work.push(p);
                 }

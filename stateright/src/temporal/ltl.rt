@@ -187,6 +187,17 @@ impl<'a, M: Model> Graph<'a, M> {
         if !self.connected(t) || t.cycle.is_empty() {
             return None;
         }
+        Some(self.word(t, p, |test, s, k| {
+            let e = &self.out[s][k];
+            test(&self.states[s], e.action.as_ref(), &self.states[e.to])
+        }))
+    }
+
+    // Also used after reducing a CTL* path to state numbers. The caller
+    // checks connectivity and cycle closure before evaluating the word.
+    pub(super) fn word<S, A>(
+        &self, t: &Trace, p: &Formula<S, A>, atom: impl Fn(&Test<S, A>, usize, usize) -> bool,
+    ) -> bool {
         let mut steps = t.prefix.clone();
         for &hop in &t.cycle {
             steps.push(hop);
@@ -199,7 +210,7 @@ impl<'a, M: Model> Graph<'a, M> {
                 continue;
             }
             if ready {
-                let value = self.value(&steps, t.prefix.len(), f, &values);
+                let value = self.value(&steps, t.prefix.len(), f, &values, &atom);
                 values.insert(f.address(), value);
                 continue;
             }
@@ -213,16 +224,17 @@ impl<'a, M: Model> Graph<'a, M> {
                 }
             }
         }
-        Some(values[&p.address()][0])
+        values[&p.address()][0]
     }
 
     /// `entry` is where the last position leads back to.
-    fn value(
+    fn value<S, A>(
         &self,
         steps: &[Hop],
         entry: usize,
-        f: &Formula<M::State, M::Action>,
+        f: &Formula<S, A>,
         values: &HashMap<usize, Vec<bool>>,
+        atom: &impl Fn(&Test<S, A>, usize, usize) -> bool,
     ) -> Vec<bool> {
         let n = steps.len();
         let mut out = vec![false; n];
@@ -231,8 +243,7 @@ impl<'a, M: Model> Graph<'a, M> {
             Expr::Atom(_, test, _) => {
                 for i in 0..n {
                     let (s, k) = steps[i];
-                    let e = &self.out[s][k];
-                    out[i] = test(&self.states[s], e.action.as_ref(), &self.states[e.to]);
+                    out[i] = atom(&**test, s, k);
                 }
             }
             Expr::Not(a) => {
