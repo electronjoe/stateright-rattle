@@ -62,6 +62,7 @@ pub struct Memoized<A: Actor> {
     actor: A,
     slots: Mutex<Vec<Option<Entry<A, (Id, A::Msg)>>>>,
     capacity: usize,
+    cache_message: fn(&A::State, &A::Msg) -> bool,
     timeouts: Option<Mutex<Vec<Option<Entry<A, A::Timer>>>>>,
 }
 
@@ -71,7 +72,14 @@ impl<A: Actor> Memoized<A> {
         assert!(capacity > 0);
         let mut slots = Vec::new();
         slots.resize_with(capacity, || None);
-        Memoized { actor, slots: Mutex::new(slots), capacity, timeouts: None }
+        Memoized { actor, slots: Mutex::new(slots), capacity, cache_message: |_, _| true, timeouts: None }
+    }
+
+    /// Bypass lookup for cheap reactions. A false result calls the actor
+    /// directly. This hint never drops a message or changes its effects.
+    pub fn cache_if(mut self, predicate: fn(&A::State, &A::Msg) -> bool) -> Self {
+        self.cache_message = predicate;
+        self
     }
 
     /// Also cache up to `capacity` deterministic, side-effect-free timeout
@@ -98,7 +106,7 @@ impl<A: Actor> Actor for Memoized<A> {
     }
 
     fn on_msg(&self, id: Id, s: &mut Cow<Self::State>, src: Id, msg: A::Msg, out: &mut Out<Self>) {
-        if !out.commands.is_empty() {
+        if !out.commands.is_empty() || !(self.cache_message)(&s.value, &msg) {
             if let Some(next) = react(s.value.as_ref(), |state| {
                 nest(&mut out.commands, |o| self.actor.on_msg(id, state, src, msg, o))
             }) { *s = Cow::Owned(Local::new(next)); }
@@ -192,6 +200,9 @@ impl<T, S, H> History<T, S, H> {
     pub fn new(history: H) -> Self {
         History { data: Arc::new(Snapshot::new(history)), kind: PhantomData }
     }
+
+    /// Inspect the recorded operations without changing the shared snapshot.
+    pub fn tester(&self) -> &H { &self.data.history }
 
     fn edit(&mut self) -> &mut H where H: Clone {
         let data = Arc::make_mut(&mut self.data);

@@ -301,6 +301,45 @@ fn paxos() {
     assert!(g.stats().states == 16_668);
     assert_safety(&g, &exact);
 
+    let reliable = || paxos_model::reliable(2, 3);
+    for checker in [reliable().checker().spawn_bfs().join(), reliable().checker().spawn_dfs().join()] {
+        checker.assert_properties();
+        checker.assert_discovery("value chosen", &path);
+        assert_eq!(counts(&checker), (32_971, 16_668));
+    }
+
+    // Compare the complete state of each graph in discovery order,
+    // including multiplicities and history, and every replay index.
+    let compact = reliable();
+    let other = graph(&compact);
+    assert_eq!(g.initial(), other.initial());
+    assert_eq!(g.stats().states, other.stats().states);
+    let properties = exact.properties();
+    let checks = compact.properties();
+    assert_eq!(properties.len(), checks.len());
+    for i in 0..g.states().len() {
+        let a = &g.states()[i];
+        let b = &other.states()[i];
+        assert_eq!(a.actor_states.len(), b.actors.len());
+        for (original, local) in a.actor_states.iter().zip(b.actors.iter()) {
+            assert_eq!(original.as_ref(), &**local);
+        }
+        assert_eq!(&a.history, b.history.tester());
+        let Network::UnorderedNonDuplicating(counts) = &a.network else { panic!("network changed"); };
+        assert_eq!(counts.len(), b.pending().len());
+        for ((msg, count), (envelope, copies)) in counts.iter().zip(b.pending().iter()) {
+            assert_eq!((msg, count), (envelope, copies));
+        }
+        for (p, q) in properties.iter().zip(checks.iter()) {
+            assert_eq!((p.name, p.expectation), (q.name, q.expectation));
+            assert_eq!((p.condition)(&exact, a), (q.condition)(&compact, b));
+        }
+        assert_eq!(g.edges(i).len(), other.edges(i).len());
+        for (e, f) in g.edges(i).iter().zip(other.edges(i).iter()) {
+            assert_eq!((e.index, &e.action, e.to), (f.index, &f.action, f.to));
+        }
+    }
+
     // From running the original. An ordered network reports a violation here, which is the history's
     // fault. Two leaders can each send the client a `PutOk` for one request. The client ignores the
     // second. The other networks skip such a delivery, but this one records it as a return that
