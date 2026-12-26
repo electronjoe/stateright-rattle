@@ -46,6 +46,7 @@ fn main() {
     linear::shared_formulas_stay_cheap();
     linear::huge_expansions_stop_at_a_limit();
     refinement::refinement();
+    words::shared_subformulas();
     words::seeded_words();
     components::partitions();
     components::queries();
