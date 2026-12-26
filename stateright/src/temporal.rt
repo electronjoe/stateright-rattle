@@ -235,6 +235,14 @@ struct StateIds<S>(Option<HashMap<S, usize>>);
 
 struct Number(Option<usize>, bool);
 
+impl Number {
+    fn of<S: Hash>(s: &S) -> Option<usize> {
+        let mut hint = Number(None, false);
+        s.hash(&mut hint);
+        if hint.1 { None } else { hint.0 }
+    }
+}
+
 impl Hasher for Number {
     fn finish(&self) -> u64 { self.0.unwrap_or(0) as u64 }
     fn write(&mut self, _: &[u8]) { self.1 = true; }
@@ -248,9 +256,7 @@ impl Hasher for Number {
 impl<S: Clone + Hash + Eq> StateIds<S> {
     fn lookup(&mut self, states: &[S], s: &S) -> Option<usize> {
         if let Some(map) = &self.0 { return map.get(s).copied(); }
-        let mut hint = Number(None, false);
-        s.hash(&mut hint);
-        if let Number(Some(i), false) = hint {
+        if let Some(i) = Number::of(s) {
             // Every stored state hashes as its own index. By the Hash/Eq
             // contract no previous state can be equal to the next number.
             if i == states.len() { return None; }

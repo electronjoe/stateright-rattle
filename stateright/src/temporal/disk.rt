@@ -147,7 +147,7 @@ where
     }
 
     fn expand(&mut self, batch: usize, audit: bool) -> Result<(), Reason> {
-        let mut ids = Index::new()?;
+        let mut ids = None;
         self.limits.poll()?;
         self.log.emit(&bytes(&[if self.mode == Mode::Tlc { 1 } else { 0 }, self.revision.len()]))?;
         self.log.emit(self.revision.as_bytes())?;
@@ -197,7 +197,7 @@ where
 
     fn intern(
         &mut self,
-        ids: &mut Index,
+        ids: &mut Option<Index>,
         state: M::State,
         depth: usize,
         parent: Hop,
@@ -205,11 +205,31 @@ where
         if !self.model.within_boundary(&state) {
             return Err(Reason::Boundary);
         }
-        let h = hash(&state);
-        if let Some(id) = ids.lookup(h, &self.limits, |i| Ok(self.state(i)? == state))? {
-            return Ok(id);
-        }
         let id = self.stats.states;
+        // As in RAM, skip the second index while states hash to their
+        // discovery numbers. Compare every candidate, including on resume.
+        // Rebuild from the log if the dense prefix ends.
+        if ids.is_none() {
+            match super::Number::of(&state) {
+                Some(i) if i == id => (),
+                Some(i) if i < id && self.state(i)? == state => return Ok(i),
+                _ => {
+                    let mut index = Index::new()?;
+                    for i in 0..id {
+                        self.limits.poll()?;
+                        index.insert(hash(&self.state(i)?), i, &self.limits)?;
+                    }
+                    *ids = Some(index);
+                }
+            }
+        }
+        let mut h = 0;
+        if let Some(index) = ids.as_ref() {
+            h = hash(&state);
+            if let Some(i) = index.lookup(h, &self.limits, |i| Ok(self.state(i)? == state))? {
+                return Ok(i);
+            }
+        }
         if over(self.limits.states, id) {
             return Err(Reason::States);
         }
@@ -224,7 +244,7 @@ where
         self.log.emit(&bytes(&[id, data.len(), depth, parent.0, parent.1]))?;
         self.states.put(id, [self.log.pos, data.len(), depth, parent.0, parent.1, 0, 0])?;
         self.log.emit(&data)?;
-        ids.insert(h, id, &self.limits)?;
+        if let Some(index) = ids { index.insert(h, id, &self.limits)?; }
         self.stats.states += 1;
         self.stats.depth = self.stats.depth.max(depth);
         Ok(id)
@@ -241,17 +261,24 @@ where
         Ok(())
     }
 
-    fn row(&mut self, ids: &mut Index, id: usize) -> Result<(), Reason> {
+    fn row(&mut self, ids: &mut Option<Index>, id: usize) -> Result<(), Reason> {
         self.limits.poll()?;
         let mut meta = self.states.get(id)?;
-        let state = self.state(id)?;
+        let state = self.decode(&meta)?;
         let mut actions = Vec::new();
         self.model.actions(&state, &mut actions);
         let mut row = Vec::new();
         for (index, a) in actions.into_iter().enumerate() {
             self.limits.poll()?;
             if let Some(to) = self.model.next_state(&state, a) {
-                let target = self.intern(ids, to, meta[2] + 1, (id, row.len() / 2))?;
+                // The source already passed the boundary and exact identity
+                // checks. A self-loop need not reread it from the file.
+                let target = if to == state {
+                    if !self.model.within_boundary(&to) { return Err(Reason::Boundary); }
+                    id
+                } else {
+                    self.intern(ids, to, meta[2] + 1, (id, row.len() / 2))?
+                };
                 self.edge(&mut row, target, index)?;
             }
         }
@@ -284,7 +311,10 @@ where
         if id >= self.stats.states {
             return Err(invalid());
         }
-        let meta = self.states.get(id)?;
+        self.decode(&self.states.get(id)?)
+    }
+
+    fn decode(&self, meta: &[usize; 7]) -> Result<M::State, Reason> {
         let data = read(&self.log.file, meta[0], meta[1])?;
         M::State::decode(&data).ok_or_else(invalid)
     }
