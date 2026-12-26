@@ -264,32 +264,98 @@ impl Streett {
     /// A strong class can split it into several smaller components.
     pub(super) fn samples(&self, workers: usize, limits: &Limits) -> Result<Vec<Lasso>, Reason> {
         if workers == 0 { return Err(Reason::Invalid("zero workers".to_string())); }
-        // On tiny products thread startup costs more than the entire traversal.
-        let workers = if self.nodes() < 256 { 1 } else { workers };
+        let n = self.nodes();
+        let workers = if n < 256 { 1 } else { workers };
         let labels = partition(&self.rows, &self.hidden, workers, limits)?;
         let mut groups: Vec<Vec<u32>> = Vec::new();
-        let mut job_of = vec![GONE; self.nodes()];
-        for v in 0..self.nodes() {
-            let least = labels[v];
-            if least == GONE || !self.rows.row(v).iter().any(|w| labels[*w as usize] == least) {
-                continue;
-            }
-            if least as usize == v {
+        let mut job_of = vec![GONE; n];
+        for v in 0..n {
+            limits.poll()?;
+            if labels[v] as usize == v && self.rows.row(v).iter().any(|&w| labels[w as usize] == labels[v]) {
                 job_of[v] = groups.len() as u32;
                 groups.push(Vec::new());
             }
-            groups[job_of[least as usize] as usize].push(v as u32);
         }
         if groups.is_empty() { return Ok(Vec::new()); }
-        let count = workers.min(groups.len());
+
+        // Build one shortest-prefix tree and give each component local IDs in
+        // BFS order. Every visible product node is reachable from a root.
+        let mut parent = vec![(GONE, 0usize); n];
+        let mut seen = vec![false; n];
+        let mut queue = Vec::new();
+        for &r in &self.roots {
+            if !seen[r as usize] && labels[r as usize] != GONE {
+                seen[r as usize] = true;
+                queue.push(r);
+            }
+        }
+        let mut local = vec![GONE; n];
+        let mut at = 0;
+        while at < queue.len() {
+            limits.poll()?;
+            let v = queue[at] as usize;
+            at += 1;
+            let job = job_of[labels[v] as usize];
+            if job != GONE {
+                let group = &mut groups[job as usize];
+                local[v] = group.len() as u32;
+                group.push(v as u32);
+            }
+            for e in self.rows.start[v]..self.rows.start[v + 1] {
+                let w = self.rows.target[e] as usize;
+                if !seen[w] && labels[w] != GONE {
+                    seen[w] = true;
+                    parent[w] = (v as u32, e);
+                    queue.push(w as u32);
+                }
+            }
+        }
+        if groups.iter().any(|g| g.is_empty()) {
+            return Err(Reason::Internal("unreachable product component".to_string()));
+        }
+        let cpus = thread::available_parallelism().map_or(1, |n| n.get());
+        let count = workers.min(groups.len()).min(cpus);
         let chunk = groups.len().div_ceil(count);
         let batches = share(groups.len().div_ceil(chunk), |i| {
             let mut out = Vec::new();
             for ids in &groups[i * chunk..groups.len().min((i + 1) * chunk)] {
-                limits.poll()?;
-                let parts = Components::new(&self.rows, labels.clone(), self.nodes() as u32);
-                if let Some(found) = self.search(parts, ids.clone(), None, limits)? {
-                    out.push(self.lasso(&found, limits)?);
+                // Keep enabling bits for outgoing edges, even though a cycle
+                // cannot take an edge leaving the component. Preserve a slot
+                // map so that parallel edges still project to the right step.
+                let mut part = Streett {
+                    roots: Vec::new(), rows: Rows::new(), strong: self.strong.clone(),
+                    words: self.words, enabled: Vec::new(), taken: Vec::new(), hidden: Vec::new(),
+                };
+                let mut slots = Vec::new();
+                for &node in ids {
+                    limits.poll()?;
+                    let v = node as usize;
+                    part.roots.push(local[v]);
+                    part.enabled.extend_from_slice(self.enabled(v));
+                    for e in self.rows.start[v]..self.rows.start[v + 1] {
+                        let w = self.rows.target[e] as usize;
+                        if labels[w] == labels[v] {
+                            slots.push(e);
+                            part.rows.target.push(local[w]);
+                            part.taken.extend_from_slice(self.taken(e));
+                        }
+                    }
+                    part.rows.close();
+                }
+                if let Some(mut tour) = part.find(limits)? {
+                    // Every node was a local root, so the cycle starts at the
+                    // earliest reachable member of its accepting subcomponent.
+                    for step in &mut tour.cycle {
+                        *step = (ids[step.0 as usize], slots[step.1]);
+                    }
+                    let mut edge = parent[tour.cycle[0].0 as usize];
+                    while edge.0 != GONE {
+                        limits.poll()?;
+                        tour.prefix.push(edge);
+                        edge = parent[edge.0 as usize];
+                    }
+                    tour.prefix.reverse();
+                    out.push(tour);
                 }
             }
             Ok(out)

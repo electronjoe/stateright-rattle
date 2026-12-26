@@ -453,6 +453,7 @@ fn every_component_is_sampled() {
 
 
 pub fn run() {
+    many_components_with_enabling_exits();
     seeded_faults_are_told_apart();
     consequences_are_marked();
     initial_states_deadlocks_and_steps();
@@ -460,4 +461,42 @@ pub fn run() {
     invariant_groups_match_brute_force();
     samples_are_genuine();
     every_component_is_sampled();
+}
+
+// A fan-out to thousands of one-node components. Each can either loop
+// forever or leave for a common goal. Only the even states have fair loops.
+struct Fan;
+
+impl Model for Fan {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> { vec![0] }
+
+    fn actions(&self, s: &usize, out: &mut Vec<usize>) {
+        if *s == 0 {
+            out.extend(1..=4096);
+        } else {
+            out.push(*s);
+            if *s <= 4096 { out.push(4097); }
+        }
+    }
+
+    fn next_state(&self, _: &usize, a: usize) -> Option<usize> { Some(a) }
+}
+
+fn many_components_with_enabling_exits() {
+    let g = Graph::explore(&Fan, Mode::Terminal, Limits::none()).unwrap();
+    let f = Formula::state("goal", |s: &usize| *s == 4097).eventually();
+    let fs = [Fairness::strong("exit", |s: &usize, _: &usize, t: &usize| *s % 2 == 1 && *t == 4097)];
+    let sample = |workers| g.sample_violations(&f, &fs, workers, |t| g.states()[t.cycle[0].0]);
+    let found = sample(4);
+    assert_eq!(found, sample(1));
+    assert_eq!(found.groups.len(), 2048);
+    for group in found.groups {
+        assert_eq!(group.key % 2, 0);
+        assert_eq!(group.trace.prefix.len(), 1);
+        assert!(g.fair(&group.trace, &fs));
+        assert_eq!(g.holds(&group.trace, &f), Some(false));
+    }
 }
