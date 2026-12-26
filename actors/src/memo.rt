@@ -45,11 +45,10 @@ impl<S> Hash for Local<S> {
     fn hash<H: Hasher>(&self, state: &mut H) { self.digest.hash(state); }
 }
 
-struct Entry<A: Actor> {
+struct Entry<A: Actor, K> {
     id: Id,
-    src: Id,
+    key: K,
     before: Local<A::State>,
-    msg: A::Msg,
     after: Option<Local<A::State>>,
     commands: Vec<Command<A::Msg, A::Timer, A::Random, A::Storage>>,
 }
@@ -61,17 +60,29 @@ struct Entry<A: Actor> {
 /// on every transition. Eviction only affects how often the actor runs.
 pub struct Memoized<A: Actor> {
     actor: A,
-    slots: Mutex<Vec<Option<Entry<A>>>>,
+    slots: Mutex<Vec<Option<Entry<A, (Id, A::Msg)>>>>,
     capacity: usize,
+    timeouts: Option<Mutex<Vec<Option<Entry<A, A::Timer>>>>>,
 }
 
 impl<A: Actor> Memoized<A> {
-    /// Keep at most `capacity` local reactions per actor.
+    /// Keep at most `capacity` message reactions per actor.
     pub fn new(actor: A, capacity: usize) -> Self {
         assert!(capacity > 0);
         let mut slots = Vec::new();
         slots.resize_with(capacity, || None);
-        Memoized { actor, slots: Mutex::new(slots), capacity }
+        Memoized { actor, slots: Mutex::new(slots), capacity, timeouts: None }
+    }
+
+    /// Also cache up to `capacity` deterministic, side-effect-free timeout
+    /// reactions. A separate table keeps timer firings from evicting messages.
+    /// The model still cancels the fired timer and applies all commands.
+    pub fn with_timeouts(mut self, capacity: usize) -> Self {
+        assert!(capacity > 0);
+        let mut slots = Vec::new();
+        slots.resize_with(capacity, || None);
+        self.timeouts = Some(Mutex::new(slots));
+        self
     }
 }
 
@@ -97,7 +108,7 @@ impl<A: Actor> Actor for Memoized<A> {
         {
             let slots = self.slots.lock().unwrap();
             if let Some(hit) = &slots[at] {
-                if hit.id == id && hit.src == src && hit.msg == msg && hit.before == **s {
+                if hit.id == id && hit.key.0 == src && hit.key.1 == msg && hit.before == **s {
                     if let Some(next) = &hit.after { *s = Cow::Owned(next.clone()); }
                     out.commands.extend_from_slice(&hit.commands);
                     return;
@@ -109,16 +120,39 @@ impl<A: Actor> Actor for Memoized<A> {
             nest(&mut out.commands, |o| self.actor.on_msg(id, state, src, msg.clone(), o))
         }).map(Local::new);
         let entry = Entry {
-            id, src, before: (**s).clone(), msg, after: next.clone(), commands: out.commands.clone(),
+            id, key: (src, msg), before: (**s).clone(), after: next.clone(), commands: out.commands.clone(),
         };
         self.slots.lock().unwrap()[at] = Some(entry);
         if let Some(next) = next { *s = Cow::Owned(next); }
     }
 
     fn on_timeout(&self, id: Id, s: &mut Cow<Self::State>, timer: &A::Timer, out: &mut Out<Self>) {
-        if let Some(next) = react(s.value.as_ref(), |state| {
+        let mut cache = None;
+        if out.commands.is_empty() {
+            if let Some(table) = &self.timeouts {
+                let hash = fingerprint(&(id, s.digest, timer));
+                let slots = table.lock().unwrap();
+                let at = hash as usize % slots.len();
+                if let Some(hit) = &slots[at] {
+                    if hit.id == id && &hit.key == timer && hit.before == **s {
+                        if let Some(next) = &hit.after { *s = Cow::Owned(next.clone()); }
+                        out.commands.extend_from_slice(&hit.commands);
+                        return;
+                    }
+                }
+                cache = Some((table, at));
+            }
+        }
+        let next = react(s.value.as_ref(), |state| {
             nest(&mut out.commands, |o| self.actor.on_timeout(id, state, timer, o))
-        }) { *s = Cow::Owned(Local::new(next)); }
+        }).map(Local::new);
+        if let Some((table, at)) = cache {
+            let entry = Entry {
+                id, key: timer.clone(), before: (**s).clone(), after: next.clone(), commands: out.commands.clone(),
+            };
+            table.lock().unwrap()[at] = Some(entry);
+        }
+        if let Some(next) = next { *s = Cow::Owned(next); }
     }
 
     fn on_random(&self, id: Id, s: &mut Cow<Self::State>, choice: &A::Random, out: &mut Out<Self>) {

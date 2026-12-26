@@ -26,7 +26,15 @@ impl Actor for Machine {
 
     fn on_start(&self, id: Id, _: &Option<u8>, out: &mut Out<Self>) -> Counter {
         for m in 0..4 { out.send(id, m); }
+        out.set_timer(3, model_timeout());
+        out.set_timer(4, model_timeout());
         Counter(0)
+    }
+
+    fn on_timeout(&self, id: Id, state: &mut Cow<Counter>, timer: &u8, out: &mut Out<Self>) {
+        state.to_mut().0 += *timer;
+        out.save(state.0);
+        out.send(id, state.0);
     }
 
     fn on_msg(&self, _: Id, state: &mut Cow<Counter>, src: Id, msg: u8, out: &mut Out<Self>) {
@@ -70,7 +78,7 @@ pub fn test() {
             }
         }
     }
-    let m = ActorModel::new((), ()).actor(Memoized::new(Machine, 1))
+    let m = ActorModel::new((), ()).actor(Memoized::new(Machine, 1).with_timeouts(1))
         .init_network(Network::unordered_nonduplicating());
     let base = m.init_states().pop().unwrap();
     let deliver = |msg| ActorModelAction::Deliver { src: Id(0), dst: Id(0), msg };
@@ -83,6 +91,17 @@ pub fn test() {
         let repeats = messages.iter().filter(|e| *e.msg == state.actor_states[0].0).count();
         let expected = if state.actor_states[0].0 == 0 { 2 } else { 1 };
         assert_eq!(repeats, expected);
+    }
+    // Both inputs have colliding local hashes. Exercise a cache hit, a
+    // different state, and a different timer in the same timeout slot.
+    for (state, timer) in [(&base, 3), (&base, 3), (&changed, 3), (&changed, 4)] {
+        let result = m.next_state(state, ActorModelAction::Timeout(Id(0), timer)).unwrap();
+        let expected = state.actor_states[0].0 + timer;
+        assert_eq!(result.actor_states[0].0, expected);
+        assert_eq!(result.actor_storages[0], Some(expected));
+        assert!(!result.timers_set[0].contains(&timer));
+        assert!(state.timers_set[0].contains(&timer));
+        assert_eq!(result.network.len(), state.network.len() + 1);
     }
     histories();
 }
