@@ -68,17 +68,16 @@ impl<R: Rewrite<Id>> Rewrite<Id> for RandomChoices<R> {
 
 impl<A: Actor, H: Clone> Clone for ActorModelState<A, H> {
     fn clone(&self) -> Self {
-        self.clone_with_history(self.history.clone())
+        self.snapshot(self.history.clone(), self.network.clone())
     }
 }
 
 impl<A: Actor, H> ActorModelState<A, H> {
-    /// A delivery hook can already have constructed the updated history.
-    /// Cloning the old one in that case immediately discards a second copy.
-    pub(crate) fn clone_with_history(&self, history: H) -> Self {
+    /// Move the network and history produced by a delivery into the snapshot.
+    pub(crate) fn snapshot(&self, history: H, network: Network<A::Msg>) -> Self {
         ActorModelState {
             actor_states: self.actor_states.clone(),
-            network: self.network.clone(),
+            network,
             timers_set: self.timers_set.clone(),
             random_choices: self.random_choices.clone(),
             crashed: self.crashed.clone(),

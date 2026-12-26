@@ -178,6 +178,32 @@ where
         }
     }
 
+    /// Observe a delivery once, before deciding which parts of the parent
+    /// snapshot the search needs to duplicate.
+    fn receive(
+        &self, last: &ActorModelState<A, H>, envelope: Envelope<A::Msg>,
+    ) -> Option<(Option<A::State>, Out<A>, H, Network<A::Msg>)> {
+        let Envelope { src, dst, msg } = envelope;
+        let i = usize::from(dst);
+        let actor = self.actors.get(i)?;
+        if last.crashed[i] { return None; }
+        let mut out = Out::new();
+        let next = react(&*last.actor_states[i], |s| {
+            actor.on_msg(dst, s, src, msg.clone(), &mut out)
+        });
+        // An ordered network must advance even on a no-op, since other
+        // messages may be waiting behind it.
+        if next.is_none() && out.commands.is_empty() && !matches!(last.network, Network::Ordered(_)) {
+            return None;
+        }
+        let received = Envelope { src, dst, msg: &msg };
+        let history = (self.record_msg_in)(&self.cfg, &last.history, received)
+            .unwrap_or_else(|| last.history.clone());
+        let mut network = last.network.clone();
+        network.deliver(Envelope { src, dst, msg })?;
+        Some((next, out, history, network))
+    }
+
     /// Stores an actor's reaction, and runs its commands.
     fn finish(
         &self,
@@ -207,7 +233,7 @@ where
         let mut state = ActorModelState {
             actor_states: Vec::with_capacity(n),
             network: self.init_network.clone(),
-            timers_set: vec![Timers::for_model(); n],
+            timers_set: vec![Timers::new(); n],
             random_choices: vec![RandomChoices::default(); n],
             crashed: vec![false; n],
             history: self.init_history.clone(),
@@ -286,27 +312,8 @@ where
                 Some(state)
             }
             ActorModelAction::Deliver { src, dst, msg } => {
-                let i = usize::from(dst);
-                let actor = self.actors.get(i)?;
-                if last.crashed[i] {
-                    return None;
-                }
-                let next = react(&*last.actor_states[i], |s| {
-                    actor.on_msg(dst, s, src, msg.clone(), &mut out)
-                });
-                // An ordered network has to get rid of the message, since others wait behind it.
-                // On the others, it stays in the network. So a property that looks at the network
-                // can miss the state without it.
-                let ordered = matches!(last.network, Network::Ordered(_));
-                if next.is_none() && out.commands.is_empty() && !ordered {
-                    return None;
-                }
-                let received = Envelope { src, dst, msg: &msg };
-                let history = (self.record_msg_in)(&self.cfg, &last.history, received)
-                    .unwrap_or_else(|| last.history.clone());
-                let mut state = last.clone_with_history(history);
-                state.network.deliver(Envelope { src, dst, msg })?;
-                self.finish(i, next, out, state)
+                let (next, out, history, network) = self.receive(last, Envelope { src, dst, msg })?;
+                self.finish(usize::from(dst), next, out, last.snapshot(history, network))
             }
             ActorModelAction::Timeout(id, timer) => {
                 let i = usize::from(id);
@@ -349,6 +356,33 @@ where
                 self.finish(i, next, out, state)
             }
         }
+    }
+
+    fn next_state_if(
+        &self, last: &mut Self::State, action: Self::Action, keep: impl FnOnce(&Self::State) -> bool,
+    ) -> Option<Self::State> {
+        let ActorModelAction::Deliver { src, dst, msg } = action else {
+            return self.next_state(last, action).filter(keep);
+        };
+        let i = usize::from(dst);
+        let (next, out, history, network) = self.receive(last, Envelope { src, dst, msg })?;
+        if !out.commands.iter().all(|c| matches!(c, Command::Send(..))) {
+            return self.finish(i, next, out, last.snapshot(history, network)).filter(keep);
+        }
+
+        // Sending can change only the network and history. Install those
+        // two and the receiving actor's new state until the visited check
+        // has decided whether to copy the per-actor arrays.
+        let old = next.map(|s| std::mem::replace(&mut last.actor_states[i], Arc::new(s)));
+        let old_network = std::mem::replace(&mut last.network, network);
+        let old_history = std::mem::replace(&mut last.history, history);
+        self.run(i, out, last);
+        let accepted = keep(last);
+        let network = std::mem::replace(&mut last.network, old_network);
+        let history = std::mem::replace(&mut last.history, old_history);
+        let successor = if accepted { Some(last.snapshot(history, network)) } else { None };
+        if let Some(old) = old { last.actor_states[i] = old; }
+        successor
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
