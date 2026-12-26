@@ -4,7 +4,7 @@
 use super::{Graph, Edge, Mode, Limits, Stats, Reason, Formula, Fairness, Trace, Verdict, over};
 use super::product::Tableau;
 use crate::Model;
-use std::collections::HashMap;
+use super::StateIds;
 use std::hash::Hash;
 
 /// The part of a model's graph that fits the limits and the boundary.
@@ -52,7 +52,7 @@ where
     }
     /// States up to `open.len()` are done. An error ends the exploration.
     fn fill(&mut self) -> Result<(), Reason> {
-        let mut ids = HashMap::new();
+        let mut ids = StateIds(None);
         let g = &mut self.graph;
         g.limits.poll()?;
         for s in g.model.init_states() {

@@ -28,7 +28,7 @@ mod violations;
 
 use crate::Model;
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -228,6 +228,42 @@ impl<'a, M: Model> Graph<'a, M> {
 /// A state's successors: the position of each action, the action and where it leads.
 pub(crate) type Row<M> = Vec<(usize, <M as Model>::Action, <M as Model>::State)>;
 
+/// A model that hashes each state as its BFS number needs no duplicate
+/// state table. A hash can suggest a slot but can never establish equality.
+/// A gap or collision builds the ordinary map once, from the exact prefix.
+struct StateIds<S>(Option<HashMap<S, usize>>);
+
+struct Number(Option<usize>, bool);
+
+impl Hasher for Number {
+    fn finish(&self) -> u64 { self.0.unwrap_or(0) as u64 }
+    fn write(&mut self, _: &[u8]) { self.1 = true; }
+    fn write_usize(&mut self, word: usize) {
+        if self.0.is_some() { self.1 = true; }
+        self.0 = Some(word);
+    }
+    fn write_u32(&mut self, word: u32) { self.write_usize(word as usize); }
+}
+
+impl<S: Clone + Hash + Eq> StateIds<S> {
+    fn lookup(&mut self, states: &[S], s: &S) -> Option<usize> {
+        if let Some(map) = &self.0 { return map.get(s).copied(); }
+        let mut hint = Number(None, false);
+        s.hash(&mut hint);
+        if let Number(Some(i), false) = hint {
+            // Every stored state hashes as its own index. By the Hash/Eq
+            // contract no previous state can be equal to the next number.
+            if i == states.len() { return None; }
+            if i < states.len() && &states[i] == s { return Some(i); }
+        }
+        let mut map = HashMap::with_capacity(states.len());
+        for (i, old) in states.iter().enumerate() { map.insert(old.clone(), i); }
+        let found = map.get(s).copied();
+        self.0 = Some(map);
+        found
+    }
+}
+
 impl<'a, M: Model> Graph<'a, M>
 where
     M::State: Clone + Hash + Eq,
@@ -236,15 +272,33 @@ where
     /// Explores every reachable state. A boundary, a limit or an empty initial set is an error, so
     /// a graph is always complete.
     pub fn explore(model: &'a M, mode: Mode, limits: Limits) -> Result<Self, Reason> {
-        Graph::build(model, mode, limits, 1, |states, limits| Ok(vec![Graph::row(model, &states[0], limits)?]))
+        Graph::serial(model, mode, limits, 1)
+    }
+
+    // Reuse scratch space across expansions, including the one-worker
+    // parallel API. Keep batch sizes so limit and callback order agree.
+    fn serial(model: &'a M, mode: Mode, limits: Limits, batch: usize) -> Result<Self, Reason> {
+        let mut actions = Vec::new();
+        Graph::build(model, mode, limits, batch, |states, limits, rows| {
+            rows.resize_with(states.len(), Vec::new);
+            for (state, row) in states.iter().zip(rows.iter_mut()) {
+                Graph::fill_row(model, state, limits, &mut actions, row)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn row(model: &M, state: &M::State, limits: &Limits) -> Result<Row<M>, Reason> {
-        let mut actions = Vec::new();
-        model.actions(state, &mut actions);
-        let mut row = Vec::with_capacity(actions.len());
-        let mut index = 0;
-        for a in actions {
+        let mut row = Vec::new();
+        Graph::fill_row(model, state, limits, &mut Vec::new(), &mut row)?;
+        Ok(row)
+    }
+
+    fn fill_row(model: &M, state: &M::State, limits: &Limits,
+                actions: &mut Vec<M::Action>, row: &mut Row<M>) -> Result<(), Reason> {
+        model.actions(state, actions);
+        row.reserve(actions.len());
+        for (index, a) in actions.drain(..).enumerate() {
             limits.poll()?;
             if let Some(t) = model.next_state(state, a.clone()) {
                 // One row can already be over the limit, and may be huge.
@@ -253,9 +307,8 @@ where
                 }
                 row.push((index, a, t));
             }
-            index += 1;
         }
-        Ok(row)
+        Ok(())
     }
 
     /// `expand` gives the rows of up to `batch` states of one layer. They are added in the order of
@@ -265,10 +318,11 @@ where
         mode: Mode,
         limits: Limits,
         batch: usize,
-        expand: impl Fn(&[M::State], &Limits) -> Result<Vec<Row<M>>, Reason>,
+        mut expand: impl FnMut(&[M::State], &Limits, &mut Vec<Row<M>>) -> Result<(), Reason>,
     ) -> Result<Self, Reason> {
         let mut g = Graph::empty(model, mode, limits);
-        let mut ids: HashMap<M::State, usize> = HashMap::new();
+        let mut ids = StateIds(None);
+        let mut rows = Vec::new();
         g.limits.poll()?;
         for s in model.init_states() {
             let i = g.intern(&mut ids, s, None, 0)?;
@@ -288,14 +342,16 @@ where
                 end = g.states.len();
             }
             g.limits.poll()?;
-            for row in expand(&g.states[i..end.min(i + batch)], &g.limits)? {
-                g.out[i].reserve(row.len() + 1);
-                for (index, a, t) in row {
+            expand(&g.states[i..end.min(i + batch)], &g.limits, &mut rows)?;
+            for row in &mut rows {
+                let stutter = mode == Mode::Tlc || row.is_empty();
+                g.out[i].reserve_exact(row.len() + stutter as usize);
+                for (index, a, t) in row.drain(..) {
                     let slot = g.out[i].len();
                     let to = g.intern(&mut ids, t, Some((i, slot)), depth + 1)?;
                     g.edge(i, Edge { to, index: Some(index), action: Some(a) })?;
                 }
-                if mode == Mode::Tlc || g.out[i].is_empty() {
+                if stutter {
                     g.edge(i, Edge { to: i, index: None, action: None })?;
                 }
                 i += 1;
@@ -307,7 +363,7 @@ where
 
     fn intern(
         &mut self,
-        ids: &mut HashMap<M::State, usize>,
+        ids: &mut StateIds<M::State>,
         s: M::State,
         parent: Option<Hop>,
         depth: usize,
@@ -315,8 +371,8 @@ where
         if !self.model.within_boundary(&s) {
             return Err(Reason::Boundary);
         }
-        if let Some(id) = ids.get(&s) {
-            return Ok(*id);
+        if let Some(id) = ids.lookup(&self.states, &s) {
+            return Ok(id);
         }
         let id = self.states.len();
         if let Some(n) = self.limits.depth {
@@ -328,7 +384,7 @@ where
             return Err(Reason::States);
         }
         self.charge(std::mem::size_of::<(M::State, Vec<Edge<M::Action>>, Option<Hop>)>())?;
-        ids.insert(s.clone(), id);
+        if let Some(map) = &mut ids.0 { map.insert(s.clone(), id); }
         self.states.push(s);
         self.out.push(Vec::new());
         self.parent.push(parent);

@@ -106,7 +106,8 @@ struct Bad(u8);
 
 impl Hash for Bad {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        h.write_u8(0);
+        // Start with a dense prefix, then collide with slot zero.
+        h.write_usize(self.0 as usize % 37);
     }
 }
 
@@ -136,6 +137,7 @@ pub fn collisions() {
         panic!("no graph");
     };
     assert_eq!(g.stats().states, 101);
+    for i in 0..100 { assert_eq!(g.edges(i)[0].to, i + 1); }
     assert_eq!(g.eventually(|s| s.0 == 100), Verdict::Verified);
 }
 
