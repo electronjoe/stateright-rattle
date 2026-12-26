@@ -51,3 +51,9 @@ impl<M: Model> Specification<M> {
         Ok(())
     }
 }
+
+impl<M: Model> AsRef<[Property<M>]> for Specification<M> {
+    fn as_ref(&self) -> &[Property<M>] {
+        &self.properties
+    }
+}

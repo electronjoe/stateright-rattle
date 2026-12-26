@@ -46,6 +46,10 @@ fn bind_failure_prevents_the_check_from_starting() {
     let server = Server::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     assert!(serve_with_check::<BinaryClock>(address, || panic!("check started")).is_err());
+    let spec = sr_checker::Specification::from_model(&BinaryClock);
+    assert!(sr_checker::explorer::serve_with_spec(address, &BinaryClock, &spec).is_err());
+    assert!(sr_checker::explorer::serve_with_spec(address, &BinaryClock, &spec.properties).is_err());
+    assert!(sr_checker::explorer::serve_with_spec(address, &BinaryClock, spec.properties.as_slice()).is_err());
 }
 
 fn manual_and_invalid_requests() {

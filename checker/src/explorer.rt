@@ -27,14 +27,14 @@ where
 pub fn serve_with_spec<M>(
     address: impl ToSocketAddrs,
     model: &M,
-    properties: &[Property<M>],
+    properties: impl AsRef<[Property<M>]>,
 ) -> io::Result<()>
 where
     M: Model + Any,
     M::State: Clone + Debug,
     M::Action: Clone + Debug,
 {
-    Server::bind(address)?.serve(&View::browse(model, properties))
+    Server::bind(address)?.serve(&View::browse(model, properties.as_ref()))
 }
 
 /// Bind before starting workers. After completion the report remains available.

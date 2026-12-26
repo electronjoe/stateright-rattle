@@ -33,7 +33,7 @@ use stateright::Model;
 
 // Run one of these calls. Each serves requests until shutdown or a listener error.
 model.explore("127.0.0.1:3000")?;
-explorer::serve_with_spec("127.0.0.1:3000", &model, &model.properties())?;
+explorer::serve_with_spec("127.0.0.1:3000", &model, &sr_checker::Specification::from_model(&model))?;
 explorer::serve_with_check("127.0.0.1:3000", || model.checker().spawn_dfs())?;
 ```
 
