@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+//! Public timer and pending-choice APIs from Stateright-TL's actor module.
+use sr_actors::{
+    Actor, ActorModel, ActorModelAction, Id, Out, RandomChoices, Timers, model_timeout,
+};
+use sr_checker::{Rewrite, RewritePlan};
+use stateright::Model;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+pub fn test() {
+    local_timers();
+    choices();
+    action_order_and_crashes();
+}
+
+fn hash<T: Hash>(value: &T) -> u64 {
+    let mut state = DefaultHasher::new();
+    value.hash(&mut state);
+    state.finish()
+}
+
+// Running actors and timer sets need equality and hashing. The model also needs
+// ordering to assign stable action indices.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Tag(u8);
+
+struct Live;
+impl Actor for Live {
+    type Msg = Tag;
+    type Timer = Tag;
+    type State = ();
+    type Storage = ();
+    type Random = ();
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) {
+        o.set_timer(Tag(1), model_timeout());
+    }
+}
+
+fn local_timers() {
+    let mut out = Out::new();
+    Live.on_start(Id(0), &None, &mut out);
+    assert_eq!(out.len(), 1);
+    let mut timers: Timers<Tag> = Timers::default();
+    assert!(timers.is_empty());
+    assert!(timers.set(Tag(2)));
+    assert!(!timers.set(Tag(2)));
+    assert!(timers.set(Tag(1)));
+    assert_eq!(timers.iter().count(), 2);
+    assert!(timers.contains(&Tag(2)));
+    let other: Timers<_> = [Tag(1), Tag(2), Tag(1)].into_iter().collect();
+    assert_eq!(timers, other);
+    assert_eq!(hash(&timers), hash(&other));
+    assert!(timers.cancel(&Tag(1)));
+    assert!(!timers.cancel(&Tag(1)));
+    assert_eq!(timers.iter().next(), Some(&Tag(2)));
+    timers.cancel_all();
+    assert!(timers.is_empty() && other.len() == 2);
+
+    // Actor IDs in local timer names remain unchanged under a permutation.
+    let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&[2, 0, 1]);
+    let mut timers = Timers::new();
+    timers.set(Id(0));
+    assert_eq!(timers.rewrite(&plan), timers);
+    let moved = plan.reindex(&[timers.clone(), Timers::new(), Timers::new()]);
+    assert_eq!(moved, [Timers::new(), Timers::new(), timers]);
+}
+
+fn choices() {
+    let mut choices = RandomChoices::default();
+    let key = "vote".to_string();
+    choices.insert(key.clone(), vec![Id(1)]);
+    choices.insert(key.clone(), vec![Id(0), Id(2)]);
+    choices.insert("other".into(), vec![Id(2)]);
+    assert_eq!(choices.map.len(), 2);
+    let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&[2, 0, 1]);
+    let mut moved = choices.rewrite(&plan);
+    assert_eq!(moved.map.get(&key), Some(&vec![Id(2), Id(1)]));
+    assert_eq!(moved.remove(&key), Some(vec![Id(2), Id(1)]));
+    assert_eq!(moved.remove(&key), None);
+    assert_eq!(choices.remove(&key), Some(vec![Id(0), Id(2)]));
+    assert_eq!(choices.map.len(), 1);
+}
+
+#[derive(Clone)]
+struct Scheduled;
+impl Actor for Scheduled {
+    type Msg = ();
+    type Timer = u8;
+    type State = ();
+    type Storage = ();
+    type Random = u8;
+
+    fn on_start(&self, _: Id, _: &Option<()>, o: &mut Out<Self>) {
+        for t in [7, 3, 7, 1, 5] {
+            o.set_timer(t, model_timeout());
+        }
+        o.cancel_timer(3);
+        o.choose_random("z", vec![4, 2]);
+        o.choose_random("x", vec![8]);
+        o.choose_random("x", vec![6]);
+        o.choose_random("y", vec![0]);
+        o.remove_random("y");
+    }
+}
+
+fn action_order_and_crashes() {
+    use ActorModelAction::*;
+    let model = ActorModel::new((), ()).actor(Scheduled).max_crashes(1);
+    let mut states = model.init_states();
+    let s = states.pop().unwrap();
+    let id = Id(0);
+    let select = |k: &str, random| SelectRandom { actor: id, key: k.to_owned(), random };
+    let expected = vec![
+        Timeout(id, 1), Timeout(id, 5), Timeout(id, 7), Crash(id),
+        select("x", 6), select("z", 2), select("z", 4),
+    ];
+    let mut alternate = s.clone();
+    alternate.timers_set[0] = [1, 5, 7].into_iter().collect();
+    alternate.random_choices[0].map.clear();
+    alternate.random_choices[0].insert("x".into(), vec![6]);
+    alternate.random_choices[0].insert("z".into(), vec![4, 2]);
+    assert_eq!(s, alternate);
+    assert_eq!(hash(&s), hash(&alternate));
+    for state in [&s, &alternate] {
+        let mut actions = Vec::new();
+        model.actions(state, &mut actions);
+        assert_eq!(actions, expected);
+    }
+    let down = model.next_state(&s, Crash(id)).unwrap();
+    assert!(down.timers_set[0].is_empty());
+    assert!(down.random_choices[0].map.is_empty());
+    assert_eq!(model.next_state(&down, Recover(id)), Some(s));
+}

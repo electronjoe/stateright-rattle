@@ -6,6 +6,7 @@ rattle_library(
         "//checker:sr_checker",
         "//semantics:sr_semantics",
         "//stateright",
+        "//util:sr_util",
         "@rattle//library/std",
     ],
 )

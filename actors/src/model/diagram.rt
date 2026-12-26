@@ -8,7 +8,7 @@ type Action<A> = ActorModelAction<<A as Actor>::Msg, <A as Actor>::Timer, <A as 
 
 /// Replay a single reaction without mutating the state or network. The same commands give
 /// both the step description and the origin of each later delivery arrow.
-fn reaction<A: Actor, C, H: Clone>(
+fn reaction<A: Actor<Msg: Ord, Timer: Ord>, C, H: Clone>(
     model: &ActorModel<A, C, H>,
     state: &ActorModelState<A, H>,
     action: &Action<A>,
@@ -39,7 +39,7 @@ fn reaction<A: Actor, C, H: Clone>(
     Some((id, next, out))
 }
 
-pub(super) fn describe<A: Actor, C, H: Clone>(
+pub(super) fn describe<A: Actor<Msg: Ord, Timer: Ord>, C, H: Clone>(
     model: &ActorModel<A, C, H>,
     state: &ActorModelState<A, H>,
     action: &Action<A>,
@@ -71,7 +71,7 @@ fn xml(text: &str) -> String {
     out
 }
 
-pub(super) fn draw<A: Actor, C, H: Clone>(
+pub(super) fn draw<A: Actor<Msg: Ord, Timer: Ord>, C, H: Clone>(
     model: &ActorModel<A, C, H>,
     steps: &[(ActorModelState<A, H>, Option<Action<A>>)],
 ) -> Option<String> {

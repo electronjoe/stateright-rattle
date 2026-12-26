@@ -1,6 +1,8 @@
 #![dialect(Rust)]
-use crate::{Actor, Network};
-use std::collections::{BTreeMap, BTreeSet};
+//! Actor snapshots and pending choices from Stateright-TL's actor/model_state.rs.
+use crate::{Actor, Id, Network, Timers};
+use sr_checker::{Rewrite, RewritePlan};
+use sr_util::HashableHashMap;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -10,12 +12,44 @@ pub struct ActorModelState<A: Actor, H = ()> {
     /// Shared between snapshots, since a step changes few of them.
     pub actor_states: Vec<Arc<A::State>>,
     pub network: Network<A::Msg>,
-    pub timers_set: Vec<BTreeSet<A::Timer>>,
+    pub timers_set: Vec<Timers<A::Timer>>,
     /// What each actor may still choose, by key.
-    pub random_choices: Vec<BTreeMap<String, Vec<A::Random>>>,
+    pub random_choices: Vec<RandomChoices<A::Random>>,
     pub crashed: Vec<bool>,
     pub history: H,
     pub actor_storages: Vec<Option<A::Storage>>,
+}
+
+/// Decisions waiting for a reaction, keyed by the name passed to Out::choose_random.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RandomChoices<R> {
+    pub map: HashableHashMap<String, Vec<R>>,
+}
+
+impl<R> Default for RandomChoices<R> {
+    fn default() -> Self {
+        RandomChoices { map: HashableHashMap::new() }
+    }
+}
+
+impl<R> RandomChoices<R> {
+    pub fn insert(&mut self, key: String, choices: Vec<R>) {
+        self.map.insert(key, choices);
+    }
+
+    pub fn remove(&mut self, key: &String) -> Option<Vec<R>> {
+        self.map.remove(key)
+    }
+}
+
+impl<R: Rewrite<Id>> Rewrite<Id> for RandomChoices<R> {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        let mut choices = Self::default();
+        for (key, values) in &self.map {
+            choices.insert(key.clone(), values.rewrite(plan));
+        }
+        choices
+    }
 }
 
 // Derives would also ask for bounds on `A` itself.

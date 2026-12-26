@@ -86,7 +86,7 @@ fn delivers_once_in_order() {
 }
 
 // Generic, since the prover's limits are too low for this at the types of `ActorWrapper`.
-fn is_safe<A: Actor>(model: ActorModel<A>, states: usize, verified: &str) {
+fn is_safe<A: Actor<Msg: Ord, Timer: Ord>>(model: ActorModel<A>, states: usize, verified: &str) {
     let model = Within(model);
     let g = graph(&model);
     assert!(g.stats().states == states);
@@ -112,7 +112,7 @@ fn count(network: Network<MsgWrapper<u64>>, lossy: bool, max_crashes: usize) -> 
 // Generic for the same reason as `is_safe`.
 fn explore<A>(model: ActorModel<A>) -> (usize, usize)
 where
-    A: Actor<Msg: Send + Sync, Timer: Send + Sync, State: Send + Sync, Storage: Send + Sync, Random: Send + Sync>
+    A: Actor<Msg: Ord + Send + Sync, Timer: Ord + Send + Sync, State: Send + Sync, Storage: Send + Sync, Random: Send + Sync>
         + Send + Sync + 'static,
 {
     let checker = model.checker().target_max_depth(8).spawn_bfs().join();

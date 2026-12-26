@@ -38,7 +38,7 @@ impl<Msg: Ord + Rewrite<Id>> Rewrite<Id> for Network<Msg> {
 /// renamed.
 impl<A: Actor, H> Representative for ActorModelState<A, H>
 where
-    A::Msg: Rewrite<Id>,
+    A::Msg: Ord + Rewrite<Id>,
     A::State: Ord + Rewrite<Id>,
     A::Random: Rewrite<Id>,
     A::Storage: Rewrite<Id>,
@@ -46,15 +46,10 @@ where
 {
     fn representative(&self) -> Self {
         let plan = RewritePlan::<Id, Vec<Id>>::from_values_to_sort(&self.actor_states);
-        let mut timers_set = self.timers_set.clone();
-        for i in 0..timers_set.len() {
-            let new = usize::from(plan.rewrite(&Id::from(i)));
-            timers_set[new] = self.timers_set[i].clone();
-        }
         ActorModelState {
             actor_states: plan.reindex(&self.actor_states),
             network: self.network.rewrite(&plan),
-            timers_set,
+            timers_set: plan.reindex(&self.timers_set),
             random_choices: plan.reindex(&self.random_choices),
             crashed: plan.reindex(&self.crashed),
             history: self.history.rewrite(&plan),

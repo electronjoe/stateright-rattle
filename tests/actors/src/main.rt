@@ -11,6 +11,7 @@ mod ping_pong;
 mod registers;
 mod spawn;
 mod symmetry;
+mod timers;
 
 fn main() {
     network::test();
@@ -23,4 +24,5 @@ fn main() {
     registers::test();
     spawn::test();
     symmetry::test();
+    timers::test();
 }

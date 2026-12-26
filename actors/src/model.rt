@@ -1,8 +1,7 @@
 #![dialect(Rust)]
 mod diagram;
-use crate::{Actor, ActorModelState, Command, Envelope, Id, Network, Out, react};
+use crate::{Actor, ActorModelState, Command, Envelope, Id, Network, Out, RandomChoices, Timers, react};
 use stateright::{Expectation, Fairness, Model, Property};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
@@ -11,7 +10,8 @@ use std::time::Duration;
 /// Actors that communicate over a network. `C` is a configuration for the predicates. `H` is a
 /// history of messages, kept as an [auxiliary
 /// variable](https://lamport.azurewebsites.net/tla/auxiliary/auxiliary.html).
-pub struct ActorModel<A: Actor, C = (), H: Clone = ()> {
+#[derive(Clone)]
+pub struct ActorModel<A: Actor<Msg: Ord, Timer: Ord>, C = (), H: Clone = ()> {
     pub actors: Vec<A>,
     pub cfg: C,
     pub init_history: H,
@@ -58,7 +58,7 @@ pub fn model_peers(self_index: usize, count: usize) -> Vec<Id> {
     peers
 }
 
-impl<A: Actor, C, H> ActorModel<A, C, H>
+impl<A: Actor<Msg: Ord, Timer: Ord>, C, H> ActorModel<A, C, H>
 where
     H: Clone,
 {
@@ -161,10 +161,10 @@ where
                     state.network.send(Envelope { src, dst, msg });
                 }
                 Command::SetTimer(timer, _) => {
-                    state.timers_set[index].insert(timer);
+                    state.timers_set[index].set(timer);
                 }
                 Command::CancelTimer(timer) => {
-                    state.timers_set[index].remove(&timer);
+                    state.timers_set[index].cancel(&timer);
                 }
                 Command::ChooseRandom(key, choices) => {
                     if choices.is_empty() {
@@ -194,7 +194,11 @@ where
     }
 }
 
-impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
+impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H>
+where
+    A::Msg: Ord,
+    A::Timer: Ord,
+{
     type State = ActorModelState<A, H>;
     type Action = ActorModelAction<A::Msg, A::Timer, A::Random>;
 
@@ -203,8 +207,8 @@ impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
         let mut state = ActorModelState {
             actor_states: Vec::with_capacity(n),
             network: self.init_network.clone(),
-            timers_set: vec![BTreeSet::new(); n],
-            random_choices: vec![BTreeMap::new(); n],
+            timers_set: vec![Timers::new(); n],
+            random_choices: vec![RandomChoices::default(); n],
             crashed: vec![false; n],
             history: self.init_history.clone(),
             actor_storages: vec![None; n],
@@ -232,7 +236,11 @@ impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
             }
         }
         for i in 0..state.timers_set.len() {
-            for timer in &state.timers_set[i] {
+            // A replay path indexes the actions. Preserve their order independently
+            // of how the timer set or choice map was populated.
+            let mut timers: Vec<_> = state.timers_set[i].iter().collect();
+            timers.sort_unstable();
+            for timer in timers {
                 actions.push(ActorModelAction::Timeout(Id::from(i), timer.clone()));
             }
         }
@@ -253,7 +261,9 @@ impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
             }
         }
         for i in 0..state.random_choices.len() {
-            for (key, choices) in &state.random_choices[i] {
+            let mut decisions: Vec<_> = state.random_choices[i].map.iter().collect();
+            decisions.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (key, choices) in decisions {
                 let mut choices = choices.clone();
                 choices.sort();
                 for random in choices {
@@ -305,15 +315,15 @@ impl<A: Actor, C, H: Clone> Model for ActorModel<A, C, H> {
                     return None;
                 }
                 let mut state = last.clone();
-                state.timers_set[i].remove(&timer);
+                state.timers_set[i].cancel(&timer);
                 self.finish(i, next, out, state)
             }
             ActorModelAction::Crash(id) => {
                 let i = usize::from(id);
                 let mut state = last.clone();
                 *state.crashed.get_mut(i)? = true;
-                state.timers_set[i].clear();
-                state.random_choices[i].clear();
+                state.timers_set[i].cancel_all();
+                state.random_choices[i].map.clear();
                 Some(state)
             }
             ActorModelAction::Recover(id) => {

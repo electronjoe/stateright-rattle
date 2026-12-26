@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+//! Pending timers for one actor, from Stateright-TL's actor/timers.rs.
+use crate::Id;
+use sr_checker::{Rewrite, RewritePlan};
+use sr_util::HashableHashSet;
+use std::hash::Hash;
+
+/// An actor can have at most one pending timeout of each kind. The model
+/// explores all firing orders and disregards wall-clock deadlines.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Timers<T: Hash + Eq>(HashableHashSet<T>);
+
+impl<T: Hash + Eq> Default for Timers<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Hash + Eq> Timers<T> {
+    pub fn new() -> Self {
+        Timers(HashableHashSet::new())
+    }
+
+    /// Whether the timer was newly scheduled.
+    pub fn set(&mut self, timer: T) -> bool {
+        self.0.insert(timer)
+    }
+
+    /// Whether a pending timeout was cancelled.
+    pub fn cancel(&mut self, timer: &T) -> bool {
+        self.0.remove(timer)
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, timer: &T) -> bool {
+        self.0.contains(timer)
+    }
+}
+
+impl<T: Hash + Eq> FromIterator<T> for Timers<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        Timers(items.into_iter().collect())
+    }
+}
+
+impl<'a, T: Hash + Eq> IntoIterator for &'a Timers<T> {
+    type Item = &'a T;
+    type IntoIter = std::collections::hash_set::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<T: Hash + Eq + Clone> Rewrite<Id> for Timers<T> {
+    fn rewrite<S>(&self, _plan: &RewritePlan<Id, S>) -> Self {
+        // A timer's name stays local to its actor even if it has type Id.
+        self.clone()
+    }
+}

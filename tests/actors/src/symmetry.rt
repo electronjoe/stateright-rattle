@@ -1,7 +1,6 @@
 #![dialect(Rust)]
-use sr_actors::{Actor, ActorModelState, Envelope, Id, Network, Out};
+use sr_actors::{Actor, ActorModelState, Envelope, Id, Network, Out, RandomChoices, Timers};
 use sr_checker::{Representative, Rewrite, RewritePlan};
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub fn test() {
@@ -86,13 +85,13 @@ fn finds_the_representative() {
         }
         let mut timers_set = Vec::new();
         for n in timers {
-            timers_set.push(vec![(); n].into_iter().collect::<BTreeSet<()>>());
+            timers_set.push(vec![(); n].into_iter().collect::<Timers<()>>());
         }
         ActorModelState::<A, Vec<Id>> {
             actor_states,
             network: Network::unordered_duplicating().with(sent),
             timers_set,
-            random_choices: vec![BTreeMap::new(); 3],
+            random_choices: vec![RandomChoices::default(); 3],
             crashed: vec![false; 3],
             history: ids(senders),
             actor_storages: vec![None; 3],

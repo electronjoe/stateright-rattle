@@ -1,9 +1,9 @@
 #![dialect(Rust)]
-use sr_actors::{Actor, ActorModel, ActorModelAction, ActorModelState, Envelope, Id, Network, Out};
+use sr_actors::{Actor, ActorModel, ActorModelAction, ActorModelState, Envelope, Id, Network, Out, RandomChoices, Timers};
 use stateright::temporal::{Graph, Limits, Mode, Reason, Verdict};
 use stateright::{Expectation, Model};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use test_support::{Within, end, follow, graph, property, verdict};
 
@@ -101,8 +101,8 @@ fn visits_expected_states() {
     let state = |a: u32, b: u32, sent: Vec<Envelope<PingPongMsg>>, last| ActorModelState::<PingPongActor, History> {
         actor_states: vec![Arc::new(a), Arc::new(b)],
         network: Network::UnorderedDuplicating(sent.into_iter().collect(), last),
-        timers_set: vec![BTreeSet::new(); 2],
-        random_choices: vec![BTreeMap::new(); 2],
+        timers_set: vec![Timers::new(); 2],
+        random_choices: vec![RandomChoices::default(); 2],
         crashed: vec![false; 2],
         history: History(0, 0),
         actor_storages: vec![None; 2],
