@@ -11,6 +11,7 @@ pub fn test() {
     initial_states();
     malformed_reports();
     split_futures();
+    postponed_until();
     nested_liveness();
     every_two_state_relation();
     mixed_results();
@@ -235,6 +236,22 @@ fn split_futures() {
         let q = ask(tlc, &[0], nodes, &[6, 8, 10, 13, 16, 20, 21]);
         decisive(&q, &t, &[true, false, !tlc, !tlc, !tlc, true, false]);
     }
+}
+
+/// The first available step at both 0 and 1 leads back to the same state.
+/// Greedily following those steps would postpone p forever. EF p needs
+/// a fair path through 1 to 3, and a joint negative check for the trap at 2.
+fn postponed_until() {
+    use Op::*;
+    let t = Table { rows: vec![
+        row(&[], &[0, 1, 2]), row(&[], &[1, 3]), row(&[], &[2]), row(&[0], &[3]),
+    ] };
+    let q = ask(false, &[0], vec![
+        node(State), unary(Eventually, 0), unary(Exists, 1), // 2 EF p
+        unary(Always, 2), unary(Forall, 3), unary(Exists, 3), // 4 AG EF p, 5 EG EF p
+        unary(Forall, 1), unary(Always, 1), unary(Exists, 7), // 6 AF p, 8 EG F p
+    ], &[2, 4, 5, 6, 8]);
+    decisive(&q, &t, &[true, false, true, false, true]);
 }
 
 fn nested_liveness() {

@@ -55,7 +55,13 @@ and evaluated. For all other states a single all-path certificate proves the opp
 are evaluated across all states, then the checker requires every root to be true or the reported
 refuting root to be false.
 
-The CTL\* cost estimate charges one search per state plus a joint check against the 50 million
+For each quantifier the search builds one product and computes its accepting region once.
+It selects a first step separately for each source. A short tour can supply a witness when
+its cycle meets all obligations. Otherwise the fair search starts at the selected product
+node. Each witness still has to pass the kernel checks. The joint proof restricts the
+same product to the remaining roots.
+
+The CTL\* cost estimate still charges one search per state plus a joint check against the 50 million
 limit per quantifier. The formula traversal, label and atom tables also have limits of four million
 entries each. A skipped inner quantifier leaves the whole verdict uncertified.
 

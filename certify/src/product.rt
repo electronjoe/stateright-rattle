@@ -20,7 +20,39 @@ const SMALL_PRODUCT: usize = 262_144;
 /// targets have to be states.
 pub fn confirm(p: &Problem) -> Option<bool> {
     let search = bounded(p, 1)?;
-    let (graph, inside) = search.product();
+    let mut is_root = vec![false; p.out.len()];
+    for &s in &p.roots { is_root[s] = true; }
+    let mut starts = vec![false; p.out.len() * search.codes];
+    let graph = search.product(|s, _, to| {
+        if is_root[s] { starts[to] = true; }
+    });
+    confirm_product(search, graph, starts)
+}
+
+/// Only the roots and their forward closure depend on the set of starting states.
+fn restrict(graph: &mut Streett) {
+    let n = graph.nodes();
+    if graph.hidden.is_empty() { graph.hidden.resize(n, true); }
+    else { graph.hidden.fill(true); }
+    let mut todo = graph.roots.clone();
+    for &root in &todo { graph.hidden[root as usize] = false; }
+    while let Some(node) = todo.pop() {
+        for &to in graph.rows.row(node as usize) {
+            if graph.hidden[to as usize] {
+                graph.hidden[to as usize] = false;
+                todo.push(to);
+            }
+        }
+    }
+}
+
+fn confirm_product(search: Search<'_>, mut graph: Streett, starts: Vec<bool>) -> Option<bool> {
+    graph.roots.clear();
+    for node in 0..starts.len() {
+        if starts[node] { graph.roots.push(node as u32); }
+    }
+    drop(starts);
+    restrict(&mut graph);
     let found = match graph.certificate(&Limits::none()) {
         Ok(Some(found)) => found,
         _ => return Some(false),
@@ -28,6 +60,10 @@ pub fn confirm(p: &Problem) -> Option<bool> {
     if search.cost.saturating_mul(found.rounds.len() + 1) > 4 * BUDGET {
         return None;
     }
+    let p = search.p;
+    let mut live = graph.hidden;
+    for yes in &mut live { *yes = !*yes; }
+    let inside = by_state(&live, search.codes);
     Some(verified(p, &search.certificate(&found, inside)))
 }
 
@@ -63,31 +99,110 @@ pub fn quantify(mut p: Problem, universal: bool) -> Result<Option<Vec<bool>>, St
     let mut labels = vec![universal; n];
     let mut remaining = Vec::new();
     let bad = "the proved checker refused a CTL* path";
+
+    // State atoms give the same value at every slot of a source. Record
+    // once per (source, next guess) whether the first step can refute the
+    // path formula. The graph after that first step is shared by all roots.
+    let codes = plan.codes;
+    let mut first = vec![false; n * codes];
+    let mut graph = plan.product(|s, code, _| { first[s * codes + code] = true; });
+    graph.roots = (0..graph.nodes()).map(|v| v as u32).collect();
+    let accepting = graph.accepting(&Limits::none()).map_err(|_| bad.to_string())?;
+    graph.roots = Vec::new();
+    let mut starts = vec![false; n * codes];
+    let mut positions = vec![u32::MAX; n * codes];
     for s in 0..n {
-        let (graph, _) = plan.product_from(&[s]);
-        match graph.find(&Limits::none()).map_err(|_| bad.to_string())? {
-            Some(lasso) => {
-                if !plan.witness(&graph, s, &lasso) {
-                    return Err(bad.to_string());
+        let mut seed = None;
+        for &t in &p.out[s] {
+            for code in 0..codes {
+                let to = t * codes + code;
+                if first[s * codes + code] && accepting[to] {
+                    seed = Some(to as u32);
+                    break;
                 }
-                witnessed[s] = true;
-                labels[s] = !universal;
             }
-            None => remaining.push(s),
+            if seed.is_some() { break; }
+        }
+        if let Some(v) = seed {
+            let lasso = match quick_lasso(&graph, v, &accepting, &mut positions) {
+                Some(lasso) => lasso,
+                None => {
+                    // The greedy tour may postpone an until forever. In that
+                    // case use the full fair search from this particular seed.
+                    graph.roots.clear();
+                    graph.roots.push(v);
+                    restrict(&mut graph);
+                    graph.find(&Limits::none()).map_err(|_| bad.to_string())?.ok_or(bad)?
+                }
+            };
+            if !plan.witness(&graph, s, &lasso) { return Err(bad.to_string()); }
+            witnessed[s] = true;
+            labels[s] = !universal;
+        } else {
+            remaining.push(s);
+            for &t in &p.out[s] {
+                for code in 0..codes {
+                    if first[s * codes + code] { starts[t * codes + code] = true; }
+                }
+            }
         }
     }
+    drop(plan);
+    drop(positions);
+    drop(accepting);
+    drop(first);
     if !sr_kernel::quantified(n, &labels, universal, &witnessed, &remaining) {
         return Err("the proved checker refused the CTL* labels".to_string());
     }
     if !remaining.is_empty() {
         p.roots = remaining;
-        match confirm(&p) {
+        // Rebind the plan to the exact roots supplied to the kernel.
+        let Some(check) = bounded(&p, n + 1) else { return Ok(None); };
+        match confirm_product(check, graph, starts) {
             Some(true) => (),
             Some(false) => return Err("the proved checker refused a CTL* all-path claim".to_string()),
             None => return Ok(None),
         }
     }
     Ok(Some(labels))
+}
+
+/// Follow accepting successors until one repeats. In the CTL* product
+/// the only classes are the always-enabled until/release obligations.
+/// If the cycle answers each of them this is a candidate for replay.
+/// The kernel still checks every hop and every letter of the witness.
+fn quick_lasso(graph: &Streett, mut v: u32, accepting: &[bool], positions: &mut [u32]) -> Option<Lasso> {
+    if graph.words != 1 { return None; }
+    let required = (1u64 << graph.strong.len()) - 1;
+    let mut path: Vec<Step> = Vec::new();
+    while positions[v as usize] == u32::MAX {
+        let i = v as usize;
+        let mut next = None;
+        for e in graph.rows.start[i]..graph.rows.start[i + 1] {
+            let w = graph.rows.target[e];
+            // Prefer ending the witness here if the self-loop suffices.
+            if w == v && graph.taken[e] == required {
+                next = Some(e);
+                break;
+            }
+            if next.is_none() && accepting[w as usize] { next = Some(e); }
+        }
+        let Some(e) = next else {
+            for &(s, _) in &path { positions[s as usize] = u32::MAX; }
+            return None;
+        };
+        positions[i] = path.len() as u32;
+        path.push((v, e));
+        v = graph.rows.target[e];
+    }
+    let knot = positions[v as usize] as usize;
+    for &(s, _) in &path { positions[s as usize] = u32::MAX; }
+    let mut taken = 0u64;
+    for &(_, e) in &path[knot..] { taken |= graph.taken[e]; }
+    if taken != required { return None; }
+    let cycle = path[knot..].to_vec();
+    path.truncate(knot);
+    Some(Lasso { prefix: path, cycle })
 }
 
 /// The rows whose truth at the next position matters, and by row which of them it needs.
@@ -181,20 +296,11 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// The product, and by state and guess the nodes that a run can visit after its first step if it
-    /// violates the formula.
-    fn product(&self) -> (Streett, Vec<Vec<bool>>) {
-        self.product_from(&self.p.roots)
-    }
-
-    fn product_from(&self, starts: &[usize]) -> (Streett, Vec<Vec<bool>>) {
+    /// Enumerate the product once, reporting each possible first step of a
+    /// violating path as (source state, target guess, target product node).
+    fn product(&self, mut first: impl FnMut(usize, usize, usize)) -> Streett {
         let (p, codes) = (self.p, self.codes);
         let nodes = p.out.len() * codes;
-        let mut is_root = vec![false; p.out.len()];
-        for &s in starts {
-            is_root[s] = true;
-        }
-        let mut seen = vec![false; nodes];
         let mut rows = Rows::new();
         let mut taken = Vec::new();
         let mut enabled = Vec::with_capacity(nodes * self.words);
@@ -213,9 +319,7 @@ impl<'a> Search<'a> {
                     let to = p.out[s][k] * codes + code;
                     targets[from].push(to as u32);
                     self.take(s, k, &v, &mut marks[from]);
-                    if is_root[s] && !v[p.root] {
-                        seen[to] = true;
-                    }
+                    if !v[p.root] { first(s, code, to); }
                 }
             }
             for from in 0..codes {
@@ -227,32 +331,12 @@ impl<'a> Search<'a> {
                 self.enable(s, &mut enabled);
             }
         }
-        let mut roots = Vec::new();
-        for node in 0..nodes {
-            if seen[node] {
-                roots.push(node as u32);
-            }
-        }
-        let mut todo = roots.clone();
-        while let Some(node) = todo.pop() {
-            for &to in rows.row(node as usize) {
-                if !seen[to as usize] {
-                    seen[to as usize] = true;
-                    todo.push(to);
-                }
-            }
-        }
-        let mut hidden = Vec::with_capacity(nodes);
-        for &yes in &seen {
-            hidden.push(!yes);
-        }
         let mut strong = Vec::new();
         for c in &p.classes {
             strong.push(c.strong);
         }
         strong.resize(p.classes.len() + self.waits.len(), false);
-        let graph = Streett { roots, rows, strong, words: self.words, enabled, taken, hidden };
-        (graph, by_state(&seen, codes))
+        Streett { roots: Vec::new(), rows, strong, words: self.words, enabled, taken, hidden: Vec::new() }
     }
 
     /// Project a product edge back to the client graph. CTL* has no step atoms or
