@@ -8,6 +8,7 @@ mod model;
 mod network;
 mod ping_pong;
 mod registers;
+mod spawn;
 mod symmetry;
 
 fn main() {
@@ -18,5 +19,6 @@ fn main() {
     clock::test();
     link::test();
     registers::test();
+    spawn::test();
     symmetry::test();
 }

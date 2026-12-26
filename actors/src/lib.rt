@@ -14,6 +14,7 @@ mod model;
 mod network;
 pub mod ordered_reliable_link;
 pub mod register;
+mod spawn;
 mod state;
 mod symmetry;
 pub mod write_once_register;
@@ -21,6 +22,7 @@ pub mod write_once_register;
 pub use client::ClientState;
 pub use model::{ActorModel, ActorModelAction, model_peers, model_timeout};
 pub use network::{Envelope, Network};
+pub use spawn::{UdpActor, UdpCodecs, UdpEvent, spawn, spawn_until};
 pub use state::ActorModelState;
 
 use std::borrow::Cow;
@@ -29,7 +31,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::time::Duration;
 
-/// An actor's position in its model.
+/// An actor's position in its model, or an IPv4 address and port when running over UDP.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub u64);
 

@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+//! Stateright-TL's actor/spawn tests plus loopback transport, deadlines and failure paths.
+
+use sr_actors::{Actor, Id, Out, UdpActor, UdpCodecs, UdpEvent, spawn, spawn_until};
+use std::borrow::Cow;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub fn test() {
+    can_encode_id();
+    can_decode_id();
+    let dir = format!("/tmp/sr-actors-{}", std::process::id());
+    fs::create_dir(dir.as_str()).unwrap();
+    can_crash_and_then_recover(&dir);
+    datagrams(&dir);
+    choices(&dir);
+    fs::remove_dir(dir.as_str()).unwrap();
+    workers();
+}
+
+fn can_encode_id() {
+    let addr = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 5);
+    assert!(Id::from(addr).0.to_be_bytes() == [0, 0, 1, 2, 3, 4, 0, 5]);
+    assert!(format!("{}", Id::from(addr)) == "1.2.3.4:5");
+}
+
+fn can_decode_id() {
+    for port in [0, 5, 256, 65535] {
+        let addr = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), port);
+        assert!(SocketAddrV4::from(Id::from(addr)) == addr);
+    }
+}
+
+fn socket() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+fn id(socket: &UdpSocket) -> Id {
+    let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
+        panic!("expected IPv4")
+    };
+    Id::from(addr)
+}
+
+fn encode(n: &u8) -> Result<Vec<u8>, ()> {
+    Ok(vec![*n])
+}
+
+fn decode(bytes: &[u8]) -> Result<u8, ()> {
+    if bytes.len() == 1 { Ok(bytes[0]) } else { Err(()) }
+}
+
+fn codecs<A: Actor<Msg = u8, Storage = u8>>() -> UdpCodecs<A, ()> {
+    UdpCodecs { encode_msg: encode, decode_msg: decode, encode_storage: encode, decode_storage: decode }
+}
+
+enum Node {
+    Counter,
+    Echo,
+    Client(Id),
+    Choose,
+}
+
+impl Actor for Node {
+    type Msg = u8;
+    type State = (u8, u8);
+    type Timer = u8;
+    type Random = u8;
+    type Storage = u8;
+
+    fn on_start(&self, _: Id, storage: &Option<u8>, o: &mut Out<Self>) -> (u8, u8) {
+        match self {
+            Node::Counter => {
+                // Neither a cancelled timer nor the old deadline of a reset one may fire.
+                o.cancel_timer(99);
+                o.set_timer(1, Duration::ZERO..Duration::ZERO);
+                o.cancel_timer(1);
+                o.set_timer(2, Duration::from_secs(60)..Duration::from_secs(61));
+                o.set_timer(2, Duration::from_millis(1)..Duration::from_millis(3));
+            }
+            Node::Client(dst) => o.send(*dst, 7),
+            Node::Echo => (),
+            Node::Choose => {
+                o.choose_random("drop", vec![99]);
+                o.remove_random("drop");
+                o.choose_random("pick", vec![100]);
+                o.choose_random("pick", vec![1, 2, 3]);
+            }
+        }
+        (0, storage.unwrap_or(0))
+    }
+
+    fn on_timeout(&self, _: Id, s: &mut Cow<(u8, u8)>, timer: &u8, o: &mut Out<Self>) {
+        assert!(*timer == 2);
+        let state = s.to_mut();
+        state.0 += 1;
+        state.1 += 1;
+        o.save(state.1);
+        if state.0 == 1 {
+            o.set_timer(2, Duration::ZERO..Duration::ZERO);
+        }
+    }
+
+    fn on_random(&self, _: Id, s: &mut Cow<(u8, u8)>, choice: &u8, _: &mut Out<Self>) {
+        s.to_mut().0 = *choice;
+    }
+
+    fn on_msg(&self, _: Id, s: &mut Cow<(u8, u8)>, src: Id, msg: u8, o: &mut Out<Self>) {
+        s.to_mut().0 = msg;
+        if matches!(self, Node::Echo) {
+            o.send(src, msg);
+        }
+    }
+}
+
+fn can_crash_and_then_recover(dir: &str) {
+    let s = socket();
+    let path = format!("{}/{}.storage", dir, id(&s));
+    {
+        let mut worker = UdpActor::start(s.try_clone().unwrap(), Node::Counter, codecs(), dir).unwrap();
+        assert!(*worker.state() == (0, 0));
+        assert!(worker.step(Duration::from_secs(1)).unwrap() == UdpEvent::Timeout);
+        assert!(*worker.state() == (1, 1));
+        assert!(worker.step(Duration::ZERO).unwrap() == UdpEvent::Timeout);
+        assert!(*worker.state() == (2, 2));
+        assert!(worker.step(Duration::from_millis(2)).unwrap() == UdpEvent::Idle);
+    }
+    // A fresh instance gets only the storage. Keeping a duplicate socket reserves the ephemeral port.
+    assert!(fs::read(path.as_str()).unwrap() == [2]);
+    {
+        let mut worker = UdpActor::start(s.try_clone().unwrap(), Node::Counter, codecs(), dir).unwrap();
+        assert!(*worker.state() == (0, 2));
+        assert!(worker.step(Duration::from_secs(1)).unwrap() == UdpEvent::Timeout);
+        assert!(*worker.state() == (1, 3));
+    }
+    assert!(fs::read(path.as_str()).unwrap() == [3]);
+    fs::write(path.as_str(), b"broken").unwrap();
+    assert!(UdpActor::start(s, Node::Counter, codecs(), dir).is_err());
+    fs::remove_file(path.as_str()).unwrap();
+}
+
+fn datagrams(dir: &str) {
+    let mut echo = UdpActor::start(socket(), Node::Echo, codecs(), dir).unwrap();
+    let addr = SocketAddrV4::from(echo.id());
+    socket().send_to(b"bad", addr).unwrap();
+    assert!(echo.step(Duration::from_secs(1)).unwrap() == UdpEvent::Discarded);
+    assert!(*echo.state() == (0, 0));
+    let mut client = UdpActor::start(socket(), Node::Client(echo.id()), codecs(), dir).unwrap();
+    assert!(echo.step(Duration::from_secs(1)).unwrap() == UdpEvent::Message(client.id()));
+    assert!(client.step(Duration::ZERO).unwrap() == UdpEvent::Message(echo.id()));
+    assert!(*client.state() == (7, 0));
+    assert!(client.step(Duration::ZERO).unwrap() == UdpEvent::Idle);
+    let mut bad = codecs();
+    bad.encode_msg = |_| Err(());
+    assert!(UdpActor::start(socket(), Node::Client(echo.id()), bad, dir).is_err());
+}
+
+fn choices(dir: &str) {
+    let mut worker = UdpActor::start(socket(), Node::Choose, codecs(), dir).unwrap();
+    assert!(worker.step(Duration::from_secs(12)).unwrap() == UdpEvent::Random);
+    assert!((1..=3).contains(&worker.state().0));
+    assert!(worker.step(Duration::ZERO).unwrap() == UdpEvent::Idle);
+}
+
+struct Stop<'a>(&'a AtomicBool);
+
+impl Actor for Stop<'_> {
+    type Msg = u8;
+    type State = ();
+    type Timer = ();
+    type Random = ();
+    type Storage = u8;
+
+    fn on_start(&self, id: Id, _: &Option<u8>, o: &mut Out<Self>) {
+        o.send(id, 9);
+    }
+
+    fn on_msg(&self, id: Id, _: &mut Cow<()>, src: Id, msg: u8, _: &mut Out<Self>) {
+        assert!(src == id && msg == 9);
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn workers() {
+    let occupied = socket();
+    let conflict = vec![(id(&occupied), Node::Echo)];
+    assert!(spawn(encode, decode, encode, decode, conflict).is_err());
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let stop = AtomicBool::new(false);
+    spawn_until(codecs(), vec![(addr, Stop(&stop))], &stop).unwrap();
+    assert!(stop.load(Ordering::Acquire));
+    // A failed startup on the second thread must wake an idle peer and reach the caller.
+    let actors = vec![(addr, Node::Echo), (addr, Node::Client(id(&occupied)))];
+    assert!(spawn(|_| Err(()), decode, encode, decode, actors).is_err());
+}

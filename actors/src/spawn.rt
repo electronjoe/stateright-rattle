@@ -1,0 +1,320 @@
+#![dialect(Rust)]
+//! Execute the same actors over UDP, following Stateright-TL's src/actor/spawn.rs.
+
+use crate::{Actor, Command, Id, Out};
+use std::borrow::Cow;
+use std::fmt::{self, Debug, Display, Formatter};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// Network byte order, with two zero bytes in the high end of the identifier.
+impl From<SocketAddrV4> for Id {
+    fn from(addr: SocketAddrV4) -> Self {
+        Id(((addr.ip().to_bits() as u64) << 16) | addr.port() as u64)
+    }
+}
+
+impl From<Id> for SocketAddrV4 {
+    fn from(id: Id) -> Self {
+        SocketAddrV4::new(Ipv4Addr::from_bits((id.0 >> 16) as u32), id.0 as u16)
+    }
+}
+
+impl Display for Id {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", SocketAddrV4::from(*self))
+    }
+}
+
+/// Message and storage formats are chosen by the caller. Each datagram contains one entire message.
+pub struct UdpCodecs<A: Actor, E> {
+    pub encode_msg: fn(&A::Msg) -> Result<Vec<u8>, E>,
+    pub decode_msg: fn(&[u8]) -> Result<A::Msg, E>,
+    pub encode_storage: fn(&A::Storage) -> Result<Vec<u8>, E>,
+    pub decode_storage: fn(&[u8]) -> Result<A::Storage, E>,
+}
+
+/// One call to [`UdpActor::step`] runs at most one reaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpEvent {
+    Message(Id),
+    Timeout,
+    Random,
+    /// The datagram could not be decoded. No actor code ran.
+    Discarded,
+    /// The wait ended before an event arrived.
+    Idle,
+}
+
+enum Interrupt<T, R> {
+    Timer(T),
+    Choice(String, R),
+}
+
+/// One actor, its bound socket and pending interrupts. Drop it to stop it. Restart it on the same
+/// address to load the last successful save. A returned error ends the run.
+pub struct UdpActor<A: Actor, E> {
+    actor: A,
+    id: Id,
+    socket: UdpSocket,
+    codecs: UdpCodecs<A, E>,
+    path: String,
+    state: A::State,
+    pending: Vec<(Instant, Interrupt<A::Timer, A::Random>)>,
+    buffer: Vec<u8>,
+}
+
+impl<A: Actor, E: Debug> UdpActor<A, E> {
+    /// Takes exclusive use of a bound IPv4 socket. Port zero at bind time lets Linux pick a port.
+    /// The storage file is named `<ip>:<port>.storage` in the supplied directory.
+    pub fn start(
+        socket: UdpSocket,
+        actor: A,
+        codecs: UdpCodecs<A, E>,
+        directory: &str,
+    ) -> Result<Self, String> {
+        let addr = socket.local_addr().map_err(|e| format!("socket address: {}", e))?;
+        let SocketAddr::V4(addr) = addr else {
+            return Err("an actor requires an IPv4 socket".to_string());
+        };
+        socket.set_nonblocking(false).map_err(|e| format!("{}: {}", addr, e))?;
+        let id = Id::from(addr);
+        let path = format!("{}/{}.storage", directory, addr);
+        let storage = match fs::read(path.as_str()) {
+            Ok(bytes) => Some((codecs.decode_storage)(&bytes)
+                .map_err(|e| format!("decoding {}: {:?}", path, e))?),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("reading {}: {}", path, e)),
+        };
+        let mut out = Out::new();
+        let state = actor.on_start(id, &storage, &mut out);
+        let mut runtime = UdpActor {
+            actor, id, socket, codecs, path, state,
+            pending: Vec::new(),
+            buffer: vec![0; 65535],
+        };
+        runtime.apply(out)?;
+        Ok(runtime)
+    }
+
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
+    pub fn state(&self) -> &A::State {
+        &self.state
+    }
+
+    fn apply(&mut self, out: Out<A>) -> Result<(), String> {
+        for command in out.commands {
+            match command {
+                Command::Send(dst, msg) => {
+                    let bytes = (self.codecs.encode_msg)(&msg)
+                        .map_err(|e| format!("encoding message to {}: {:?}", dst, e))?;
+                    self.socket.send_to(&bytes, SocketAddrV4::from(dst))
+                        .map_err(|e| format!("sending to {}: {}", dst, e))?;
+                }
+                Command::Save(storage) => {
+                    let bytes = (self.codecs.encode_storage)(&storage)
+                        .map_err(|e| format!("encoding {}: {:?}", self.path, e))?;
+                    save(&self.path, &bytes)?;
+                }
+                Command::CancelTimer(timer) => self.cancel(&timer),
+                Command::SetTimer(timer, range) => {
+                    self.cancel(&timer);
+                    self.pending.push((deadline(range)?, Interrupt::Timer(timer)));
+                }
+                Command::ChooseRandom(key, mut choices) => {
+                    // Match the model: choices are replaced and cancelled by key.
+                    self.pending.retain(|(_, i)| !matches!(i, Interrupt::Choice(k, _) if *k == key));
+                    if !choices.is_empty() {
+                        let at = random_below(choices.len() as u128)? as usize;
+                        let when = deadline(Duration::ZERO..Duration::from_secs(10))?;
+                        self.pending.push((when, Interrupt::Choice(key, choices.swap_remove(at))));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, timer: &A::Timer) {
+        self.pending.retain(|(_, i)| !matches!(i, Interrupt::Timer(t) if t == timer));
+    }
+
+    /// Wait for one event for up to `wait`. Zero polls the socket. Expired interrupts take
+    /// precedence over queued messages. Remove an interrupt before its callback can rearm it.
+    pub fn step(&mut self, wait: Duration) -> Result<UdpEvent, String> {
+        let until = Instant::now().checked_add(wait).ok_or_else(|| "wait too long".to_string())?;
+        let mut out = Out::new();
+        let mut state = Cow::Borrowed(&self.state);
+        let event = loop {
+            let now = Instant::now();
+            let mut wake = until;
+            if let Some((at, (when, _))) = self.pending.iter().enumerate().min_by_key(|(_, p)| p.0) {
+                if *when <= now {
+                    match self.pending.swap_remove(at).1 {
+                        Interrupt::Timer(timer) => {
+                            self.actor.on_timeout(self.id, &mut state, &timer, &mut out);
+                            break UdpEvent::Timeout;
+                        }
+                        Interrupt::Choice(_, choice) => {
+                            self.actor.on_random(self.id, &mut state, &choice, &mut out);
+                            break UdpEvent::Random;
+                        }
+                    }
+                }
+                wake = wake.min(*when);
+            }
+            if wait.is_zero() {
+                self.socket.set_nonblocking(true).map_err(|e| format!("poll: {}", e))?;
+            } else if now >= until {
+                return Ok(UdpEvent::Idle);
+            } else {
+                self.socket.set_read_timeout(Some(wake.duration_since(now)))
+                    .map_err(|e| format!("setting timeout: {}", e))?;
+            }
+            let received = self.socket.recv_from(&mut self.buffer);
+            if wait.is_zero() {
+                self.socket.set_nonblocking(false).map_err(|e| format!("after poll: {}", e))?;
+            }
+            match received {
+                Ok((n, SocketAddr::V4(addr))) => {
+                    let Ok(msg) = (self.codecs.decode_msg)(&self.buffer[..n]) else {
+                        return Ok(UdpEvent::Discarded);
+                    };
+                    let src = Id::from(addr);
+                    self.actor.on_msg(self.id, &mut state, src, msg, &mut out);
+                    break UdpEvent::Message(src);
+                }
+                Ok(_) => return Ok(UdpEvent::Discarded),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                    if wait.is_zero() {
+                        return Ok(UdpEvent::Idle);
+                    }
+                }
+                Err(e) => return Err(format!("receiving at {}: {}", self.id, e)),
+            }
+        };
+        if let Cow::Owned(next) = state {
+            self.state = next;
+        }
+        self.apply(out)?;
+        Ok(event)
+    }
+}
+
+// Linux returns independent random bytes. Reject the incomplete last bucket to avoid modulo bias.
+fn random_below(bound: u128) -> Result<u128, String> {
+    let ceiling = u128::MAX - u128::MAX % bound;
+    loop {
+        let mut bytes = [0; 16];
+        if std::os::linux::getrandom(&mut bytes, 0) != 16 {
+            return Err("getting random bytes failed".to_string());
+        }
+        let value = u128::from_le_bytes(bytes);
+        if value < ceiling {
+            return Ok(value % bound);
+        }
+    }
+}
+
+fn deadline(range: Range<Duration>) -> Result<Instant, String> {
+    let mut delay = range.start;
+    if range.start < range.end {
+        let extra = random_below((range.end - range.start).as_nanos())?;
+        delay += Duration::new((extra / 1_000_000_000) as u64, (extra % 1_000_000_000) as u32);
+    }
+    Instant::now().checked_add(delay).ok_or_else(|| "timer overflow".to_string())
+}
+
+// A process dying during a write must not leave a partially written record for recovery.
+fn save(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let temp = format!("{}.{}.tmp", path, random_below(u64::MAX as u128)?);
+    let mut file = File::create_new(temp.as_str()).map_err(|e| format!("creating {}: {}", temp, e))?;
+    let result = file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(temp.as_str(), path));
+    if let Err(e) = result {
+        let _ = fs::remove_file(temp.as_str());
+        return Err(format!("saving {}: {}", path, e));
+    }
+    Ok(())
+}
+
+/// Runs one thread per actor, blocking until an error. Each actor's id encodes its IPv4 address
+/// and UDP port. For a controlled stop, use [`spawn_until`].
+pub fn spawn<A: Actor + Send, E: Debug>(
+    encode_msg: fn(&A::Msg) -> Result<Vec<u8>, E>,
+    decode_msg: fn(&[u8]) -> Result<A::Msg, E>,
+    encode_storage: fn(&A::Storage) -> Result<Vec<u8>, E>,
+    decode_storage: fn(&[u8]) -> Result<A::Storage, E>,
+    actors: Vec<(impl Into<Id>, A)>,
+) -> Result<(), String> {
+    let codecs = UdpCodecs { encode_msg, decode_msg, encode_storage, decode_storage };
+    spawn_until(codecs, actors, &AtomicBool::new(false))
+}
+
+/// Binds all sockets before any actor starts. When `stop` is set or one worker fails, the others
+/// stop after their current reaction or within one receive timeout. Storage is in the current directory.
+pub fn spawn_until<A: Actor + Send, E: Debug>(
+    codecs: UdpCodecs<A, E>,
+    actors: Vec<(impl Into<Id>, A)>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut bound = Vec::new();
+    for (id, actor) in actors {
+        let addr = SocketAddrV4::from(id.into());
+        let socket = UdpSocket::bind(addr).map_err(|e| format!("binding {}: {}", addr, e))?;
+        bound.push((socket, actor));
+    }
+    let failed = AtomicBool::new(false);
+    let failed = &failed;
+    let UdpCodecs { encode_msg, decode_msg, encode_storage, decode_storage } = codecs;
+    thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (socket, actor) in bound {
+            let codecs = UdpCodecs { encode_msg, decode_msg, encode_storage, decode_storage };
+            let job = thread::Builder::new().spawn_scoped(scope, move || {
+                let result = run(socket, actor, codecs, stop, failed);
+                if result.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                result
+            });
+            match job {
+                Ok(job) => jobs.push(job),
+                Err(e) => {
+                    failed.store(true, Ordering::Release);
+                    return Err(format!("starting actor thread: {}", e));
+                }
+            }
+        }
+        for job in jobs {
+            match job.join() {
+                Ok(result) => result?,
+                Err(_) => return Err("actor thread failed".to_string()),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn run<A: Actor, E: Debug>(
+    socket: UdpSocket,
+    actor: A,
+    codecs: UdpCodecs<A, E>,
+    stop: &AtomicBool,
+    failed: &AtomicBool,
+) -> Result<(), String> {
+    let mut runtime = UdpActor::start(socket, actor, codecs, ".")?;
+    while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
+        runtime.step(Duration::from_millis(100))?;
+    }
+    Ok(())
+}
