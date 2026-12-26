@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REV = (ROOT / "tests/stateright-tl.rev").read_text().strip()
@@ -82,9 +83,9 @@ def inventory():
 
 
 def run(ref, worker):
-    def check(*args, cwd=ROOT):
+    def check(*args, cwd=ROOT, **variables):
         print("+", *args, flush=True)
-        env = dict(os.environ, STATERIGHT_LASSO=str(worker))
+        env = dict(os.environ, STATERIGHT_LASSO=str(worker), **variables)
         subprocess.run(args, cwd=cwd, env=env, check=True)
 
     for targets in SUITES:
@@ -98,6 +99,12 @@ def run(ref, worker):
     check("tests/lasso/run.py", "--built", "--reference", ref, "--worker", worker)
     check("tests/temporal_examples.py", "--reference", examples, "--worker", worker)
     check("tests/actors/udp.py", "--reference", examples)
+    # Run the original subset and trace oracles on Rattle output. Keep the
+    # generated evidence out of both source trees.
+    with tempfile.TemporaryDirectory() as tmp:
+        check(sys.executable, ref / "validation/oracle.py", cwd=tmp, FINITE=str(ROOT / "bin/finite"))
+        check(ROOT / "bin/wireless", cwd=tmp)
+        check(sys.executable, ref / "validation/evidence.py", cwd=tmp)
 
 
 def main():
