@@ -41,6 +41,28 @@ pub fn satisfies(table: &[Op], root: usize, atoms: &[Vec<bool>], size: usize, kn
         → (answer ≡ true ↔ specs.Truth formula (specs.endless atoms.now size knot) 0)
     }
 {
+    let Some(columns) = evaluate(table, atoms, size, knot) else { return None; };
+    if root >= columns.len() {
+        return None;
+    }
+    Some(bit(row(&columns, root), 0))
+}
+
+/// All rows at all positions. For a propositional table each position can
+/// represent a different state, so one pass labels every state of a CTL* query.
+pub fn evaluate(table: &[Op], atoms: &[Vec<bool>], size: usize, knot: usize) -> Option<Vec<Vec<bool>>>
+    ensures shape {
+        (columns : List (List Bool)) → result ≡ Some columns
+        → knot < size × ((a : ℕ) → a < length atoms.now → specs.long atoms.now a ≡ size)
+    }
+    ensures rows {
+        (columns : List (List Bool)) → result ≡ Some columns → length columns ≡ length table.now
+    }
+    ensures each {
+        (columns : List (List Bool)) → result ≡ Some columns
+        → specs.All_told table.now atoms.now size knot columns
+    }
+{
     if knot >= size || !all_long(atoms, size) {
         return None;
     }
@@ -51,10 +73,7 @@ pub fn satisfies(table: &[Op], root: usize, atoms: &[Vec<bool>], size: usize, kn
             None => return None,
         }
     }
-    if root >= columns.len() {
-        return None;
-    }
-    Some(bit(row(&columns, root), 0))
+    Some(columns)
 }
 
 /// Whether a class of actions is weakly fair on the endless word: if it is enabled at every position from

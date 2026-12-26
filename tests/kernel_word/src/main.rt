@@ -55,7 +55,13 @@ fn main() {
             let bit = |i: usize| word >> i & 1 == 1;
             let atoms = vec![(0..size).map(bit).collect::<Vec<_>>(), (size..2 * size).map(bit).collect()];
             for knot in 0..size {
+                let columns = sr_kernel_word::evaluate(&table, &atoms, size, knot).unwrap();
+                assert_eq!(columns.len(), table.len());
                 for f in 0..table.len() {
+                    assert_eq!(columns[f].len(), size);
+                    for i in 0..size {
+                        assert_eq!(columns[f][i], truth(&table, f, &atoms, size, knot, i));
+                    }
                     let expected = truth(&table, f, &atoms, size, knot, 0);
                     assert_eq!(satisfies(&table, f, &atoms, size, knot), Some(expected));
                     checked += 1;

@@ -11,7 +11,7 @@ from Rattle.sr_kernel_word.crate.needs use
     column_of-release_column-requires-goal, column_of-returns-goal, column_of-until_column-requires-goal,
     constant_column-loop-column-preserved-goal, next_column-loop-column-preserved-goal,
     not_column-loop-column-preserved-goal, or_column-loop-column-preserved-goal,
-    release_column-returns-clause-each-goal, satisfies-loop-columns-preserved-goal,
+    release_column-returns-clause-each-goal, evaluate-loop-columns-preserved-goal,
     satisfies-returns-clause-sound-goal, satisfies-returns-clause-spells-goal,
     strongly_fair-returns-clause-sound-goal, until_column-fill-init-goal, until_column-fill-preserved-goal,
     weakly_fair-returns-clause-sound-goal, weakly_fair-returns-then-taken-clause-sound-goal
@@ -269,8 +269,8 @@ weakly_fair-returns-clause-sound known answer is =
             (omega (small, known.loop-i-test.is, known.len-2.ensures.value)))
           fair))
 
-pub satisfies-loop-columns-preserved {𝓁} : satisfies-loop-columns-preserved-goal {𝓁}
-satisfies-loop-columns-preserved known =
+pub evaluate-loop-columns-preserved {𝓁} : evaluate-loop-columns-preserved-goal {𝓁}
+evaluate-loop-columns-preserved known =
     subst (λ all. (length all ≤ length known.args.table.now)
           × All_told known.args.table.now known.args.atoms.now known.args.size known.args.knot all)
       (sym known.push.ensures.value)
@@ -285,15 +285,15 @@ satisfies-loop-columns-preserved known =
 
 pub satisfies-returns-clause-spells {𝓁} : satisfies-returns-clause-spells-goal {𝓁}
 satisfies-returns-clause-spells known answer is =
-    (known.loop-columns.invariant.1 known.args.root (omega (known.if-root-len.is, known.len-3.ensures.value))).0
+    (known.evaluate-columns.ensures.each known.in-Some.field-0 known.in-Some.is known.args.root (omega (known.if-root-len.is, known.len.ensures.value))).0
 
 pub satisfies-returns-clause-sound {𝓁} : satisfies-returns-clause-sound-goal {𝓁}
 satisfies-returns-clause-sound known answer is formula spelled =
-    let told = (known.loop-columns.invariant.1 known.args.root
-            (omega (known.if-root-len.is, known.len-3.ensures.value))).1 formula spelled in
-    let column = get_or known.loop-columns.columns known.args.root [] in
+    let told = (known.evaluate-columns.ensures.each known.in-Some.field-0 known.in-Some.is known.args.root
+            (omega (known.if-root-len.is, known.len.ensures.value))).1 formula spelled in
+    let column = get_or known.in-Some.field-0 known.args.root [] in
     let start : place known.args.knot known.args.size 0 ≡ 0 =
-          place_small known.args.knot known.args.size 0 (omega (known.if-knot-size.is)) in
+          place_small known.args.knot known.args.size 0 (omega (known.evaluate-columns.ensures.shape known.in-Some.field-0 known.in-Some.is).0) in
     let read : known.bit.result ≡ bit column 0 = grind_qf in
     chain (equal_bits (sym (same_answer known.bit.result answer is) ∙ read ∙ ap (bit column) (sym start)))
       (told.1 0)

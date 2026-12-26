@@ -5,7 +5,7 @@
 use crate::{linear, product};
 use crate::table::Table;
 use sr_kernel_ltl::Problem;
-use sr_kernel_word::{Op as Row, satisfies};
+use sr_kernel_word::{Op as Row, evaluate};
 use sr_protocol::{Node, Op};
 
 /// Bound the memory for state columns and the work spent walking shared formula tables.
@@ -72,23 +72,19 @@ pub fn confirm(
         labels[i] = column;
     }
 
-    // The remaining formula is propositional. Evaluate it on one-letter words, then
-    // check every initial state or the exact initial state named by the counterexample.
+    // Only Boolean operators remain above the nested quantifiers. At position s
+    // every atom has the label for s, so evaluation is pointwise across states.
     let (rows, top, names) = linear::path(nodes, root);
     if rows.len().saturating_mul(table.size()) > CELLS {
         return Ok(None);
     }
-    let mut truth = Vec::with_capacity(table.size());
-    let mut columns = vec![vec![false]; names.len()];
-    for s in 0..table.size() {
-        for i in 0..names.len() {
-            columns[i][0] = labels[names[i]][s];
-        }
-        let Some(holds) = satisfies(&rows, top, &columns, 1, 0) else { return Ok(Some(false)); };
-        truth.push(holds);
+    let mut atoms = Vec::with_capacity(names.len());
+    for name in names {
+        atoms.push(std::mem::take(&mut labels[name]));
     }
+    let Some(columns) = evaluate(&rows, &atoms, table.size(), 0) else { return Ok(Some(false)); };
     Ok(Some(match refutation {
-        Some(s) => sr_kernel::false_root(&table.roots, &truth, s),
-        None => sr_kernel::all_roots(&table.roots, &truth),
+        Some(s) => sr_kernel::false_root(&table.roots, &columns[top], s),
+        None => sr_kernel::all_roots(&table.roots, &columns[top]),
     }))
 }

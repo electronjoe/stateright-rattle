@@ -3,13 +3,13 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sr_kernel_word.crate.given use
     all_long-given, and_column-given, any_from-given, atom_column-given, constant_column-given,
-    next_column-given, not_column-given, or_column-given, satisfies-given, until_column-given, weakly_fair-given
+    next_column-given, not_column-given, or_column-given, evaluate-given, until_column-given, weakly_fair-given
 from Rattle.sr_kernel_word.specs use All_told, Holds, So_far, after, bit, entry, long
 from Rattle.sr_kernel_word.specs.Lemmas.Words use Later, Within
 from RattleGenerated.Prelude use false, length, not, true, ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌≡◌, ◌≤◌
 
-abbrev pub satisfies {𝓁} : satisfies-given {𝓁, _}
-satisfies = record {
+abbrev pub evaluate {𝓁} : evaluate-given {𝓁, _}
+evaluate = record {
   loop-columns = λ now. (length now.columns ≤ length now.table.now)
       × All_told now.table.now now.atoms.now now.size now.knot now.columns;
   loop-columns-measure = λ now. length now.table - length now.columns;
