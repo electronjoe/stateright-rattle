@@ -3,6 +3,7 @@
 //! temporal/disk.rs. The log and temporary indexes use Rattle's standard library.
 mod storage;
 mod omega;
+mod validate;
 
 use super::{Hop, Limits, Mode, Reason, Stats, Trace, Verdict, over};
 use crate::Model;

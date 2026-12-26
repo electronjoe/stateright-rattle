@@ -1,0 +1,228 @@
+#![dialect(Rust)]
+//! Optional kernel checks over a bounded projection of an audited checkpoint.
+//! The proofs concern the projected rows. The codec, model, predicate, audit and
+//! conversion to state IDs are trusted. The disk search and its traces are not.
+
+use super::{DiskGraph, DiskState, Hop, Limits, Mode, Model, NONE, Reason, Trace, Verdict, invalid, plus, times};
+use std::hash::Hash;
+use std::mem::size_of;
+
+struct Projection {
+    roots: Vec<usize>,
+    out: Vec<Vec<usize>>,
+    labels: Vec<bool>,
+}
+
+fn reserve<T>(n: usize) -> Result<Vec<T>, Reason> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).map_err(|_| Reason::Memory)?;
+    Ok(data)
+}
+
+impl<'a, M: Model> DiskGraph<'a, M>
+where
+    M::State: DiskState + Eq + Hash,
+    M::Action: Clone,
+{
+    /// The largest logical RAM budget needed by either validation method. Counts
+    /// the outer vector's row descriptors, targets, roots, predicate values,
+    /// ranks and DFS stack. As with exploration, this excludes allocator overhead
+    /// and the temporary memory for a single row, codec and model callbacks.
+    pub fn validation_bytes(&self) -> Result<usize, Reason> {
+        self.projection_bytes(true)
+    }
+
+    fn projection_bytes(&self, ranks: bool) -> Result<usize, Reason> {
+        let mut per_state = size_of::<Vec<usize>>() + size_of::<bool>();
+        if ranks {
+            per_state += size_of::<usize>() + size_of::<Hop>();
+        }
+        plus(
+            times(self.stats.states, per_state)?,
+            times(plus(self.roots, self.stats.edges)?, size_of::<usize>())?,
+        )
+    }
+
+    /// Confirm an invariant verdict against the model and checkpoint. Ok(false)
+    /// rejects a wrong claim, an invalid trace or a verdict of another kind.
+    /// Err reports an interruption, a storage error or insufficient validation
+    /// budget. The projection is allocated only on explicit validation.
+    pub fn validate_invariant(
+        &self, p: impl Fn(&M::State) -> bool, claim: &Verdict, max_bytes: usize,
+    ) -> Result<bool, Reason> {
+        self.validate_claim(p, claim, max_bytes, false)
+    }
+
+    /// Confirm an eventuality without fairness. A positive claim requires a
+    /// strictly decreasing rank before the goal. A negative claim requires a
+    /// replayable lasso that avoids the goal throughout. See validate_invariant
+    /// for the return convention and validation_bytes for the budget.
+    pub fn validate_eventually(
+        &self, p: impl Fn(&M::State) -> bool, claim: &Verdict, max_bytes: usize,
+    ) -> Result<bool, Reason> {
+        self.validate_claim(p, claim, max_bytes, true)
+    }
+
+    fn validate_claim(
+        &self, p: impl Fn(&M::State) -> bool, claim: &Verdict, max_bytes: usize, eventual: bool,
+    ) -> Result<bool, Reason> {
+        self.limits.poll()?;
+        if !matches!(claim, Verdict::Verified | Verdict::Violated(_)) {
+            return Ok(false);
+        }
+        if self.projection_bytes(eventual && *claim == Verdict::Verified)? > max_bytes {
+            return Err(Reason::Memory);
+        }
+        // Re-enumerate before trusting the stored roots, state encodings, action
+        // indices and completed rows. The graph holds its lock throughout.
+        self.audit()?;
+        let g = self.project(p)?;
+        self.limits.poll()?;
+        if !sr_kernel::complete(&g.out, &g.roots) {
+            return Err(invalid());
+        }
+        self.limits.poll()?;
+        let accepted = match claim {
+            Verdict::Verified if eventual => {
+                let rank = g.ranks(&self.limits)?;
+                sr_kernel::eventually(&g.out, &g.roots, &g.labels, &rank)
+            }
+            Verdict::Verified => {
+                // The predicate itself is the proposed closed set.
+                sr_kernel::invariant(&g.out, &g.roots, &g.labels, &g.labels)
+            }
+            Verdict::Violated(t) => {
+                let valid = if eventual {
+                    sr_kernel::escapes(&g.out, &g.roots, &g.labels, t.start, &t.prefix, &t.cycle)
+                } else {
+                    g.breaks_invariant(t)
+                };
+                valid && self.replay(t)?
+            }
+            _ => false,
+        };
+        drop(g);
+        self.limits.poll()?;
+        // Advisory locks cannot prevent a callback from editing the file. A
+        // successful check also requires the checkpoint to survive evaluation.
+        if accepted {
+            self.audit()?;
+        }
+        Ok(accepted)
+    }
+
+    fn project(&self, p: impl Fn(&M::State) -> bool) -> Result<Projection, Reason> {
+        let n = self.stats.states;
+        if self.roots == 0 || self.roots > n {
+            return Err(invalid());
+        }
+        let mut roots = reserve(self.roots)?;
+        let mut out = reserve(n)?;
+        let mut labels = reserve(n)?;
+        let mut left = self.stats.edges;
+        for s in 0..n {
+            self.limits.poll()?;
+            if s < self.roots {
+                roots.push(s);
+            }
+            let count = self.states.get(s)?[6];
+            if count == 0 || count > left {
+                return Err(invalid());
+            }
+            left -= count;
+            let mut targets = reserve(count)?;
+            let mut previous = None;
+            let mut stutter = false;
+            for slot in 0..count {
+                self.limits.poll()?;
+                let (to, action) = self.edge_at((s, slot))?;
+                if let Some(index) = action {
+                    // Ignored actions can leave gaps. Parallel targets still
+                    // have distinct, strictly increasing action indices.
+                    if previous.is_some_and(|j| index <= j) {
+                        return Err(invalid());
+                    }
+                    previous = Some(index);
+                    targets.push(to);
+                } else if slot + 1 == count && to == s {
+                    stutter = true;
+                } else {
+                    return Err(invalid());
+                }
+            }
+            // Reconstruct completion in the kernel. A missing Tlc slot must
+            // be rejected before complete_row could exceed our reservation.
+            let tlc = self.mode == Mode::Tlc;
+            if tlc && !stutter {
+                return Err(invalid());
+            }
+            if sr_kernel::complete_row(&mut targets, s, tlc) != stutter || targets.len() != count {
+                return Err(invalid());
+            }
+            out.push(targets);
+        }
+        if left != 0 {
+            return Err(invalid());
+        }
+        // Read every target before invoking any user predicate.
+        for s in 0..n {
+            self.limits.poll()?;
+            labels.push(p(&self.state(s)?));
+        }
+        Ok(Projection { roots, out, labels })
+    }
+}
+
+impl Projection {
+    fn breaks_invariant(&self, t: &Trace) -> bool {
+        if !t.cycle.is_empty() {
+            return false;
+        }
+        let end = match t.prefix.last() {
+            None => t.start,
+            Some(&(s, k)) => match self.out.get(s).and_then(|row| row.get(k)) {
+                Some(&id) => id,
+                None => return false,
+            },
+        };
+        self.labels.get(end) == Some(&false)
+            && sr_kernel::reaches(&self.out, &self.roots, t.start, &t.prefix, end)
+    }
+
+    /// Assign increasing ranks at DFS exit. States reached only after the goal
+    /// need no rank, even if they lie on cycles. A back edge will prevent this
+    /// candidate from passing the kernel's strict decrease check.
+    fn ranks(&self, limits: &Limits) -> Result<Vec<usize>, Reason> {
+        let n = self.out.len();
+        let mut rank = reserve(n)?;
+        rank.resize(n, 0);
+        let mut stack: Vec<Hop> = reserve(n)?;
+        let mut next = 0;
+        for &root in &self.roots {
+            limits.poll()?;
+            if self.labels[root] || rank[root] != 0 {
+                continue;
+            }
+            rank[root] = NONE;
+            stack.push((root, 0));
+            while !stack.is_empty() {
+                limits.poll()?;
+                let i = stack.len() - 1;
+                let (s, k) = stack[i];
+                if k == self.out[s].len() {
+                    next += 1;
+                    rank[s] = next;
+                    stack.pop();
+                } else {
+                    stack[i].1 += 1;
+                    let to = self.out[s][k];
+                    if !self.labels[to] && rank[to] == 0 {
+                        rank[to] = NONE;
+                        stack.push((to, 0));
+                    }
+                }
+            }
+        }
+        Ok(rank)
+    }
+}

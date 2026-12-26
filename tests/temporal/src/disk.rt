@@ -3,7 +3,7 @@
 
 use crate::net::{Net, complete, graph, net, refuted, verified};
 use stateright::Model;
-use stateright::temporal::{DiskGraph, DiskState, Fairness, Formula, Limits, Mode, Reason, Verdict};
+use stateright::temporal::{DiskGraph, DiskState, Fairness, Formula, Limits, Mode, Reason, Trace, Verdict};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::FileExt;
@@ -16,6 +16,9 @@ pub fn run() {
     disk_tour_multiple_labels();
     interruptions_and_codec();
     disk_fair_ltl_agrees();
+    validation_budget_and_evidence();
+    validation_replays_on_the_model();
+    validation_rejects_checkpoint_edits();
 }
 
 fn resume_and_reject() {
@@ -78,16 +81,25 @@ fn disk_agrees_on_small_graphs() {
                 let g = complete(&m, mode);
                 let d = DiskGraph::explore(&m, mode, Limits::none(), ":memory:", "test", 3).unwrap();
                 d.audit().unwrap();
+                let budget = d.validation_bytes().unwrap();
                 for bits in 0..4u8 {
                     let p = |v: &u8| bits >> *v & 1 != 0;
                     let verdict = d.eventually(p);
                     assert_eq!(g.eventually(p), verdict);
+                    assert_eq!(d.validate_eventually(p, &verdict, budget), Ok(true));
                     if let Verdict::Violated(mut trace) = verdict {
+                        assert_eq!(d.validate_eventually(p, &Verdict::Verified, budget), Ok(false));
                         assert!(d.replay(&trace).unwrap());
                         trace.cycle[0].1 = usize::MAX;
                         assert!(!d.replay(&trace).unwrap());
+                        assert_eq!(d.validate_eventually(p, &Verdict::Violated(trace), budget), Ok(false));
                     }
-                    assert_eq!(g.invariant(p), d.invariant(p));
+                    let safety = d.invariant(p);
+                    assert_eq!(g.invariant(p), safety);
+                    assert_eq!(d.validate_invariant(p, &safety, budget), Ok(true));
+                    if !verified(&safety) {
+                        assert_eq!(d.validate_invariant(p, &Verdict::Verified, budget), Ok(false));
+                    }
                 }
             }
         }
@@ -135,6 +147,7 @@ fn exact_disk_collision() {
         let d = DiskGraph::explore(&m, Mode::Terminal, Limits::none(), ":memory:", "collision", 10).unwrap();
         assert_eq!(d.stats().states, size as usize);
         assert_eq!(d.eventually(|x| x.0 == 8), Verdict::Verified);
+        assert_eq!(d.validate_eventually(|x| x.0 == 8, &Verdict::Verified, d.validation_bytes().unwrap()), Ok(true));
         let t = refuted(d.check(&Formula::constant(false), &[]));
         assert!(d.replay(&t).unwrap());
     }
@@ -225,6 +238,16 @@ fn interruptions_and_codec() {
     let g = run(Limits { cancel: Some(cancel.clone()), bytes: Some(146), ..Limits::none() }, "m", 1).unwrap();
     cancel.store(true, Ordering::Relaxed);
     assert_eq!(g.audit().err(), Some(Reason::Cancelled));
+    assert_eq!(g.validate_invariant(|_| true, &Verdict::Verified, 0), Err(Reason::Cancelled));
+    assert_eq!(g.validate_eventually(|_| true, &Verdict::Verified, 0), Err(Reason::Cancelled));
+    cancel.store(false, Ordering::Relaxed);
+    let stop = |s: &u8| {
+        if *s == 1 { cancel.store(true, Ordering::Relaxed); }
+        true
+    };
+    assert_eq!(g.validate_invariant(stop, &Verdict::Verified, usize::MAX), Err(Reason::Cancelled));
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(g.validate_eventually(stop, &Verdict::Verified, usize::MAX), Err(Reason::Cancelled));
     assert_eq!(g.invariant(|_| true), Verdict::Inconclusive(Reason::Cancelled));
     assert_eq!(g.eventually(|_| true), Verdict::Inconclusive(Reason::Cancelled));
     assert_eq!(g.check(&Formula::constant(true), &[]), Verdict::Inconclusive(Reason::Cancelled));
@@ -273,4 +296,120 @@ fn disk_fair_ltl_agrees() {
             }
         }
     }
+}
+
+fn validation_budget_and_evidence() {
+    let m = net(&[0, 0, 7], &[(0, 255), (0, 2), (0, 2), (2, 1), (1, 1), (7, 1)]);
+    let g = DiskGraph::explore(&m, Mode::Terminal, Limits::none(), ":memory:", "audit", 4).unwrap();
+    let bytes = g.validation_bytes().unwrap();
+    // Two distinct roots, four states, five slots. The byte cap includes the
+    // rank certificate and the DFS stack, even for a very shallow search.
+    let per_state = std::mem::size_of::<Vec<usize>>() + 1;
+    let base = 4 * per_state + (2 + 5) * std::mem::size_of::<usize>();
+    assert_eq!(bytes, base + 4 * 3 * std::mem::size_of::<usize>());
+    let yes = Verdict::Verified;
+    assert_eq!(g.validate_eventually(|_| panic!(), &yes, bytes - 1), Err(Reason::Memory));
+    assert_eq!(g.validate_invariant(|_| panic!(), &yes, base - 1), Err(Reason::Memory));
+    assert_eq!(g.validate_invariant(|_| true, &yes, base), Ok(true));
+    // All paths meet the goal before state 1. The subsequent non-goal loop
+    // must not force the validator to give it a decreasing positive rank.
+    assert_eq!(g.validate_eventually(|s| *s == 2 || *s == 7, &yes, bytes), Ok(true));
+    assert_eq!(g.validate_eventually(|s| *s == 2, &yes, bytes), Ok(false));
+
+    let safe = |s: &u8| *s != 2;
+    let mut prefix = refuted(g.invariant(safe));
+    assert_eq!(prefix.prefix, vec![(0, 0)]);
+    // The other parallel edge is equally good. Its slot is 1, while its
+    // position among all actions, including the ignored one, is 2.
+    prefix.prefix[0].1 = 1;
+    let alternative = Verdict::Violated(prefix.clone());
+    assert_eq!(g.validate_invariant(safe, &alternative, base), Ok(true));
+    assert_eq!(g.validate_invariant(|_| true, &alternative, base), Ok(false));
+    assert_eq!(g.validate_eventually(|_| false, &alternative, base), Ok(false));
+    prefix.prefix[0].1 = 2;
+    assert_eq!(g.validate_invariant(safe, &Verdict::Violated(prefix), base), Ok(false));
+    for start in [2, usize::MAX] {
+        let forged = Verdict::Violated(Trace { start, prefix: Vec::new(), cycle: Vec::new() });
+        assert_eq!(g.validate_invariant(safe, &forged, base), Ok(false));
+    }
+    let looped = Trace { start: 0, prefix: vec![(0, 1), (2, 0)], cycle: vec![(3, 0)] };
+    assert!(g.replay(&looped).unwrap());
+    let lasso = Verdict::Violated(looped.clone());
+    assert_eq!(g.validate_invariant(|_| false, &lasso, base), Ok(false));
+    assert_eq!(g.validate_eventually(|_| false, &lasso, base), Ok(true));
+    for hit in [0, 2, 1] {
+        assert_eq!(g.validate_eventually(|s| *s == hit, &lasso, base), Ok(false));
+    }
+    let mut disconnected = looped.clone();
+    disconnected.prefix[1].0 = 1;
+    let mut open = looped.clone();
+    open.cycle = vec![(2, 0)];
+    open.prefix.pop();
+    for t in [disconnected, open] {
+        assert_eq!(g.validate_eventually(|_| false, &Verdict::Violated(t), base), Ok(false));
+    }
+    for unsupported in [Verdict::Witness(looped), Verdict::Inconclusive(Reason::States), Verdict::Unreachable] {
+        assert_eq!(g.validate_invariant(|_| true, &unsupported, bytes), Ok(false));
+        assert_eq!(g.validate_eventually(|_| true, &unsupported, bytes), Ok(false));
+    }
+}
+
+fn validation_replays_on_the_model() {
+    use std::cell::Cell;
+    struct Switch(Cell<bool>);
+    impl Model for Switch {
+        type State = bool;
+        type Action = ();
+        fn init_states(&self) -> Vec<bool> { vec![false] }
+        fn actions(&self, s: &bool, out: &mut Vec<()>) { if !*s { out.push(()); } }
+        fn next_state(&self, _: &bool, _: ()) -> Option<bool> { self.0.get().then_some(true) }
+    }
+    let model = Switch(Cell::new(true));
+    let g = DiskGraph::explore(&model, Mode::Terminal, Limits::none(), ":memory:", "switch", 1).unwrap();
+    let bytes = g.validation_bytes().unwrap();
+    let safety = g.invariant(|s| !*s);
+    let progress = g.eventually(|_| false);
+    assert_eq!(g.validate_invariant(|s| !*s, &safety, bytes), Ok(true));
+    assert_eq!(g.validate_eventually(|_| false, &progress, bytes), Ok(true));
+    // Deliberately change the model after the audit. Both traces are valid
+    // in the projection, but their first real step can no longer be replayed.
+    assert_eq!(g.validate_invariant(|s| {
+        model.0.set(false);
+        !*s
+    }, &safety, bytes), Ok(false));
+    model.0.set(true);
+    assert_eq!(g.validate_eventually(|_| {
+        model.0.set(false);
+        false
+    }, &progress, bytes), Ok(false));
+}
+
+fn validation_rejects_checkpoint_edits() {
+    let path = std::env::temp_dir().join(format!("sr-disk-validation-{}.db", std::process::id()));
+    let name = path.to_str().unwrap();
+    let file = File::create_new(name).unwrap();
+    let m = net(&[0], &[(0, 1)]);
+    let g = DiskGraph::explore(&m, Mode::Terminal, Limits::none(), name, "edit", 1).unwrap();
+    let bytes = g.validation_bytes().unwrap();
+    let end = file.metadata().unwrap().len();
+    let yes = Verdict::Verified;
+    // The last row should be state 1's implicit stutter. Even an in-range
+    // replacement would change the graph and must fail a whole-model audit.
+    for target in [0, usize::MAX] {
+        file.write_all_at(&target.to_le_bytes(), end - 16).unwrap();
+        assert!(matches!(g.validate_invariant(|_| true, &yes, bytes), Err(Reason::Invalid(_))));
+        assert!(matches!(g.validate_eventually(|s| *s == 1, &yes, bytes), Err(Reason::Invalid(_))));
+    }
+    file.write_all_at(&1usize.to_le_bytes(), end - 16).unwrap();
+    assert_eq!(g.validate_invariant(|_| true, &yes, bytes), Ok(true));
+    // An uncooperative writer can ignore the advisory lock, including from
+    // inside a callback. Corrupting only the action index must be noticed too.
+    let edit = |s: &u8| {
+        if *s == 1 { file.write_all_at(&0usize.to_le_bytes(), end - 8).unwrap(); }
+        true
+    };
+    assert!(matches!(g.validate_invariant(edit, &yes, bytes), Err(Reason::Invalid(_))));
+    file.set_len(end - 1).unwrap();
+    assert!(g.validate_eventually(|_| true, &yes, bytes).is_err());
+    fs::remove_file(name).unwrap();
 }
