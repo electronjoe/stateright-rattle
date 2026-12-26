@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Run a Rattle application with access to the local Stateright-TL Lasso worker.
 
-    tools/lasso.py [--worker PATH] -- bin/test-lasso
+    tools/lasso.py [--worker PATH] -- bin/test-lasso --real
 
 Rattle currently has no std::process::Command. Each authenticated loopback
 connection gets a fresh worker. Its stdin is the socket and its stdout
 is relayed in chunks after its PID. A final empty chunk carries its exit status
-and the last 8 KiB of diagnostics. The
-supervisor never interprets a graph, query or reply and takes no executable
+and the last 8 KiB of diagnostics. The supervisor never interprets a graph, query or reply and takes no executable
 names or arguments from the socket.
 """
 
@@ -70,7 +69,6 @@ class Session(socketserver.BaseRequestHandler):
         except (ConnectionError, TimeoutError):
             pass
 
-
     def relay(self, worker):
         conn = self.request
         events = select.poll()
@@ -81,7 +79,7 @@ class Session(socketserver.BaseRequestHandler):
             events.register(fd, select.POLLIN)
         tail = b""
         while pipes and not self.server.done.is_set():
-            for fd, mask in events.poll(20):
+            for fd, _ in events.poll(20):
                 if fd == conn.fileno():
                     return
                 chunk = os.read(fd, 65536)

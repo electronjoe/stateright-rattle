@@ -271,6 +271,11 @@ def records(directory):
         record, = set(saved.glob("*")) - before
         data = json.loads((record / "bundle.json").read_text())
         assert data["schema"] == "stateright.lasso-bundle/1"
+        assert data["stateright"] == "0.31.0" and data["native"] == "rattle"
+        if scenario == "record-satisfying":
+            assert "InvalidTrace" in data["report"]["lasso"]["failure"]
+        else:
+            assert data["report"]["consensus"] == "Disagree"
         assert data["query"]["atoms"][0]["name"] == "goal"
         assert data["graph"]["rows"][0][0] == [1, True]
         assert (record / "request.bin").stat().st_size > 100

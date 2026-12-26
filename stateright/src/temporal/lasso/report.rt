@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! Per-engine reports and reproducible Lasso request bundles, following Stateright-TL.
 
-use super::{BackendReport, EngineReport, Formula, LASSO_REVISION, Limits, Model, Query, Reason, Session, Trace, Verdict, worker};
+use super::{BackendReport, EngineReport, Formula, LASSO_REVISION, LassoFailure, Limits, Model, Query, Reason, Session, Trace, Verdict, worker};
 use super::super::ltl::Expr;
 use sr_json::Value as V;
 use std::fmt::{self, Display, Formatter};
@@ -16,20 +16,41 @@ fn trace(t: &Trace) -> V {
     ])
 }
 
+fn reason(r: &Reason) -> V {
+    match r {
+        Reason::Internal(s) => V::object(vec![("Internal", V::text(s))]),
+        Reason::Unsupported(s) => V::object(vec![("Unsupported", V::text(s))]),
+        Reason::Invalid(s) => V::object(vec![("Invalid", V::text(s))]),
+        Reason::Storage(s) => V::object(vec![("Storage", V::text(s))]),
+        _ => V::Text(format!("{:?}", r)),
+    }
+}
+
+// Preserve the externally tagged error variants used by the upstream report.
+fn failure(error: &LassoFailure) -> V {
+    use LassoFailure::*;
+    let pair = match error {
+        Missing(s) => ("Missing", V::text(s)),
+        Start(s) => ("Start", V::text(s)),
+        Incompatible(s) => ("Incompatible", V::text(s)),
+        Exited(s) => ("Exited", V::text(s)),
+        Rejected(s) => ("Rejected", V::text(s)),
+        Protocol(s) => ("Protocol", V::text(s)),
+        InvalidTrace(s) => ("InvalidTrace", V::text(s)),
+        Impure(s) => ("Impure", V::text(s)),
+        Unsupported(s) => ("Unsupported", V::text(s)),
+        Interrupted(r) => ("Interrupted", reason(r)),
+    };
+    V::object(vec![pair])
+}
+
 fn verdict(v: &Verdict) -> V {
     match v {
         Verdict::Verified => V::text("Verified"),
         Verdict::Unreachable => V::text("Unreachable"),
         Verdict::Violated(t) => V::object(vec![("Violated", trace(t))]),
         Verdict::Witness(t) => V::object(vec![("Witness", trace(t))]),
-        Verdict::Inconclusive(r) => {
-            let reason = match r {
-                Reason::Internal(s) => V::object(vec![("Internal", V::text(s))]),
-                Reason::Unsupported(s) => V::object(vec![("Unsupported", V::text(s))]),
-                _ => V::Text(format!("{:?}", r)),
-            };
-            V::object(vec![("Inconclusive", reason)])
-        }
+        Verdict::Inconclusive(r) => V::object(vec![("Inconclusive", reason(r))]),
     }
 }
 
@@ -50,7 +71,7 @@ impl EngineReport {
         ]));
         V::object(vec![
             ("verdict", verdict(&self.verdict)),
-            ("failure", self.failure.as_ref().map_or(V::Null, |e| V::Text(format!("{:?}", e)))),
+            ("failure", self.failure.as_ref().map_or(V::Null, failure)),
             ("fair_run", self.fair_run.as_ref().map_or(V::Null, trace)),
             ("replayed", V::Bool(self.replayed)), ("times", times), ("worker", worker),
             ("worker_peak_kib", self.worker_peak_kib.map_or(V::Null, V::Uint)),
@@ -136,7 +157,10 @@ impl<'g, 'm, M: Model> Session<'g, 'm, M> {
         ])).collect();
         let names = ["false", "true", "atom", "not", "and", "or", "next", "until", "release"];
         let record = V::object(vec![
-            ("schema", V::text("stateright.lasso-bundle/1")), ("lasso", V::text(LASSO_REVISION)),
+            ("schema", V::text("stateright.lasso-bundle/1")),
+            // Version of the Stateright-TL bundle format we target, with the native engine named separately.
+            ("stateright", V::text("0.31.0")), ("native", V::text("rattle")),
+            ("lasso", V::text(LASSO_REVISION)),
             ("protocol", V::number(1)), ("sources", V::text(worker::SOURCES)),
             ("reproduce", V::text("stateright-lasso < request.bin > response.bin")),
             ("graph", V::object(vec![
