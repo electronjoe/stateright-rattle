@@ -116,8 +116,15 @@ def main():
     ap.add_argument("--only", choices=CASES, nargs="+")
     ap.add_argument("--save", type=Path, help="write samples as JSON")
     ap.add_argument("--check", action="store_true",
-                    help="require 30%% less total time and limit peak RSS growth per case")
+                    help="check total time reduction (default 30%%) and per-case peak RSS growth")
+    ap.add_argument("--min-reduction", type=float, metavar="PERCENT",
+                    help="set the wall time reduction required by --check")
     args = ap.parse_args()
+    if args.min_reduction is not None:
+        if not args.check or not 0 <= args.min_reduction < 100:
+            ap.error("--min-reduction needs --check and a percentage from 0 to below 100")
+    else:
+        args.min_reduction = 30
     if args.check and not args.after:
         ap.error("--check needs a candidate bin directory")
     if args.rounds < 1:
@@ -165,8 +172,8 @@ def main():
     if args.check:
         if memory_failures:
             raise SystemExit("peak RSS exceeded tolerance: " + ", ".join(memory_failures))
-        if totals[-1] > 0.7 * totals[0]:
-            raise SystemExit("wall time improvement below 30%")
+        if 100 * totals[-1] > (100 - args.min_reduction) * totals[0]:
+            raise SystemExit(f"wall time improvement below {args.min_reduction:g}%")
 
 
 if __name__ == "__main__":
