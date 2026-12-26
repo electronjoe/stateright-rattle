@@ -102,7 +102,7 @@ impl<'a, M: Model> Graph<'a, M> {
         let mut sub = |x: &Formula<M::State, M::Action>| self.encode_formula(x, nodes, ids, depth + 1);
         let node = match &*p.0 {
             Expr::Constant(v) => vec![Value::text("const"), Value::Bool(*v)],
-            Expr::Atom(name, test) => {
+            Expr::Atom(name, test, _) => {
                 let mut rows = Vec::new();
                 for i in 0..self.out.len() {
                     self.limits.poll()?;

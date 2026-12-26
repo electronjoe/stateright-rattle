@@ -12,7 +12,7 @@ pub(super) type Test<S, A> = dyn Fn(&S, Option<&A>, &S) -> bool;
 
 pub(super) enum Expr<S, A> {
     Constant(bool),
-    Atom(String, Box<Test<S, A>>),
+    Atom(String, Box<Test<S, A>>, bool),
     Not(Formula<S, A>),
     And(Formula<S, A>, Formula<S, A>),
     Or(Formula<S, A>, Formula<S, A>),
@@ -57,7 +57,7 @@ impl<S, A> Formula<S, A> {
         S: 'static,
         A: 'static,
     {
-        Formula::step(name, move |s, _, _| p(s))
+        Formula::new(Expr::Atom(name.into(), Box::new(move |s, _, _| p(s)), true))
     }
 
     /// The action is `None` on a stutter that the completion mode added.
@@ -66,7 +66,7 @@ impl<S, A> Formula<S, A> {
         S: 'static,
         A: 'static,
     {
-        Formula::new(Expr::Atom(name.into(), Box::new(p)))
+        Formula::new(Expr::Atom(name.into(), Box::new(p), false))
     }
 
     pub fn and(self, other: Self) -> Self {
@@ -159,10 +159,10 @@ impl<S, A> Formula<S, A> {
     {
         match &*self.0 {
             Expr::Constant(v) => Formula::constant(*v),
-            Expr::Atom(name, _) => {
+            Expr::Atom(name, _, _) => {
                 let atom = self.clone();
                 Formula::step(name.clone(), move |s, a, t| match &*atom.0 {
-                    Expr::Atom(_, test) => {
+                    Expr::Atom(_, test, _) => {
                         let step = action(s, a, t);
                         test(&state(s), step.as_ref(), &state(t))
                     }
@@ -205,7 +205,7 @@ impl<'a, M: Model> Graph<'a, M> {
             }
             work.push((f, true));
             match &*f.0 {
-                Expr::Constant(_) | Expr::Atom(_, _) => (),
+                Expr::Constant(_) | Expr::Atom(_, _, _) => (),
                 Expr::Not(a) | Expr::Next(a) => work.push((a, false)),
                 Expr::And(a, b) | Expr::Or(a, b) | Expr::Until(a, b) | Expr::Release(a, b) => {
                     work.push((b, false));
@@ -228,7 +228,7 @@ impl<'a, M: Model> Graph<'a, M> {
         let mut out = vec![false; n];
         match &*f.0 {
             Expr::Constant(v) => out = vec![*v; n],
-            Expr::Atom(_, test) => {
+            Expr::Atom(_, test, _) => {
                 for i in 0..n {
                     let (s, k) = steps[i];
                     let e = &self.out[s][k];

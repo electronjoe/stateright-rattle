@@ -28,6 +28,10 @@ fn main() {
     graphs::ranking();
     linear::fairness();
     linear::ltl();
+    linear::state_atoms_are_evaluated_once_per_state();
+    linear::assumptions_are_shared_between_formulas();
+    linear::formulas_with_many_branches();
+    linear::serial_limits();
     linear::shared_formulas_stay_cheap();
     linear::huge_expansions_stop_at_a_limit();
     refinement::refinement();

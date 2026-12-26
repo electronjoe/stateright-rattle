@@ -3,11 +3,14 @@
 //! reachable. After Gerth, Peled, Vardi and Wolper, "Simple on-the-fly automatic verification of
 //! linear temporal logic" (1995).
 
+use super::serial::Serial;
 use super::ltl::{Expr, Formula, Test};
 use super::rows::{Ids, Rows, has, pair, put, unpair, words_for};
 use super::streett::{Certificate, Lasso, Streett};
 use super::{Fairness, Graph, Hop, Limits, Reason, Trace, Verdict, over};
 use crate::Model;
+use sr_json::Value;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 /// A formula in negation normal form. Operands are indices of earlier nodes.
@@ -27,28 +30,42 @@ enum Node {
 const DEEPEST: usize = 256;
 
 pub(super) struct Tableau<'f, S, A> {
+    serial: Option<Serial>,
     nodes: Vec<Node>,
     /// By address and sign, so that each shared subformula is one obligation.
     known: HashMap<(usize, bool), usize>,
-    atoms: Vec<&'f Test<S, A>>,
+    pub(super) atoms: Vec<&'f Test<S, A>>,
     atom_ids: HashMap<usize, usize>,
-    untils: usize,
-    root: usize,
+    local: Vec<bool>,
+    pub(super) untils: usize,
+    pub(super) root: usize,
 }
 
 impl<'f, S, A> Tableau<'f, S, A> {
     /// Accepts the runs that violate `p`.
     pub fn negated(p: &'f Formula<S, A>) -> Result<Tableau<'f, S, A>, Reason> {
         let mut t = Tableau {
+            serial: None,
             nodes: Vec::new(),
             known: HashMap::new(),
             atoms: Vec::new(),
-            atom_ids: HashMap::new(),
+            atom_ids: HashMap::new(), local: Vec::new(),
             untils: 0,
             root: 0,
         };
         t.root = t.normal(p, true, 0)?;
         Ok(t)
+    }
+
+    /// The serial decision loop uses signed requirements on the original DAG.
+    pub(super) fn serial(p: &'f Formula<S, A>) -> Result<Tableau<'f, S, A>, Reason> {
+        let mut serial = Serial::new();
+        let mut atoms = Vec::new();
+        let root = 2 * serial.add(p, &mut atoms, &mut HashMap::new(), 0)?;
+        Ok(Tableau {
+            root, atoms, untils: serial.count, local: serial.local.clone(), serial: Some(serial),
+            nodes: Vec::new(), known: HashMap::new(), atom_ids: HashMap::new(),
+        })
     }
 
     fn normal(&mut self, f: &'f Formula<S, A>, negated: bool, depth: usize) -> Result<usize, Reason> {
@@ -61,11 +78,12 @@ impl<'f, S, A> Tableau<'f, S, A> {
         }
         let node = match &*f.0 {
             Expr::Constant(v) => Node::Constant(*v != negated),
-            Expr::Atom(_, test) => {
+            Expr::Atom(_, test, local) => {
                 let next = self.atoms.len();
                 let atom = *self.atom_ids.entry(f.address()).or_insert(next);
                 if atom == next {
                     self.atoms.push(&**test);
+                    self.local.push(*local);
                 }
                 Node::Literal(atom, negated)
             }
@@ -93,13 +111,16 @@ impl<'f, S, A> Tableau<'f, S, A> {
 
     /// Emits all ways to meet the obligations with a letter: what each leaves to the next step, and
     /// which untils it doesn't put off.
-    fn expand(
+    pub(super) fn expand(
         &self,
         obligations: &[usize],
         letter: &[u64],
         limits: &Limits,
         mut emit: impl FnMut(Vec<usize>, &[bool]) -> Result<(), Reason>,
     ) -> Result<(), Reason> {
+        if let Some(serial) = &self.serial {
+            return serial.expand(obligations, letter, limits, emit);
+        }
         let mut work = vec![Branch {
             todo: obligations.to_vec(),
             seen: vec![false; self.nodes.len()],
@@ -173,6 +194,7 @@ pub(super) struct Product {
     nodes: Vec<u64>,
     /// By edge, the slot of the graph's edge below it.
     slot: Vec<u32>,
+    sets: Vec<Vec<usize>>,
 }
 
 impl Product {
@@ -211,7 +233,9 @@ impl<'a, M: Model> Graph<'a, M> {
             limits.poll()?;
             for k in 0..self.out[s].len() {
                 for i in 0..tableau.atoms.len() {
-                    put(&mut bits, i, atom(tableau.atoms[i], s, k));
+                    if k == 0 || !tableau.local[i] {
+                        put(&mut bits, i, atom(tableau.atoms[i], s, k));
+                    }
                 }
                 let id = match letter_ids.get(&bits) {
                     Some(id) => *id,
@@ -315,13 +339,16 @@ impl<'a, M: Model> Graph<'a, M> {
             v += 1;
         }
         let graph = Streett { roots, rows, strong, words, enabled, taken, hidden: Vec::new() };
-        Ok(Product { graph, nodes: ids.keys, slot })
+        Ok(Product { graph, nodes: ids.keys, slot, sets })
     }
 
     /// Whether every infinite run that meets the assumptions satisfies the formula. It is
     /// inconclusive if no run meets them.
     pub fn check(&self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>]) -> Verdict {
-        self.check_parallel(p, fs, 1)
+        match self.refute(p, fs, 1, true) {
+            Ok((v, _)) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
     }
 
     /// Like [`check`](Self::check), but divides the cyclic components among threads.
@@ -331,7 +358,7 @@ impl<'a, M: Model> Graph<'a, M> {
         fs: &[Fairness<M::State, M::Action>],
         workers: usize,
     ) -> Verdict {
-        match self.refute(p, fs, workers) {
+        match self.refute(p, fs, workers, workers == 1) {
             Ok((v, _)) => v,
             Err(r) => Verdict::Inconclusive(r),
         }
@@ -344,7 +371,7 @@ impl<'a, M: Model> Graph<'a, M> {
         p: &Formula<M::State, M::Action>,
         fs: &[Fairness<M::State, M::Action>],
     ) -> Result<(Verdict, Option<(Streett, Certificate)>), Reason> {
-        let (verdict, product) = self.refute(p, fs, 1)?;
+        let (verdict, product) = self.refute(p, fs, 1, true)?;
         if verdict != Verdict::Verified {
             return Ok((verdict, None));
         }
@@ -359,20 +386,33 @@ impl<'a, M: Model> Graph<'a, M> {
         p: &Formula<M::State, M::Action>,
         fs: &[Fairness<M::State, M::Action>],
         workers: usize,
+        serial: bool,
     ) -> Result<(Verdict, Product), Reason> {
         if workers == 0 {
             return Err(Reason::Invalid("zero workers".to_string()));
         }
-        let tableau = Tableau::negated(p)?;
+        let tableau = if serial { Tableau::serial(p)? } else { Tableau::negated(p)? };
+        let base = self.assumptions(fs, workers)?;
+        self.decide(p, fs, workers, &tableau, &base)
+    }
+
+    fn assumptions(&self, fs: &[Fairness<M::State, M::Action>], workers: usize) -> Result<Streett, Reason> {
         let base = self.classes(fs)?;
         if !fs.is_empty() && base.find_parallel(workers, &self.limits)?.is_none() {
             return Err(Reason::NoFairBehavior);
         }
-        let product = self.product(&tableau, &base, &base.roots, |test, s, k| {
+        Ok(base)
+    }
+
+    fn decide(
+        &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>],
+        workers: usize, tableau: &Tableau<'_, M::State, M::Action>, base: &Streett,
+    ) -> Result<(Verdict, Product), Reason> {
+        let product = self.product(tableau, base, &base.roots, |test, s, k| {
             let e = &self.out[s][k];
             test(&self.states[s], e.action.as_ref(), &self.states[e.to])
         })?;
-        drop(base);
+        self.limits.poll()?;
         let Some(lasso) = product.graph.find_parallel(workers, &self.limits)? else {
             return Ok((Verdict::Verified, product));
         };
@@ -381,5 +421,96 @@ impl<'a, M: Model> Graph<'a, M> {
             return Err(Reason::Internal("counterexample failed semantic check".to_string()));
         }
         Ok((Verdict::Violated(t), product))
+    }
+}
+
+/// Shared fairness valuations and feasibility across a series of queries.
+pub struct Assuming<'g, 'm, M: Model> {
+    pub(super) graph: &'g Graph<'m, M>,
+    pub(super) fs: &'g [Fairness<M::State, M::Action>],
+    tables: OnceCell<Result<Streett, Reason>>,
+}
+
+impl<'m, M: Model> Graph<'m, M> {
+    pub fn assuming<'g>(&'g self, fs: &'g [Fairness<M::State, M::Action>]) -> Assuming<'g, 'm, M> {
+        Assuming { graph: self, fs, tables: OnceCell::new() }
+    }
+
+    /// Export the independent parallel tableau, including projection to original edge slots.
+    pub fn product_evidence(
+        &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>],
+    ) -> Result<(Verdict, Value), Reason> {
+        let (v, product) = self.refute(p, fs, 1, false)?;
+        let graph = &product.graph;
+        let bits = |words: &[u64]| {
+            let mut values = Vec::new();
+            for j in 0..graph.strong.len() {
+                values.push(Value::Bool(has(words, j)));
+            }
+            Value::List(values)
+        };
+        let mut rows = Vec::new();
+        for i in 0..graph.nodes() {
+            self.limits.poll()?;
+            let mut edges = Vec::new();
+            for e in graph.rows.start[i]..graph.rows.start[i + 1] {
+                edges.push(Value::object(vec![
+                    ("to", Value::number(graph.rows.target[e] as usize)),
+                    ("slot", Value::number(product.slot[e] as usize)),
+                    ("taken", bits(graph.taken(e))),
+                ]));
+            }
+            let (s, set) = unpair(product.nodes[i]);
+            let mut obligations = Vec::new();
+            for &id in &product.sets[set] {
+                obligations.push(Value::number(id));
+            }
+            rows.push(Value::object(vec![
+                ("state", Value::number(s)), ("obligations", Value::List(obligations)),
+                ("enabled", bits(graph.enabled(i))), ("edges", Value::List(edges)),
+            ]));
+        }
+        let mut roots = Vec::new();
+        let mut strong = Vec::new();
+        let mut until = Vec::new();
+        for &i in &graph.roots { roots.push(Value::number(i as usize)); }
+        for &b in &graph.strong { strong.push(Value::Bool(b)); }
+        let tableau = Tableau::negated(p)?;
+        for i in 0..tableau.nodes.len() {
+            if matches!(tableau.nodes[i], Node::Until(_, _, _)) {
+                until.push(Value::number(i));
+            }
+        }
+        Ok((v, Value::object(vec![
+            ("schema", Value::text("stateright.product/1")), ("initial", Value::List(roots)),
+            ("strong", Value::List(strong)), ("user_classes", Value::number(fs.len())),
+            ("until", Value::List(until)), ("rows", Value::List(rows)),
+        ])))
+    }
+}
+
+impl<'g, 'm, M: Model> Assuming<'g, 'm, M> {
+    pub fn check(&self, p: &Formula<M::State, M::Action>) -> Verdict {
+        self.check_parallel(p, 1)
+    }
+
+    pub fn check_parallel(&self, p: &Formula<M::State, M::Action>, workers: usize) -> Verdict {
+        match self.run(p, workers) {
+            Ok(v) => v,
+            Err(r) => Verdict::Inconclusive(r),
+        }
+    }
+
+    fn run(&self, p: &Formula<M::State, M::Action>, workers: usize) -> Result<Verdict, Reason> {
+        self.graph.limits.poll()?;
+        if workers == 0 {
+            return Err(Reason::Invalid("zero workers".to_string()));
+        }
+        let tableau = if workers == 1 { Tableau::serial(p)? } else { Tableau::negated(p)? };
+        let tables = self.tables.get_or_init(|| self.graph.assumptions(self.fs, workers));
+        match tables {
+            Ok(base) => Ok(self.graph.decide(p, self.fs, workers, &tableau, base)?.0),
+            Err(r) => Err(r.clone()),
+        }
     }
 }

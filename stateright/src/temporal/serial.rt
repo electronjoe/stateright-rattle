@@ -1,0 +1,195 @@
+#![dialect(Rust)]
+//! Signed obligations following Stateright-TL temporal/kernel.rs. Keeping an explicit
+//! negation node and resolving plain subformulas before branching matters for product
+//! budgets. This is search code, outside the Rattle certificate checker.
+use super::ltl::{Expr, Formula, Test};
+use super::rows::has;
+use super::{Limits, Reason};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+enum Term {
+    Const(bool),
+    Atom(usize),
+    Not(usize),
+    Next(usize),
+    Binary(bool, usize, usize), // conjunction if true
+    Temporal(bool, usize, usize, usize), // until if true, then operands and acceptance index
+}
+
+pub(super) struct Serial {
+    terms: Vec<Term>,
+    pub count: usize,
+    pub local: Vec<bool>,
+}
+
+impl Serial {
+    pub fn new() -> Self {
+        Serial { terms: Vec::new(), count: 0, local: Vec::new() }
+    }
+
+    pub fn add<'f, S, A>(
+        &mut self, f: &'f Formula<S, A>, atoms: &mut Vec<&'f Test<S, A>>,
+        ids: &mut HashMap<usize, usize>, depth: usize,
+    ) -> Result<usize, Reason> {
+        if depth > 256 {
+            return Err(Reason::Unsupported("formula depth exceeds 256".to_string()));
+        }
+        if let Some(id) = ids.get(&f.address()) {
+            return Ok(*id);
+        }
+        let d = depth + 1;
+        let term = match &*f.0 {
+            Expr::Constant(v) => Term::Const(*v),
+            Expr::Atom(_, p, local) => {
+                self.local.push(*local);
+                atoms.push(&**p);
+                Term::Atom(atoms.len() - 1)
+            }
+            Expr::Not(x) => Term::Not(self.add(x, atoms, ids, d)?),
+            Expr::Next(x) => Term::Next(self.add(x, atoms, ids, d)?),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let l = self.add(a, atoms, ids, d)?;
+                let r = self.add(b, atoms, ids, d)?;
+                Term::Binary(matches!(&*f.0, Expr::And(_, _)), l, r)
+            }
+            Expr::Until(a, b) | Expr::Release(a, b) => {
+                let l = self.add(a, atoms, ids, d)?;
+                let r = self.add(b, atoms, ids, d)?;
+                self.count += 1;
+                Term::Temporal(matches!(&*f.0, Expr::Until(_, _)), l, r, self.count - 1)
+            }
+        };
+        let id = self.terms.len();
+        self.terms.push(term);
+        ids.insert(f.address(), id);
+        Ok(id)
+    }
+
+    // None means that a temporal operator occurs, even if short-circuiting
+    // could decide the expression on this edge.
+    fn values(&self, letter: &[u64]) -> Vec<Option<bool>> {
+        let mut values: Vec<Option<bool>> = Vec::with_capacity(self.terms.len());
+        for &term in &self.terms {
+            let v = match term {
+                Term::Const(v) => Some(v),
+                Term::Atom(i) => Some(has(letter, i)),
+                Term::Not(i) => values[i].map(|v| !v),
+                Term::Binary(and, l, r) => match (values[l], values[r]) {
+                    (Some(a), Some(b)) => Some(if and { a && b } else { a || b }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            values.push(v);
+        }
+        values
+    }
+
+    pub fn expand(
+        &self, obligations: &[usize], letter: &[u64], limits: &Limits,
+        mut emit: impl FnMut(Vec<usize>, &[bool]) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        let plain = self.values(letter);
+        let n = plain.len();
+        let mut initial = Branch {
+            at: n, now: plain.clone(), next: vec![None; n], met: vec![true; self.count],
+        };
+        for &key in obligations {
+            if !initial.require(key / 2, key % 2 == 1) {
+                return Ok(());
+            }
+        }
+        // Resolve parents before children. Stream leaves to the budgeted builder,
+        // rather than materializing a potentially exponential set of branches.
+        let mut work = vec![initial];
+        while let Some(mut b) = work.pop() {
+            limits.poll()?;
+            let mut live = true;
+            while b.at > 0 && live {
+                b.at -= 1;
+                let i = b.at;
+                let Some(v) = b.now[i] else { continue; };
+                if plain[i].is_some() {
+                    continue;
+                }
+                live = match self.terms[i] {
+                    Term::Const(_) | Term::Atom(_) => false,
+                    Term::Not(a) => b.require(a, !v),
+                    Term::Next(a) => b.later(a, v),
+                    Term::Binary(and, l, r) => {
+                        if and == v {
+                            b.require(l, v) && b.require(r, v)
+                        } else {
+                            if plain[l] != Some(v) {
+                                let mut other = b.clone();
+                                if other.require(r, v) {
+                                    work.push(other);
+                                }
+                            }
+                            b.require(l, v)
+                        }
+                    }
+                    Term::Temporal(until, l, r, j) => {
+                        if until == v {
+                            if plain[r] != Some(v) {
+                                let mut other = b.clone();
+                                if other.require(l, v) && other.later(i, v) {
+                                    other.met[j] = false;
+                                    work.push(other);
+                                }
+                            }
+                            b.require(r, v)
+                        } else if b.require(r, v) {
+                            if plain[l] != Some(v) {
+                                let mut other = b.clone();
+                                if other.later(i, v) {
+                                    work.push(other);
+                                }
+                            }
+                            b.require(l, v)
+                        } else {
+                            false
+                        }
+                    }
+                };
+            }
+            if live {
+                let mut next = Vec::new();
+                for i in 0..n {
+                    if let Some(v) = b.next[i] {
+                        next.push(2 * i + v as usize);
+                    }
+                }
+                emit(next, &b.met)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Branch {
+    at: usize,
+    now: Vec<Option<bool>>,
+    next: Vec<Option<bool>>,
+    met: Vec<bool>,
+}
+
+impl Branch {
+    fn require(&mut self, i: usize, v: bool) -> bool {
+        if self.now[i] == Some(!v) {
+            return false;
+        }
+        self.now[i] = Some(v);
+        true
+    }
+
+    fn later(&mut self, i: usize, v: bool) -> bool {
+        if self.next[i] == Some(!v) {
+            return false;
+        }
+        self.next[i] = Some(v);
+        true
+    }
+}

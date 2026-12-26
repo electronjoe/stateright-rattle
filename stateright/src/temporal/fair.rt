@@ -11,8 +11,8 @@ use crate::{Model, Property};
 pub struct Fairness<S, A> {
     pub name: String,
     pub strong: bool,
-    enabled: Option<Box<dyn Fn(&S) -> bool>>,
-    taken: Box<dyn Fn(&S, &A, &S) -> bool>,
+    pub(super) enabled: Option<Box<dyn Fn(&S) -> bool>>,
+    pub(super) taken: Box<dyn Fn(&S, &A, &S) -> bool>,
 }
 
 impl<S, A> Fairness<S, A> {

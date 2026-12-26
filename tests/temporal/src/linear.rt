@@ -93,3 +93,88 @@ pub fn huge_expansions_stop_at_a_limit() {
         assert_eq!(g.check(&f, &[]), Verdict::Inconclusive(Reason::Product));
     }
 }
+
+// Regression cases from Stateright-TL tests/temporal.rs.
+pub fn state_atoms_are_evaluated_once_per_state() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let mut edges = Vec::new();
+    for s in 0..20u8 {
+        for t in 0..20u8 { edges.push((s, t)); }
+    }
+    let m = net(&[0], &edges);
+    let g = complete(&m, Mode::Tlc);
+    let calls = Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let x = Formula::state("below", move |s: &u8| {
+        seen.set(seen.get() + 1);
+        *s < 20
+    });
+    let f = x.clone().leads_to(x.clone()).and(x.eventually());
+    assert_eq!(g.check(&f, &[]), Verdict::Verified);
+    assert_eq!(calls.get(), 20);
+}
+
+pub fn assumptions_are_shared_between_formulas() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let m = net(&[0], &[(0, 2), (2, 0), (0, 1), (1, 1)]);
+    let g = graph(&m);
+    let calls = Rc::new(Cell::new(0usize));
+    let seen = calls.clone();
+    let fs = [Fairness::strong("arrive", move |_, a: &u8, _| {
+        seen.set(seen.get() + 1);
+        *a == 1
+    })];
+    let at = |i: u8| Formula::state("at", move |s: &u8| *s == i);
+    let assuming = g.assuming(&fs);
+    assert_eq!(assuming.check(&at(1).eventually()), Verdict::Verified);
+    assert_eq!(calls.get(), g.stats().edges);
+    assert_eq!(assuming.check_parallel(&at(1).eventually().always(), 2), Verdict::Verified);
+    assert_eq!(calls.get(), g.stats().edges);
+    let t = refuted(assuming.check(&at(0).always()));
+    assert!(g.fair(&t, &fs) && g.replay(&t));
+    assert_eq!(Verdict::Violated(t), g.check(&at(0).always(), &fs));
+    let never = [Fairness::weak("never", |_, _, _| false).enabled(|_| true)];
+    let assuming = g.assuming(&never);
+    for _ in 0..2 {
+        assert_eq!(assuming.check(&at(1).eventually()), Verdict::Inconclusive(Reason::NoFairBehavior));
+    }
+}
+
+pub fn formulas_with_many_branches() {
+    for n in [10u8, 9u8] {
+        let mut edges = Vec::new();
+        for i in 0..n { edges.push((i, (i + 1) % n)); }
+        let m = net(&[0], &edges);
+        let g = graph(&m);
+        let mut parts = Vec::new();
+        for i in 0..10u8 {
+            parts.push(Formula::state("at", move |s: &u8| *s == i).eventually().always());
+        }
+        let p = !Formula::all(parts);
+        let v = g.check(&p, &[]);
+        if n == 10 {
+            let t = refuted(v);
+            assert!(g.replay(&t) && g.holds(&t, &p) == Some(false));
+        } else { assert_eq!(v, Verdict::Verified); }
+    }
+}
+
+// Two true disjuncts of a plain expression require only one transition.
+// The original unpruned tableau exceeded this edge budget.
+pub fn serial_limits() {
+    let m = net(&[0], &[(0, 0)]);
+    let f = !Formula::constant(true).or(Formula::constant(true));
+    for limit in [1usize, 2usize] {
+        let limits = Limits { product_edges: Some(limit), ..Limits::none() };
+        let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else { panic!("graph"); };
+        let v = g.check(&f, &[]);
+        if limit == 1 {
+            assert_eq!(v, Verdict::Inconclusive(Reason::Product));
+        } else {
+            assert!(g.replay(&refuted(v.clone())));
+        }
+        assert_eq!(g.check_parallel(&f, &[], 1), v);
+    }
+}
