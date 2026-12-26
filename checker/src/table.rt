@@ -6,6 +6,7 @@
 use crate::fingerprint::{Fingerprint, Prints};
 use std::collections::hash_map::Entry;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where a pending state stands: at an initial index, or at a fingerprint in the table. Initial
 /// states may share a fingerprint, for instance under symmetry, so those keep their index.
@@ -60,6 +61,8 @@ pub(crate) fn trail(place: Place, step_to: impl Fn(Fingerprint) -> Step) -> Vec<
 /// Split by fingerprint, so that threads rarely wait for each other.
 pub(crate) struct Table<V> {
     shards: Vec<Mutex<Prints<V>>>,
+    // The sole worker owns its shard. Progress readers need only the size.
+    single_len: AtomicUsize,
 }
 
 impl<V> Table<V> {
@@ -69,7 +72,7 @@ impl<V> Table<V> {
         for _ in 0..count {
             shards.push(Mutex::new(Prints::default()));
         }
-        Table { shards }
+        Table { shards, single_len: AtomicUsize::new(0) }
     }
 
     fn shard(&self, key: Fingerprint) -> &Mutex<Prints<V>> {
@@ -78,21 +81,69 @@ impl<V> Table<V> {
 
     /// Whether `key` is new. Only then is the value kept.
     pub fn insert(&self, key: Fingerprint, value: V) -> bool {
-        match self.shard(key).lock().unwrap().entry(key) {
-            Entry::Vacant(slot) => {
-                slot.insert(value);
-                true
-            }
-            Entry::Occupied(_) => false,
+        let mut map = self.shard(key).lock().unwrap();
+        let added = record(&mut map, key, value);
+        if added && self.shards.len() == 1 {
+            self.single_len.store(map.len(), Ordering::Relaxed);
+        }
+        added
+    }
+
+    /// Called once per traversal worker, after the initial states have been
+    /// recorded. Only a sole worker can take ownership. The live checker
+    /// reads counts and copies of discovery paths, never this worker's map.
+    pub fn worker(&self) -> Index<'_, V> {
+        if self.shards.len() == 1 {
+            let map = std::mem::take(&mut *self.shards[0].lock().unwrap());
+            Index::Local(map, &self.single_len)
+        } else {
+            Index::Shared(self)
         }
     }
 
     pub fn len(&self) -> usize {
+        if self.shards.len() == 1 {
+            return self.single_len.load(Ordering::Relaxed);
+        }
         let mut n = 0;
         for s in &self.shards {
             n += s.lock().unwrap().len();
         }
         n
+    }
+}
+
+#[inline]
+fn record<V>(map: &mut Prints<V>, key: Fingerprint, value: V) -> bool {
+    match map.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(value);
+            true
+        }
+        Entry::Occupied(_) => false,
+    }
+}
+
+/// Each expansion consults exactly one index. The single-worker case
+/// needs no synchronization for insertion or looking up parent steps.
+pub(crate) enum Index<'a, V> {
+    Local(Prints<V>, &'a AtomicUsize),
+    Shared(&'a Table<V>),
+}
+
+impl<'a, V> Index<'a, V> {
+    #[inline]
+    fn insert(&mut self, key: Fingerprint, value: V) -> bool {
+        match self {
+            Index::Shared(table) => table.insert(key, value),
+            Index::Local(map, len) => {
+                let added = record(map, key, value);
+                if added {
+                    len.store(map.len(), Ordering::Relaxed);
+                }
+                added
+            }
+        }
     }
 }
 
@@ -110,6 +161,9 @@ impl Table<Step> {
 pub(crate) trait Trail: Clone + Default {
     /// What a pending state remembers of its path.
     type Link;
+    type Record;
+
+    fn table(tables: &Tables) -> &Table<Self::Record>;
 
     fn initial(index: usize) -> Self::Link;
 
@@ -117,9 +171,9 @@ pub(crate) trait Trail: Clone + Default {
     fn enter(&mut self, link: Self::Link, depth: usize);
 
     /// Records the state that action `index` leads to, or returns `None` if it isn't new.
-    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<Self::Link>;
+    fn add(&self, visited: &mut Index<Self::Record>, key: Fingerprint, index: usize) -> Option<Self::Link>;
 
-    fn path(&self, tables: &Tables) -> Vec<usize>;
+    fn path(&self, visited: &Index<Self::Record>) -> Vec<usize>;
 }
 
 /// The generated states: with their steps for a breadth-first or an on-demand search, and without them
@@ -153,6 +207,11 @@ impl Default for Steps {
 
 impl Trail for Steps {
     type Link = Place;
+    type Record = Step;
+
+    fn table(tables: &Tables) -> &Table<Step> {
+        &tables.steps
+    }
 
     fn initial(index: usize) -> Place {
         Place::initial(index)
@@ -162,12 +221,15 @@ impl Trail for Steps {
         self.at = link;
     }
 
-    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<Place> {
-        if tables.steps.add(key, self.at, index) { Some(Place::at(key)) } else { None }
+    fn add(&self, visited: &mut Index<Self::Record>, key: Fingerprint, index: usize) -> Option<Place> {
+        if visited.insert(key, Step::new(self.at, index)) { Some(Place::at(key)) } else { None }
     }
 
-    fn path(&self, tables: &Tables) -> Vec<usize> {
-        tables.steps.trail(self.at)
+    fn path(&self, visited: &Index<Self::Record>) -> Vec<usize> {
+        match visited {
+            Index::Shared(table) => table.trail(self.at),
+            Index::Local(map, _) => trail(self.at, |key| map[&key]),
+        }
     }
 }
 
@@ -181,6 +243,11 @@ pub(crate) struct Spine {
 
 impl Trail for Spine {
     type Link = u32;
+    type Record = ();
+
+    fn table(tables: &Tables) -> &Table<()> {
+        &tables.seen
+    }
 
     fn initial(index: usize) -> u32 {
         narrow(index)
@@ -191,11 +258,11 @@ impl Trail for Spine {
         self.path.push(link);
     }
 
-    fn add(&self, tables: &Tables, key: Fingerprint, index: usize) -> Option<u32> {
-        if tables.seen.insert(key, ()) { Some(narrow(index)) } else { None }
+    fn add(&self, visited: &mut Index<Self::Record>, key: Fingerprint, index: usize) -> Option<u32> {
+        if visited.insert(key, ()) { Some(narrow(index)) } else { None }
     }
 
-    fn path(&self, _: &Tables) -> Vec<usize> {
+    fn path(&self, _: &Index<Self::Record>) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.path.len());
         for &index in &self.path {
             out.push(index as usize);

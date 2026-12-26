@@ -7,7 +7,7 @@ use crate::fingerprint::fingerprint;
 use crate::liveness;
 use crate::market::Market;
 use crate::shared::{ModelRef, Shared, start};
-use crate::table::{Spine, Steps, Trail};
+use crate::table::{Index, Spine, Steps, Trail};
 use crate::turns::{Side, Turns};
 use crate::{Checker, Fingerprint, ProgressReporter, Report};
 use crate::checker::WorkerCheck;
@@ -125,8 +125,9 @@ where
     T: Trail,
 {
     let mut first = VecDeque::new();
+    let mut visited = Index::Shared(T::table(&shared.tables));
     for (i, state) in shared.inits() {
-        T::default().add(&shared.tables, key(shared, &state), 0);
+        T::default().add(&mut visited, key(shared, &state), 0);
         shared.states.fetch_add(1, Ordering::Relaxed);
         first.push_back(Job { state, link: T::initial(i), depth: 1 });
     }
@@ -174,6 +175,7 @@ where
     M::Action: Clone,
 {
     let mut trail = T::default();
+    let mut visited = T::table(&c.tables).worker();
     let mut pending = VecDeque::new();
     loop {
         if pending.is_empty() {
@@ -185,7 +187,7 @@ where
         if c.over() {
             return;
         }
-        check_block(c, &mut trail, &mut pending, order);
+        check_block(c, &mut trail, &mut visited, &mut pending, order);
         if pending.is_empty() {
             continue;
         }
@@ -202,6 +204,7 @@ where
 fn check_block<M, T>(
     c: &Shared<M>,
     trail: &mut T,
+    visited: &mut Index<T::Record>,
     pending: &mut VecDeque<Job<M::State, T::Link>>,
     order: Order,
 )
@@ -213,7 +216,11 @@ where
 {
     let model = &*c.model;
     let mut actions = Vec::new();
-    let mut deepest = 0;
+    // A single traversal worker is the only writer of these two counters.
+    // Still publish every change for the caller and any progress reporter.
+    let single = c.options.threads == 1;
+    let mut count = c.count_states();
+    let mut deepest = c.depth.load(Ordering::Relaxed);
     for _ in 0..BLOCK {
         let Some(Job { state, link, depth }) = pending.pop_back() else {
             return;
@@ -221,18 +228,22 @@ where
         trail.enter(link, depth);
         if depth > deepest {
             deepest = depth;
-            c.reach_depth(depth);
+            if single {
+                c.depth.store(depth, Ordering::Relaxed);
+            } else {
+                c.reach_depth(depth);
+            }
         }
         if c.at_depth_limit(depth) {
             c.skip(crate::StopReason::DepthLimit);
             continue;
         }
-        c.visit(|| trail.path(&c.tables));
+        c.visit(|| trail.path(visited));
         let mut awaiting = c.properties.is_empty();
         for p in &c.properties {
             awaiting |= match p.expectation {
                 Expectation::Always | Expectation::Sometimes => {
-                    c.check_state(p, &state, || trail.path(&c.tables))
+                    c.check_state(p, &state, || trail.path(visited))
                 }
                 // The liveness thread checks these. Until it finds one, this counts states.
                 Expectation::Eventually | Expectation::Reachable => !c.has(p.name),
@@ -250,7 +261,7 @@ where
                 if model.within_boundary(&next) {
                     generated += 1;
                     let key = key(c, &next);
-                    if let Some(link) = trail.add(&c.tables, key, index) {
+                    if let Some(link) = trail.add(visited, key, index) {
                         // Under symmetry this is the state itself and not its representative, to
                         // which no action may lead from here.
                         let job = Job { state: next, link, depth: depth + 1 };
@@ -263,6 +274,11 @@ where
             }
             index += 1;
         }
-        c.states.fetch_add(generated, Ordering::Relaxed);
+        if single {
+            count = count.wrapping_add(generated);
+            c.states.store(count, Ordering::Relaxed);
+        } else {
+            c.states.fetch_add(generated, Ordering::Relaxed);
+        }
     }
 }

@@ -1,13 +1,16 @@
 #![dialect(Rust)]
-use checker_models::{BinaryClock, Guess, LinearEquation, Net, TwoPhaseSys};
-use sr_checker::{Check, HasDiscoveries};
+use checker_models::{BinaryClock, DGraph, Guess, LinearEquation, Net, TwoPhaseSys};
+use sr_checker::{Check, HasDiscoveries, Path};
 use std::collections::BTreeSet;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
+use stateright::Property;
 
 pub fn run() {
     two_phase_commit();
     all_states();
     first_solution();
+    live_counts_during_visit();
     limits();
     boundary_before_an_initial_state();
 }
@@ -50,6 +53,32 @@ fn all_states() {
     let done = BinaryClock.checker().spawn_bfs().join();
     assert_eq!((done.state_count(), done.unique_state_count(), done.max_depth()), (4, 2, 1));
     done.assert_properties();
+}
+
+/// A progress reader can inspect the sole worker's counts even while it
+/// is inside a callback. A root self-loop counts as a repeat immediately.
+fn live_counts_during_visit() {
+    for breadth in [true, false] {
+        let ready = Arc::new(Barrier::new(2));
+        let worker = Arc::clone(&ready);
+        let builder = DGraph::with_properties(vec![
+            Property::always("bounded", |_, s| *s <= 2),
+            Property::sometimes("two", |_, s| *s == 2),
+        ]).with_path(vec![0, 0, 1, 2, 1]).checker().visitor(move |path: Path<u8, u8>| {
+            if *path.last_state() == 2 {
+                worker.wait();
+                worker.wait();
+            }
+        });
+        let running = if breadth { builder.spawn_bfs() } else { builder.spawn_dfs() };
+        ready.wait();
+        assert_eq!((running.state_count(), running.unique_state_count(), running.max_depth()), (4, 3, 3));
+        ready.wait();
+        let done = running.join();
+        done.assert_exhaustive();
+        assert_eq!((done.state_count(), done.unique_state_count(), done.max_depth()), (5, 3, 3));
+        assert_eq!(done.discovery("two").unwrap().into_states(), vec![0, 1, 2]);
+    }
 }
 
 fn first_solution() {
