@@ -115,7 +115,35 @@ fn refusals() {
     refused(&|_, c| c.rounds[0].blames.clear());
 }
 
+// Stateright-TL's malformed input test, split over the corresponding
+// interfaces. Rattle stores adjacency, word columns and fairness separately.
+fn malformed_input_is_rejected() {
+    use stateright::temporal::{Limits, Rows};
+    let run = |roots: &[usize], dst| lasso(&[vec![dst]], roots, 0, &[], &[(0, 0)]);
+    assert!(run(&[0], 0));
+    assert!(!run(&[], 0));
+    assert!(!run(&[1], 0));
+    assert!(!run(&[0], 1));
+    for start in [vec![], vec![0, 2], vec![1, 1]] {
+        let rows = Rows { start, target: vec![0] };
+        assert!(rows.components(&[true], &Limits::none()).is_err());
+    }
+    let atom = [vec![true]];
+    assert_eq!(satisfies(&[Op::Atom(0)], 0, &atom, 1, 0), Some(true));
+    for table in [
+        vec![], vec![Op::Atom(1)], vec![Op::Not(0)],
+        vec![Op::Const(true), Op::Until(0, 1)],
+    ] {
+        assert_eq!(satisfies(&table, 0, &atom, 1, 0), None);
+    }
+    assert_eq!(satisfies(&[Op::Atom(0)], 1, &atom, 1, 0), None);
+    assert_eq!(satisfies(&[Op::Atom(0)], 0, &[vec![]], 1, 0), None);
+    assert_eq!(weakly_fair(&[], &[true], 0), None);
+    assert_eq!(weakly_fair(&[true], &[], 0), None);
+}
+
 fn main() {
+    malformed_input_is_rejected();
     refusals();
     let mut r = Random(1);
     let (mut proved, mut nested, mut violated) = (0, 0, 0);

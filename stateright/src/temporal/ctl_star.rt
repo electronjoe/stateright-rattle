@@ -251,7 +251,7 @@ impl<'a, 'm, M: Model> Evaluator<'a, 'm, M> {
         }
         if let Some(base) = &self.serial {
             let row = g.serial_row(path, &negated, base, seeds, &mut self.evidence)?;
-            if self.shared.is_some() && labels != row {
+            if self.shared.is_some() && !CtlStarCertificate::agrees(&labels, &row, g.states.len()) {
                 return Err(Reason::Internal("CTL* searches disagree on an existential row".to_string()));
             }
             labels = row;
@@ -449,12 +449,7 @@ impl<'a, M: Model> Graph<'a, M> {
         if search == Search::Shared {
             if let Verdict::Violated(t) = &verdict {
                 if let Some(p) = ev.explanation(f, t.start, false) {
-                    match ev.witness(&p, fs, t.start) {
-                        Ok(Some(w)) => return Ok(Verdict::Violated(w.trace)),
-                        Ok(None) => return Err(Reason::Internal("label without a path".to_string())),
-                        Err(Reason::Timeout | Reason::Cancelled | Reason::Product) => (),
-                        Err(r) => return Err(r),
-                    }
+                    return PathWitness::explained(ev.witness(&p, fs, t.start), || t.clone());
                 }
             }
         }
@@ -525,5 +520,29 @@ impl CtlStarCertificate {
             feasible: decode_booleans(field(value, "feasible")?)?,
             rows,
         })
+    }
+}
+
+impl CtlStarCertificate {
+    /// Compare two independently computed label rows for the same graph.
+    /// Identically truncated rows must also fail.
+    pub fn agrees(a: &[bool], b: &[bool], states: usize) -> bool {
+        a.len() == states && b.len() == states && a == b
+    }
+}
+
+impl PathWitness {
+    /// Attach an optional path to an established failing state. Running out
+    /// of witness search budget leaves the state verdict intact. Missing
+    /// or inconsistent evidence is a checker error.
+    pub fn explained(
+        found: Result<Option<Self>, Reason>, bare: impl FnOnce() -> Trace,
+    ) -> Result<Verdict, Reason> {
+        match found {
+            Ok(Some(w)) => Ok(Verdict::Violated(w.trace)),
+            Ok(None) => Err(Reason::Internal("label without a path".to_string())),
+            Err(Reason::Timeout | Reason::Cancelled | Reason::Product) => Ok(Verdict::Violated(bare())),
+            Err(r) => Err(r),
+        }
     }
 }

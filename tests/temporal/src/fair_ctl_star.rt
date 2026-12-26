@@ -715,6 +715,9 @@ fn root_verdict_prioritizes_first_feasible_failure_in_every_order() {
 
 
 pub fn run() {
+    shared_gate_checks_every_bit_and_both_lengths();
+    limits_do_not_hide_a_violation_but_failed_evidence_does();
+    branching_costs();
     nested_formulas_match_recurrent_set_oracle();
     single_quantifiers_match_fair_ltl_backend();
     removing_nodes_for_one_strong_class_exposes_another();
@@ -729,4 +732,77 @@ pub fn run() {
     cancellation_during_last_atom_prevents_a_verdict();
     audit_rejects_hidden_nested_and_feasibility_disagreements();
     root_verdict_prioritizes_first_feasible_failure_in_every_order();
+}
+
+use stateright::temporal::{Trace, PathWitness};
+
+fn shared_gate_checks_every_bit_and_both_lengths() {
+    let row = vec![false, true, false];
+    for n in 0..=4 {
+        for mask in 0..(1 << n) {
+            let other: Vec<_> = (0..n).map(|i| mask & (1 << i) != 0).collect();
+            for states in 0..=4 {
+                let expected = row == other && row.len() == states;
+                assert_eq!(CtlStarCertificate::agrees(&row, &other, states), expected);
+                assert_eq!(CtlStarCertificate::agrees(&other, &row, states), expected);
+            }
+        }
+    }
+}
+
+fn limits_do_not_hide_a_violation_but_failed_evidence_does() {
+    let trace = |cycle| Trace {
+        start: 0,
+        prefix: vec![],
+        cycle,
+    };
+    let (path, bare) = (trace(vec![(0, 0)]), trace(vec![]));
+    let run = |found| PathWitness::explained(found, || bare.clone());
+    let found = PathWitness {
+        trace: path.clone(),
+        from: 0,
+    };
+    assert_eq!(run(Ok(Some(found))), Ok(Verdict::Violated(path)));
+    for limit in [Reason::Timeout, Reason::Cancelled, Reason::Product] {
+        assert_eq!(run(Err(limit)), Ok(Verdict::Violated(bare.clone())));
+    }
+    assert!(matches!(run(Ok(None)), Err(Reason::Internal(_))));
+    let broken = Reason::Internal("witness failed semantic check".to_string());
+    assert_eq!(run(Err(broken.clone())), Err(broken));
+}
+
+// Upstream timing experiment. Compare verdicts and evidence, without a speed threshold.
+fn branching_costs() {
+    fn median(mut run: impl FnMut()) -> u128 {
+        let mut times = [0; 5];
+        for time in &mut times {
+            let start = std::time::Instant::now();
+            run();
+            *time = start.elapsed().as_nanos();
+        }
+        times.sort();
+        times[2]
+    }
+    println!("states,shared_ns,kernel_ns,generate_ns,validate_ns,bytes");
+    for n in [8u8, 32, 128] {
+        let m = Net {
+            init: vec![0],
+            edges: (0..n)
+                .flat_map(|s| [(s, 0, s), (s, 1, (s + 1) % n)])
+                .collect(),
+        };
+        let g = graph(&m);
+        let fs = [taking(1, false)];
+        let f = at(n - 1).eventually().forall().always().exists();
+        let cert = g.ctl_star_certificate(&f, &fs).unwrap();
+        let size = cert.to_json().render().len();
+        let shared = median(|| assert_eq!(g.check_fair_ctl_star(&f, &fs), Verdict::Verified));
+        let kernel = median(|| assert_eq!(g.check_kernel_ctl_star(&f, &fs), Verdict::Verified));
+        let generate = median(|| assert_eq!(g.ctl_star_certificate(&f, &fs).unwrap(), cert));
+        let validate = median(|| {
+            let answer = g.validate_ctl_star(&f, &fs, cert.clone()).unwrap();
+            assert_eq!(answer, Verdict::Verified);
+        });
+        println!("{},{},{},{},{},{}", n, shared, kernel, generate, validate, size);
+    }
 }

@@ -176,9 +176,9 @@ impl<'m, M: Model> Graph<'m, M> {
     /// Checks the property. If it fails, takes the groups that
     /// [`Graph::sample_violations`] sees, and checks again, now allowing all
     /// runs of the groups found, until there is no further violation. All these
-    /// checks are [`Graph::check`]. So [`Coverage::Complete`] rests on the
-    /// verified kernel and on the rule: every fair run that violates the
-    /// property has one of the keys. The workers serve the sampling only.
+    /// checks use [`Graph::check`]. [`Coverage::Complete`] depends on that
+    /// search and on every violating fair run having one of the keys.
+    /// The workers serve the sampling only.
     pub fn all_violations<K: Clone + Hash + Eq>(
         &self,
         p: &Formula<M::State, M::Action>,
