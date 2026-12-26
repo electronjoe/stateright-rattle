@@ -4,11 +4,12 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.sr_kernel.specs.Claims use Among, Edge
 from Rattle.sr_kernel_ltl.crate.given use
     all_below-given, all_edges-given, all_fit-given, code-given, copy-given, copy_of-given, edges_from-given,
-    has_all-given, is_empty-given, none-given, rest-given, rest_of-given, settles-given, source-given, values-given
-from Rattle.sr_kernel_ltl.specs use Fits, Goes_on, Goes_well, In_set, Settles, bit, row
+    has_all-given, is_empty-given, none-given, project-given, rest-given, rest_of-given, settles-given, source-given, values-given
+from Rattle.sr_kernel_ltl.specs use Fits, Goes_on, Goes_well, In_set, Settles, bit, reading, row
 from Rattle.sr_kernel_ltl.specs.Parts use code as code_, source as source_, values as values_
 from RattleGenerated.Prelude use Bool, List, [], length, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from native.List use get_or
+from Rattle.sr_kernel_word.specs.Parts use So_far
 
 abbrev pub settles {𝓁} : settles-given {𝓁, _}
 settles = record {
@@ -100,4 +101,10 @@ abbrev pub has_all {𝓁} : has_all-given {𝓁, _}
 has_all = record {
   loop-s = λ now. ((s : ℕ) → Among now.s-iterator s → bit now.set.now s ≡ true)
       → (s : ℕ) → Among now.states.now s → bit now.set.now s ≡ true;
+}
+
+abbrev pub project {𝓁} : project-given {𝓁, _}
+project = record {
+  loop-column = λ now. So_far now.column (length now.hops.now) (reading now.atoms.now now.hops.now now.a);
+  loop-column-measure = λ now. length now.hops - length now.column;
 }

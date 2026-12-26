@@ -7,13 +7,13 @@ from Rattle.sr_kernel.specs.Claims use Among, Edge
 from Rattle.sr_kernel_fair.specs.Lemmas.Peeling use inside, same_class
 from Rattle.sr_kernel_ltl.crate.needs use
     all_edges-returns-goal, all_guesses-returns-goal, edges_from-returns-goal, goes_on-returns-goal,
-    rest-loop-next-preserved-goal, rest_of-loop-next-preserved-goal, verified-returns-clause-sound-goal,
+    project-loop-column-preserved-goal, rest-loop-next-preserved-goal, rest_of-loop-next-preserved-goal, verified-returns-clause-sound-goal,
     verified-returns-clause-spells-goal
 from Rattle.sr_kernel_ltl.specs use
-    Fits, Formula, Goes_on, Goes_well, In_set, Settles, Spells, bit, component, row
+    Fits, Formula, Goes_on, Goes_well, In_set, Settles, Spells, bit, component, reading, row
 from Rattle.sr_kernel_ltl.specs.Lemmas.Rows use Named, all_named, name
 from Rattle.sr_kernel_ltl.specs.Lemmas.Verdict use verifies
-from Rattle.sr_kernel_word.specs.Lemmas.Words use length_more, one_more
+from Rattle.sr_kernel_word.specs.Lemmas.Words use length_more, one_more, pushed
 from RattleGenerated.Prelude use
     Bool, List, Some, [], false, inl, inr, length, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, get_or
@@ -156,3 +156,9 @@ goes_on-returns known (class, is, strong, off) = elim known.after-if-blamed-len.
     here = grind_qf
     at : get_elem? known.args.classes.now known.number-blamed.result ≡ Some class
     at = subst (λ n. get_elem? known.args.classes.now n ≡ Some class) (sym here) is
+
+pub project-loop-column-preserved {𝓁} : project-loop-column-preserved-goal {𝓁}
+project-loop-column-preserved known =
+    pushed known.loop-column.column known.borrow-push.new (length known.args.hops.now)
+      (reading known.args.atoms.now known.args.hops.now known.args.a) known.letter.result
+      known.push.ensures.value grind_qf (grind with_elements) known.loop-column.invariant

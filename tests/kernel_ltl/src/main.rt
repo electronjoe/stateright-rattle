@@ -71,6 +71,9 @@ fn confirm(p: &Problem, found: &Lasso) {
         assert_eq!(fair(&enabled, &taken, knot), Some(true));
     }
     let atoms: Vec<Vec<bool>> = p.atoms.iter().map(|a| word.iter().map(|&(s, k)| a[s][k]).collect()).collect();
+    for a in 0..atoms.len() {
+        assert_eq!(sr_kernel_ltl::project(&p.atoms, &word, a), atoms[a]);
+    }
     assert_eq!(satisfies(&p.table, p.root, &atoms, word.len(), knot), Some(false));
 }
 
@@ -89,6 +92,11 @@ fn small() -> (Problem, Certificate) {
 }
 
 fn refusals() {
+    let bits = vec![vec![vec![true, false], vec![false, true]]];
+    let hops = [(1, 1), (0, 1), (0, 0), (1, 0), (2, 0), (0, usize::MAX)];
+    assert_eq!(sr_kernel_ltl::project(&bits, &hops, 0), vec![true, false, true, false, false, false]);
+    assert_eq!(sr_kernel_ltl::project(&bits, &hops, 1), vec![false; 6]);
+    assert!(sr_kernel_ltl::project(&bits, &[], 0).is_empty());
     let (p, c) = small();
     assert!(verified(&p, &c));
     let mut n = 0;

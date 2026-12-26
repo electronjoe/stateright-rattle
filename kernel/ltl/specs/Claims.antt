@@ -43,3 +43,7 @@ abbrev pub AllSatisfy : Problem → Formula → Type 0
 AllSatisfy problem formula = (walk slot : ℕ → ℕ)
     → Route problem.out problem.roots walk slot → Fair problem.classes walk slot
     → Meets formula (reads problem.atoms walk slot) 0
+
+-- The letter read at a specified hop of a finite lasso representation.
+abbrev pub reading : (atoms : List (List (List Bool))) → (hops : List (ℕ × ℕ)) → (a i : ℕ) → Bool
+reading atoms hops a i = letter atoms (get_or hops i (0, 0)).0 (get_or hops i (0, 0)).1 a

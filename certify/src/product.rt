@@ -283,12 +283,8 @@ impl<'a> Search<'a> {
         let knot = prefix.len();
         prefix.append(&mut cycle);
         let mut columns = Vec::with_capacity(self.p.atoms.len());
-        for atom in &self.p.atoms {
-            let mut column = Vec::with_capacity(prefix.len());
-            for &(v, slot) in &prefix {
-                column.push(atom[v][slot]);
-            }
-            columns.push(column);
+        for a in 0..self.p.atoms.len() {
+            columns.push(sr_kernel_ltl::project(&self.p.atoms, &prefix, a));
         }
         sr_kernel_word::satisfies(&self.p.table, self.p.root, &columns, prefix.len(), knot) == Some(false)
     }

@@ -537,3 +537,19 @@ fn has_all(set: &[bool], states: &[usize]) -> bool
     }
     true
 }
+
+/// The column read by the word checker. A hop contributes the letter at its
+/// exact source and slot. A missing entry is false.
+pub fn project(atoms: &[Vec<Vec<bool>>], hops: &[(usize, usize)], a: usize) -> Vec<bool>
+    ensures size { length result ≡ length hops.now }
+    ensures values {
+        (i : ℕ) → i < length hops.now → specs.bit result i ≡ specs.reading atoms.now hops.now a i
+    }
+{
+    let mut column = Vec::new();
+    while column.len() < hops.len() {
+        let (s, k) = hops[column.len()];
+        column.push(letter(atoms, s, k, a));
+    }
+    column
+}
