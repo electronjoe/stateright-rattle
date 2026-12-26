@@ -88,10 +88,7 @@ impl Table {
             }
         }
         self.ends.push(self.marks.len());
-        let stutters = self.tlc || targets.is_empty();
-        if stutters {
-            targets.push(id);
-        }
+        let stutters = sr_kernel::complete_row(&mut targets, id, self.tlc);
         self.out.push(targets);
         self.truth.push(row.truth.clone());
         self.stutters.push(stutters);
@@ -118,7 +115,7 @@ impl Table {
     }
 
     pub fn holds(&self, state: usize, atom: usize) -> bool {
-        state < self.truth.len() && self.truth[state].contains(&atom)
+        state < self.truth.len() && sr_kernel::among(&self.truth[state], atom)
     }
 
     fn marks(&self, state: usize) -> &[(usize, usize)] {
@@ -232,11 +229,7 @@ impl Table {
 
     /// The states where an atom has the value `value`.
     pub fn set(&self, atom: usize, value: bool) -> Vec<bool> {
-        let mut out = Vec::with_capacity(self.truth.len());
-        for truth in &self.truth {
-            out.push(truth.contains(&atom) == value);
-        }
-        out
+        sr_kernel::state_column(&self.truth, atom, value)
     }
 
     pub fn path(&self, result: &Value) -> Result<Path, String> {

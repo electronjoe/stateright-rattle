@@ -14,6 +14,24 @@ fn main() {
     let roots = [0];
     let (yes, no) = (true, false);
 
+    // Completion preserves parallel slot order and appends only the requested stutter.
+    for tlc in [false, true] {
+        for mut targets in [vec![], vec![3, 2, 3], vec![usize::MAX]] {
+            let mut expected = targets.clone();
+            let add = tlc || expected.is_empty();
+            if add { expected.push(8); }
+            assert_eq!(sr_kernel::complete_row(&mut targets, 8, tlc), add);
+            assert_eq!(targets, expected);
+        }
+    }
+    let atoms = vec![vec![1, 8, 1], vec![], vec![usize::MAX, 8]];
+    for a in [1, 8, 2, usize::MAX] {
+        for value in [true, false] {
+            let expected: Vec<bool> = atoms.iter().map(|row| row.contains(&a) == value).collect();
+            assert_eq!(sr_kernel::state_column(&atoms, a, value), expected);
+        }
+    }
+
     // CTL* starts exactly at the roots. The same witness set gives opposite
     // labels for E f and A !f. Neither side may skip a state.
     let initials = [0, 2, 0];

@@ -2,6 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.sr_kernel.crate.needs use among-returns-clause-absent-goal, state_column-loop-column-preserved-goal
 from Rattle.sr_kernel.crate.needs use
     complete-loop-s-preserved-goal, complete-returns-clause-sound-goal, escapes-returns-clause-refutes-goal,
     escapes-returns-clause-sound-goal, eventually-loop-s-preserved-goal, eventually-returns-clause-sound-goal,
@@ -13,8 +15,8 @@ from Rattle.sr_kernel.specs.Lemmas.Paths use
     closed_holds, falls_everywhere, goes_if, goes_on, inevitable, not_recoverable, one_more, recoverable,
     sinks_everywhere, trapped_inside, walk_leads
 from Rattle.sr_kernel.specs.Lemmas.Places use avoidable, lasso_runs, lasso_slots, not_inevitable
-from RattleGenerated.Prelude use [], false, inl, inr, ltb, true, ℕ, ◌≡◌, ◌<◌
-from native.List use get_elem?-eq-get_or
+from RattleGenerated.Prelude use [], false, inl, inr, length, ltb, true, ℕ, ◌≡◌, ◌<◌, ◌⊎◌
+from native.List use elements, get_elem?-eq-get_or, get_or
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub ruleset default_tactic = (with_elements)
@@ -131,3 +133,27 @@ trapped-returns-clause-refutes known is = elim known.after-if-reaches.branch [
         (way.closed.ensures.sound way.if-closed.is) (way.disjoint.ensures.sound way.if-disjoint.is))
   | inr way ↦ absurd (grind_qf only (is, way.value-is))
 ]
+
+pub among-returns-clause-absent {𝓁} : among-returns-clause-absent-goal {𝓁}
+among-returns-clause-absent known _ found =
+    known.loop-i.invariant found.0 (omega (at_bound known.args.states.now found.0 found.1,
+      known.loop-i-test.is, known.len.ensures.value)) found.1
+
+pub state_column-loop-column-preserved {𝓁} : state_column-loop-column-preserved-goal {𝓁}
+state_column-loop-column-preserved known =
+    (grind with_elements, λ s small.
+      let cases : (s < length known.loop-column.column) ⊎ (s ≡ length known.loop-column.column)
+          = grind with_elements in
+      elim cases [
+        | inl before ↦
+            (λ bit. (known.loop-column.invariant.1 s before).0 (grind (elements, with_elements)),
+             λ member. grind (elements, with_elements, (known.loop-column.invariant.1 s before).1 member))
+        | inr last ↦
+            (λ bit. subst (λ row. Among row known.args.atom) grind_qf
+                (known.among.ensures.sound (grind with_elements)),
+             λ member.
+               let there : Among known.row.result.now known.args.atom =
+                   subst (λ row. Among row known.args.atom) grind_qf member in
+               let yes : known.among.result ≡ true = grind (known.among.ensures.absent, there) in
+               grind (with_elements, yes))
+      ])

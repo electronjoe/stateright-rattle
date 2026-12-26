@@ -1,13 +1,13 @@
 -- Why the certificates suffice. Nothing here speaks of code.
 
 from Rattle.sr_kernel.specs.Claims use
-    Among, Avoidable, Closed, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Walk,
+    Among, Avoidable, Closed, Edge, Graph, In, Inevitable, Leads, Reachable, Recoverable, Run, Step, Supported, Walk,
     hop_at, move, place, slot_at, state_at, stay
 from Rattle.sr_kernel.specs.Parts use Falls_at, Goes_on, Lower, NoneVisits, Sinks_at, below, level, member
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
-    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌↔◌
 from native.Bool use ltb-eq-true_iff
 from native.List use get_elem?, get_or, get_or-eq_default
 from std.Path use ap, subst, sym, ◌∙◌
@@ -165,3 +165,18 @@ goes_if out s targets is some all = (first targets is some, λ t step. all t (su
     first : (row : List ℕ) → row ≡ get_or out s [] → 0 < length row → (t : ℕ) × Step out s t
     first [] is none = absurd omega
     first (t ∷ rest) is some = (t, subst (λ row. Among row t) is (0, refl))
+
+-- Instantiate P at E f with paths satisfying f, and at A f with paths violating f.
+-- Given the two sorts of path evidence, the bit at each state decides whether a
+-- witness exists. This direction needs no excluded middle, even for infinite paths.
+abbrev pub Witness : Graph → ((ℕ → ℕ) → Type 0) → ℕ → Type 0
+Witness out P s = (walk : ℕ → ℕ) × Run out [ s ] walk × P walk
+
+pub quantifier_correct : (out : Graph) (P : (ℕ → ℕ) → Type 0)
+    (labels : List Bool) (universal : Bool) (seen : List Bool) (rest : List ℕ)
+    → ((s : ℕ) → In seen s → Witness out P s)
+    → ((s : ℕ) → Among rest s → ¬ Witness out P s)
+    → (s : ℕ) → Supported labels universal seen rest s
+    → (member labels s ≢ universal) ↔ Witness out P s
+quantifier_correct out P labels universal seen rest found excluded s support =
+    (λ different. found s (support.1 different), λ witness same. excluded s (support.0 same) witness)

@@ -9,6 +9,36 @@
 
 ghost { from native.List use get_or };
 
+/// Complete one client row before dense renumbering. Existing slots keep their
+/// order, parallel edges and targets. The extra slot, if present, is a self-loop.
+pub fn complete_row(targets: &mut Vec<usize>, id: usize, tlc: bool) -> bool
+    ensures when { result ≡ (tlc || eqb (length targets.old) 0) }
+    ensures stutter { result ≡ true → targets.new ≡ targets.old ++ [ id ] }
+    ensures unchanged { result ≡ false → targets.new ≡ targets.old }
+{
+    if tlc || targets.len() == 0 {
+        targets.push(id);
+        return true;
+    }
+    false
+}
+
+/// Turn client truth lists into a state predicate or its complement.
+pub fn state_column(truth: &[Vec<usize>], atom: usize, value: bool) -> Vec<bool>
+    ensures size { length result ≡ length truth.now }
+    ensures each {
+        (s : ℕ) → s < length truth.now
+        → (get_or result s false ≡ value ↔ specs.Among (get_or truth.now s []) atom)
+    }
+{
+    let mut column = Vec::new();
+    while column.len() < truth.len() {
+        let s = column.len();
+        column.push(among(row(truth, s), atom) == value);
+    }
+    column
+}
+
 /// A state formula holds at every initial state. Unlike an invariant, it need not hold later.
 pub fn all_roots(roots: &[usize], labels: &[bool]) -> bool
     ensures sound { result ≡ true → (s : ℕ) → specs.Among roots.now s → specs.In labels.now s }
@@ -265,8 +295,9 @@ fn ties(out: &[Vec<usize>], start: usize, prefix: &[(usize, usize)], cycle: &[(u
     }
 }
 
-fn among(states: &[usize], s: usize) -> bool
+pub fn among(states: &[usize], s: usize) -> bool
     ensures sound { result ≡ true → specs.Among states.now s }
+    ensures absent { result ≡ false → ¬ specs.Among states.now s }
 {
     let mut i = 0;
     while i < states.len() {
