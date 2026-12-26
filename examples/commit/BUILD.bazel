@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "commit",
+    deps = [
+        "//stateright",
+        "//json:sr_json",
+        "//examples/mutations:mutation_cases",
+        "@rattle//library/std",
+    ],
+)

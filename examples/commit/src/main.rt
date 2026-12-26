@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+//! From Stateright-TL examples/commit.rs. A coordinator records two votes and
+//! sends its decision once to each participant. Delivery order is arbitrary.
+
+use mutation_cases::{Mutation, cases, failed};
+use sr_json::Value;
+use stateright::Model;
+use stateright::temporal::{EvidenceValue, Fairness, Formula, Graph, Limits, Mode, Verdict};
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+struct State {
+    votes: u8,
+    received: u8,
+    notified: u8,
+    lost: u8,
+    commits: u8,
+    recorded: u8,
+}
+impl State {
+    fn safe(&self) -> bool {
+        self.recorded == self.votes & self.received
+            && self.commits == if self.votes == 3 { self.notified } else { 0 }
+    }
+    fn done(&self) -> bool {
+        self.notified == 3
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Message {
+    Vote(u8),
+    Decision(u8),
+    Lose(u8),
+}
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Suppress,
+    Spin,
+    Flip,
+}
+#[derive(Clone, Default)]
+struct Commit {
+    loss: bool,
+    mutation: Option<(State, Message, Fault)>,
+}
+impl Model for Commit {
+    type State = State;
+    type Action = Message;
+    fn init_states(&self) -> Vec<State> {
+        (0..4)
+            .map(|votes| State {
+                votes,
+                received: 0,
+                notified: 0,
+                lost: 0,
+                commits: 0,
+                recorded: 0,
+            })
+            .collect()
+    }
+    fn actions(&self, s: &State, out: &mut Vec<Message>) {
+        for bit in [1, 2] {
+            if s.received != 3 {
+                if s.received & bit == 0 {
+                    out.push(Message::Vote(bit));
+                }
+            } else if (s.notified | s.lost) & bit == 0 {
+                out.push(Message::Decision(bit));
+                if self.loss && s.lost == 0 {
+                    out.push(Message::Lose(bit));
+                }
+            }
+        }
+    }
+    fn next_state(&self, s: &State, a: Message) -> Option<State> {
+        let fault = self
+            .mutation
+            .filter(|(x, m, _)| x == s && *m == a)
+            .map(|(_, _, f)| f);
+        let flip = match fault {
+            Some(Fault::Suppress) => return None,
+            Some(Fault::Spin) => return Some(*s),
+            Some(Fault::Flip) => true,
+            None => false,
+        };
+        let mut t = *s;
+        match a {
+            Message::Vote(b) => {
+                t.received |= b;
+                if (s.votes & b != 0) ^ flip {
+                    t.recorded |= b;
+                }
+            }
+            Message::Decision(b) => {
+                t.notified |= b;
+                if (s.recorded == 3) ^ flip {
+                    t.commits |= b;
+                }
+            }
+            Message::Lose(b) => t.lost |= b,
+        }
+        Some(t)
+    }
+}
+fn service() -> Fairness<State, Message> {
+    Fairness::weak("process network event", |_, _, _| true)
+}
+
+impl Mutation for Commit {
+    fn safe(s: &State) -> bool { s.safe() }
+    fn done(s: &State) -> bool { s.done() }
+    fn service(_: &Message) -> bool { true }
+}
+
+impl EvidenceValue for State {
+    fn evidence_value(&self) -> Value {
+        Value::object(vec![
+            ("votes", Value::number(self.votes as usize)),
+            ("received", Value::number(self.received as usize)),
+            ("notified", Value::number(self.notified as usize)),
+            ("lost", Value::number(self.lost as usize)),
+            ("commits", Value::number(self.commits as usize)),
+            ("recorded", Value::number(self.recorded as usize)),
+        ])
+    }
+}
+
+impl EvidenceValue for Message {
+    fn evidence_value(&self) -> Value {
+        let (kind, id) = match *self {
+            Message::Vote(i) => ("Vote", i),
+            Message::Decision(i) => ("Decision", i),
+            Message::Lose(i) => ("Lose", i),
+        };
+        Value::object(vec![(kind, Value::number(id as usize))])
+    }
+}
+
+fn certificates() {
+    let mut runs = vec![];
+    for loss in [false, true] {
+        let model = Commit {
+            loss,
+            mutation: None,
+        };
+        let g = Graph::explore(&model, Mode::Terminal, Limits::default()).unwrap();
+        assert_eq!(g.invariant(State::safe), Verdict::Verified);
+        let fair = Graph::explore(&model, Mode::Tlc, Limits::default()).unwrap();
+        let v = fair.fair_eventually(State::done, &[service()]);
+        assert_eq!(failed(&fair, v), loss);
+        let (rank, trace) = match g.ranking(State::done) {
+            Ok(r) => {
+                assert!(!loss);
+                (Some(r), None)
+            }
+            Err(Verdict::Violated(t)) => {
+                assert!(loss && g.replay(&t) && g.fair(&t, &[service()]));
+                (None, Some(t))
+            }
+            Err(v) => panic!("{v:?}"),
+        };
+        let graph = g
+            .evidence(
+                &Formula::state("decided", State::done).eventually(),
+                &[service()],
+            )
+            .unwrap();
+        let rank = match rank {
+            None => Value::Null,
+            Some(entries) => Value::List(entries.into_iter().map(|r| r.map_or(Value::Null, Value::number)).collect()),
+        };
+        let trace = trace.map_or(Value::Null, |t| t.to_json());
+        runs.push(Value::object(vec![
+            ("loss", Value::Bool(loss)), ("graph", graph), ("rank", rank), ("trace", trace),
+        ]));
+    }
+    println!("{}", Value::object(vec![
+        ("schema", Value::text("stateright.commit/1")), ("runs", Value::List(runs)),
+    ]).render());
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--product") {
+        let model = Commit::default();
+        let g = Graph::explore(&model, Mode::Tlc, Limits::default()).unwrap();
+        let p = Formula::state("done", State::done).always().eventually();
+        let (v, snapshot) = g.product_evidence(&p, &[service()]).unwrap();
+        assert_eq!(v, Verdict::Verified);
+        println!("{}", snapshot.render());
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--evidence") {
+        return certificates();
+    }
+    let base = Commit::default();
+    cases(&base, "commit-Clean");
+    let g = Graph::explore(&base, Mode::Terminal, Limits::default()).unwrap();
+    for (i, s) in g.states().iter().enumerate() {
+        for (k, e) in g.edges(i).iter().enumerate() {
+            if let Some(a) = e.action {
+                for f in [Fault::Suppress, Fault::Spin, Fault::Flip] {
+                    cases(
+                        &Commit {
+                            loss: false,
+                            mutation: Some((*s, a, f)),
+                        },
+                        &format!("commit-{i}-{k}-{f:?}"),
+                    );
+                }
+            }
+        }
+    }
+}

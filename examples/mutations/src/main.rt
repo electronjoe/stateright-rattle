@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+//! From Stateright-TL examples/mutations.rs. Emit delivery, decision and
+//! election mutants for independent checking in validation/mutations.py.
+
+use mutation_cases::{Mutation, cases};
+use stateright::Model;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    Clean,
+    MissingRetry,
+    BadTimer,
+    NoAck,
+    Ignore,
+    EarlyAck,
+    InfiniteRetry,
+    Starvation,
+    Stop,
+    WrongAddress,
+    Duplicate,
+    ForgetParticipant,
+    UnstableLeader,
+}
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Phase {
+    Queued,
+    Sent,
+    Waiting,
+    Timer,
+    Complete,
+    Stopped,
+    FirstNotice,
+    SecondNotice,
+    Running,
+    Elected,
+}
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct State {
+    phase: Phase,
+    lost: bool,
+    effects: u8,
+    wrong: bool,
+}
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Action {
+    Send,
+    Receive,
+    Loss,
+    Ack,
+    Fire,
+    Skip,
+    Notify,
+    Elect,
+    Reset,
+}
+#[derive(Clone)]
+struct Protocol {
+    fault: Fault,
+    initial: Phase,
+}
+impl State {
+    fn safe(&self) -> bool {
+        self.effects <= 1 && !self.wrong && (self.phase != Phase::Complete || self.effects == 1)
+    }
+    fn done(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Complete | Phase::Elected | Phase::SecondNotice
+        )
+    }
+}
+impl Model for Protocol {
+    type State = State;
+    type Action = Action;
+    fn init_states(&self) -> Vec<State> {
+        vec![State {
+            phase: self.initial,
+            lost: false,
+            effects: 0,
+            wrong: false,
+        }]
+    }
+    fn actions(&self, s: &State, a: &mut Vec<Action>) {
+        use {Action::*, Fault::*, Phase::*};
+        match s.phase {
+            Queued => a.push(Send),
+            Sent => {
+                a.push(Receive);
+                if !s.lost {
+                    a.push(Loss)
+                }
+            }
+            Waiting => {
+                if self.fault != NoAck {
+                    a.push(Ack)
+                }
+                if !s.lost {
+                    a.push(Loss)
+                }
+            }
+            Timer if self.fault != MissingRetry => a.push(Fire),
+            Running => a.push(Elect),
+            Elected if self.fault == UnstableLeader => a.push(Reset),
+            FirstNotice if self.fault != ForgetParticipant => a.push(Notify),
+            _ => (),
+        }
+        if self.fault == Starvation && s.phase == Sent {
+            a.push(Skip)
+        }
+    }
+    fn next_state(&self, s: &State, a: Action) -> Option<State> {
+        use {Action::*, Fault::*, Phase::*};
+        let mut t = *s;
+        t.phase = match (a, self.fault) {
+            (Send, Stop) => Stopped,
+            (Send, WrongAddress) => {
+                t.wrong = true;
+                Sent
+            }
+            (Send, EarlyAck) => Complete,
+            (Send, _) => Sent,
+            (Receive, Ignore) => Sent,
+            (Receive, InfiniteRetry) => Timer,
+            (Receive, f) => {
+                t.effects = if f == Duplicate { s.effects + 1 } else { 1 };
+                Waiting
+            }
+            (Loss, _) => {
+                t.lost = true;
+                Timer
+            }
+            (Fire, BadTimer) => Timer,
+            (Fire, _) => Queued,
+            (Ack, _) => Complete,
+            (Skip, _) => s.phase,
+            (Notify, _) => SecondNotice,
+            (Elect, _) => Elected,
+            (Reset, _) => Running,
+        };
+        Some(t)
+    }
+}
+
+impl Mutation for Protocol {
+    fn safe(s: &State) -> bool { s.safe() }
+    fn done(s: &State) -> bool { s.done() }
+    fn service(a: &Action) -> bool { *a != Action::Skip }
+}
+
+fn main() {
+    use {Fault::*, Phase::*};
+    for (group, start, faults) in [
+        (
+            "delivery",
+            Queued,
+            vec![
+                Clean,
+                MissingRetry,
+                BadTimer,
+                NoAck,
+                Ignore,
+                EarlyAck,
+                InfiniteRetry,
+                Starvation,
+                Stop,
+                WrongAddress,
+                Duplicate,
+            ],
+        ),
+        ("decision", FirstNotice, vec![Clean, ForgetParticipant]),
+        ("election", Running, vec![Clean, UnstableLeader]),
+    ] {
+        for fault in faults {
+            let m = Protocol {
+                fault,
+                initial: start,
+            };
+            cases(&m, &format!("{group}-{fault:?}"));
+        }
+    }
+}

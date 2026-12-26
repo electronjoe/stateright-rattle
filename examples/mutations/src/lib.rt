@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+//! Shared format of Stateright-TL examples/mutations.rs and commit.rs.
+//! Each model emits a safety case and two stabilization cases for TLC.
+
+use sr_checker::{Check, Specification};
+use sr_json::Value;
+use stateright::{Model, Property};
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Verdict};
+use std::hash::Hash;
+
+pub trait Mutation: Model {
+    fn safe(s: &Self::State) -> bool;
+    fn done(s: &Self::State) -> bool;
+    fn service(a: &Self::Action) -> bool;
+}
+
+pub fn failed<M: Model>(g: &Graph<'_, M>, v: Verdict) -> bool
+where
+    M::State: PartialEq,
+    M::Action: Clone + PartialEq,
+{
+    match v {
+        Verdict::Verified => false,
+        Verdict::Violated(t) => {
+            assert!(g.replay(&t));
+            true
+        }
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+pub fn cases<M>(model: &M, name: &str)
+where
+    M: Mutation + Clone + Send + Sync + 'static,
+    M::State: Hash + Clone + Eq + Send + 'static,
+    M::Action: Clone + PartialEq + 'static,
+{
+    let safe = Property::always("safe", |_: &M, s: &M::State| M::safe(s));
+    let spec = Specification::new(&[safe]);
+    let checker = model.clone().checker().with_specification(&spec).unwrap().spawn_bfs().join();
+    let safety = checker.discovery("safe").is_some();
+    let mut results = Vec::new();
+    for mode in [Mode::Terminal, Mode::Tlc] {
+        let g = Graph::explore(model, mode, Limits::none()).unwrap();
+        let mut edges = Vec::new();
+        for i in 0..g.states().len() {
+            for e in g.edges(i) {
+                if let Some(a) = &e.action {
+                    edges.push(Value::List(vec![
+                        Value::number(i), Value::number(if M::service(a) { 1 } else { 0 }), Value::number(e.to),
+                    ]));
+                }
+            }
+        }
+        let ids = |p: fn(&M::State) -> bool| {
+            let mut list = Vec::new();
+            for (i, s) in g.states().iter().enumerate() {
+                if p(s) {
+                    list.push(Value::number(i));
+                }
+            }
+            Value::List(list)
+        };
+        let init = Value::List(g.initial().iter().copied().map(Value::number).collect());
+        if mode == Mode::Terminal {
+            assert_eq!(safety, failed(&g, g.invariant(M::safe)));
+            results.push(Value::object(vec![
+                ("name", Value::text(name)), ("init", init.clone()), ("edges", Value::List(edges.clone())),
+                ("p", ids(M::safe)), ("op", Value::text("G")), ("detected", Value::Bool(safety)),
+            ]));
+        }
+        let mut fs = Vec::new();
+        let mut classes = Vec::new();
+        if mode == Mode::Tlc {
+            fs.push(Fairness::weak("service", |_: &M::State, a: &M::Action, _: &M::State| M::service(a)));
+            classes.push(Value::List(vec![Value::Bool(false), Value::number(1)]));
+        }
+        let goal = Formula::state("done", M::done).always().eventually();
+        let violation = failed(&g, g.check(&goal, &fs));
+        results.push(Value::object(vec![
+            ("name", Value::text(name)), ("init", init), ("edges", Value::List(edges)),
+            ("p", ids(M::done)), ("op", Value::text("FG")), ("terminal", Value::Bool(mode == Mode::Terminal)),
+            ("fair", Value::List(classes)), ("detected", Value::Bool(violation)),
+        ]));
+    }
+    println!("{}", Value::List(results).render());
+}

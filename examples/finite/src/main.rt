@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+//! JSON-lines adapter from Stateright-TL examples/finite.rs. Compare verdicts
+//! across the serial, parallel, disk and Lean Lasso backends on the same model.
+
+use sr_json::{Value, parse};
+use stateright::Model;
+use stateright::temporal::{DiskGraph, Fairness, Formula, Graph, Limits, Mode, Reason, Trace, Verdict};
+use stateright::temporal::lasso::{Backend, LassoOptions};
+use std::io::{self, BufRead};
+
+type Action = (usize, usize);
+
+struct Case {
+    terminal: bool,
+    impossible: bool,
+    init: Vec<usize>,
+    edges: Vec<(usize, usize, usize)>,
+    p: Vec<usize>,
+    q: Vec<usize>,
+    op: String,
+    label: usize,
+    fair: Vec<(bool, usize)>,
+}
+
+impl Model for Case {
+    type State = usize;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<usize> {
+        self.init.clone()
+    }
+
+    fn actions(&self, s: &usize, out: &mut Vec<Action>) {
+        for &(from, label, to) in &self.edges {
+            if *s == from {
+                out.push((label, to));
+            }
+        }
+    }
+
+    fn next_state(&self, _: &usize, action: Action) -> Option<usize> {
+        Some(action.1)
+    }
+}
+
+fn index(v: &Value) -> Result<usize, String> {
+    v.as_usize().ok_or_else(|| "expected a nonnegative integer".to_string())
+}
+
+fn flag(v: &Value) -> Result<bool, String> {
+    v.as_bool().ok_or_else(|| "expected a boolean".to_string())
+}
+
+fn list<'a>(v: &'a Value, key: &str, optional: bool) -> Result<&'a [Value], String> {
+    match v.get(key) {
+        Some(Value::List(items)) => Ok(items),
+        None if optional => Ok(&[]),
+        _ => Err(format!("missing or invalid list: {key}")),
+    }
+}
+
+fn indices(items: &[Value]) -> Result<Vec<usize>, String> {
+    let mut ids = Vec::new();
+    for v in items {
+        ids.push(index(v)?);
+    }
+    Ok(ids)
+}
+
+impl Case {
+    fn read(line: &str) -> Result<Self, String> {
+        let v = parse(line)?;
+        if let Value::Object(fields) = &v {
+            let mut seen = std::collections::HashMap::new();
+            for (name, _) in fields {
+                if seen.insert(name.clone(), ()).is_some() {
+                    return Err(format!("duplicate field {name}"));
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        for edge in list(&v, "edges", false)? {
+            let Some([from, label, to]) = edge.as_list() else {
+                return Err("expected [source, label, target]".to_string());
+            };
+            edges.push((index(from)?, index(label)?, index(to)?));
+        }
+        let mut fair = Vec::new();
+        for class in list(&v, "fair", true)? {
+            let Some([strong, label]) = class.as_list() else {
+                return Err("expected [strong, label]".to_string());
+            };
+            fair.push((flag(strong)?, index(label)?));
+        }
+        let op = match v.get("op") {
+            None => String::new(),
+            Some(Value::Text(s)) => s.clone(),
+            _ => return Err("expected op to be a string".to_string()),
+        };
+        Ok(Case {
+            terminal: v.get("terminal").map_or(Ok(false), flag)?,
+            impossible: v.get("impossible").map_or(Ok(false), flag)?,
+            init: indices(list(&v, "init", false)?)?,
+            edges,
+            p: indices(list(&v, "p", false)?)?,
+            q: indices(list(&v, "q", true)?)?,
+            op,
+            label: v.get("label").map_or(Ok(0), index)?,
+            fair,
+        })
+    }
+
+    fn same_graph(&self, other: &Self) -> bool {
+        self.terminal == other.terminal && self.init == other.init && self.edges == other.edges
+            && self.impossible == other.impossible && self.fair == other.fair
+    }
+
+    fn classes(&self) -> Vec<Fairness<usize, Action>> {
+        let mut fs = Vec::new();
+        for &(strong, label) in &self.fair {
+            let test = move |_: &usize, a: &Action, _: &usize| a.0 == label;
+            fs.push(if strong { Fairness::strong("sf", test) } else { Fairness::weak("wf", test) });
+        }
+        if self.impossible {
+            fs.push(Fairness::weak("impossible", |_: &usize, _: &Action, _: &usize| false).enabled(|_| true));
+        }
+        fs
+    }
+
+    fn formula(&self) -> Result<Formula<usize, Action>, String> {
+        let pp = self.p.clone();
+        let qq = self.q.clone();
+        let label = self.label;
+        let p = Formula::state("P", move |s: &usize| pp.contains(s));
+        let q = Formula::state("Q", move |s: &usize| qq.contains(s));
+        Ok(match self.op.as_str() {
+            "" | "F" => p.eventually(),
+            "G" => p.always(),
+            "GF" => p.eventually().always(),
+            "FG" => p.always().eventually(),
+            "lead" => p.leads_to(q),
+            "U" => p.until(q),
+            "R" => p.release(q),
+            "W" => p.weak_until(q),
+            "action" => Formula::step("A", move |_: &usize, a: Option<&Action>, _: &usize| {
+                a.is_some_and(|a| a.0 == label)
+            }).eventually().always(),
+            "nested" => p.eventually().always().implies(q.always().eventually()),
+            "choice" => p.eventually().or(q.eventually()).always(),
+            "response" => p.leads_to(q.always()),
+            _ => return Err(format!("unsupported formula: {}", self.op)),
+        })
+    }
+}
+
+fn word(g: &Graph<'_, Case>, t: &Trace) -> Value {
+    let mut letters = Vec::new();
+    for &(i, k) in t.prefix.iter().chain(&t.cycle) {
+        let action = g.edges(i)[k].action.map_or(Value::Null, |a| Value::number(a.0));
+        letters.push(Value::List(vec![Value::number(g.states()[i]), action]));
+    }
+    Value::object(vec![("entry", Value::number(t.prefix.len())), ("word", Value::List(letters))])
+}
+
+fn reason(r: &Reason) -> Value {
+    match r {
+        Reason::Internal(s) => Value::object(vec![("Internal", Value::text(s))]),
+        Reason::Unsupported(s) => Value::object(vec![("Unsupported", Value::text(s))]),
+        Reason::Invalid(s) => Value::object(vec![("Invalid", Value::text(s))]),
+        Reason::Storage(s) => Value::object(vec![("Storage", Value::text(s))]),
+        _ => Value::Text(format!("{r:?}")),
+    }
+}
+
+/// Adjacent queries sharing a model and assumptions reuse their graph and
+/// (if requested) their Lasso worker. No comparison can silently fall back.
+fn check(group: &[Case]) -> Result<(), String> {
+    let first = &group[0];
+    let mode = if first.terminal { Mode::Terminal } else { Mode::Tlc };
+    let g = Graph::explore(first, mode, Limits::none()).map_err(|r| format!("{r:?}"))?;
+    let fs = first.classes();
+    let workers = match std::env::var("COMPARE_PARALLEL") {
+        Ok(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return Err("invalid COMPARE_PARALLEL".to_string()),
+        }
+        Err(_) => None,
+    };
+    let disk = if std::env::var_os("COMPARE_DISK").is_some() {
+        Some(DiskGraph::explore(first, mode, Limits::none(), ":memory:", "test", 128)
+            .map_err(|r| format!("{r:?}"))?)
+    } else {
+        None
+    };
+    let mut session = if std::env::var_os("COMPARE_LASSO").is_some() {
+        Some(g.assuming(&fs).with_backend(Backend::Lasso, LassoOptions::default()).replaying())
+    } else {
+        None
+    };
+    let emit_word = std::env::var_os("EMIT_WORD").is_some();
+    for m in group {
+        let f = m.formula()?;
+        let v = g.check(&f, &fs);
+        let compare = |engine: &str, other: &Verdict| -> Result<(), String> {
+            if let (Verdict::Violated(_), Verdict::Violated(t)) = (&v, other) {
+                if g.replay(t) && g.fair(t, &fs) && g.holds(t, &f) == Some(false) {
+                    return Ok(());
+                }
+                return Err(format!("{engine} produced an invalid counterexample"));
+            }
+            if *other != v {
+                return Err(format!("serial {v:?} disagrees with {engine} {other:?}"));
+            }
+            Ok(())
+        };
+        compare("serial", &v)?;
+        if let Some(n) = workers {
+            compare("parallel", &g.check_parallel(&f, &fs, n))?;
+        }
+        if let Some(d) = &disk {
+            compare("disk", &d.check(&f, &fs))?;
+        }
+        if let Some(worker) = &mut session {
+            compare("Lasso", &worker.check(&f).verdict)?;
+        }
+        if matches!(m.op.as_str(), "" | "F") {
+            compare("eventually", &g.fair_eventually(|s| m.p.contains(s), &fs))?;
+        }
+        let response = match &v {
+            Verdict::Violated(t) if emit_word => word(&g, t),
+            Verdict::Violated(t) => Value::object(vec![("Violated", t.to_json())]),
+            Verdict::Verified => Value::text("Verified"),
+            Verdict::Inconclusive(r) => Value::object(vec![("Inconclusive", reason(r))]),
+            _ => return Err(format!("unexpected LTL result {v:?}")),
+        };
+        println!("{}", response.render());
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let mut input = io::stdin().lock();
+    let mut group: Vec<Case> = Vec::new();
+    let mut row = 0;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        row += 1;
+        let case = Case::read(&line).map_err(|e| format!("line {row}: {e}"))?;
+        if !group.is_empty() && !group[0].same_graph(&case) {
+            check(&group)?;
+            group.clear();
+        }
+        group.push(case);
+    }
+    if !group.is_empty() {
+        check(&group)?;
+    }
+    Ok(())
+}
