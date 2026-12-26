@@ -11,6 +11,30 @@ use sr_kernel::closed;
 
 ghost { from native.List use get_elem?, get_or };
 
+/// Sparse action marks are (slot, atom) pairs. None asks whether some slot
+/// enables the atom, Some(k) asks whether that particular edge takes it.
+pub fn marked(marks: &[(usize, usize)], slot: Option<usize>, atom: usize) -> bool
+    ensures present {
+        result ≡ true → (i k : ℕ) × (get_elem? marks.now i ≡ Some (k, atom))
+            × ((slot ≡ None) ⊎ (slot ≡ Some k))
+    }
+    ensures absent {
+        result ≡ false → (i k : ℕ) → i < length marks.now
+        → (slot ≡ None) ⊎ (slot ≡ Some k) → get_elem? marks.now i ≢ Some (k, atom)
+    }
+{
+    let mut i = 0;
+    while i < marks.len() {
+        let (k, a) = marks[i];
+        let eligible = match slot { Some(wanted) => k == wanted, None => true };
+        if a == atom && eligible {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// A class of actions with its fairness assumption: `enabled[s]` for each state, and `taken[s][slot]` for
 /// each edge.
 #[derive(Drop)]

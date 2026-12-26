@@ -127,17 +127,12 @@ impl Table {
 
     /// Whether a step atom holds on a slot. It never does on a stutter.
     pub fn taken(&self, state: usize, slot: usize, atom: usize) -> bool {
-        self.marks(state).contains(&(slot, atom))
+        sr_kernel_fair::marked(self.marks(state), Some(slot), atom)
     }
 
     /// Whether it holds on any slot.
     pub fn enabled(&self, state: usize, atom: usize) -> bool {
-        for &(_, a) in self.marks(state) {
-            if a == atom {
-                return true;
-            }
-        }
-        false
+        sr_kernel_fair::marked(self.marks(state), None, atom)
     }
 
     /// By state and slot, whether a state atom or a step atom holds.

@@ -3,10 +3,10 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sr_kernel.specs.Claims use Among, In
 from Rattle.sr_kernel_fair.crate.given use
-    all_in_either-given, awaits-given, copy-given, edges_fall-given, is_empty-given, peels-given, rest-given,
+    all_in_either-given, awaits-given, copy-given, edges_fall-given, is_empty-given, marked-given, peels-given, rest-given,
     unfair-given
 from Rattle.sr_kernel_fair.specs use Awaits_at, Falls, Goes_on, Peeled, Peels
-from RattleGenerated.Prelude use Bool, Some, length, ⊤, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, None, Some, length, ⊤, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?
 
 abbrev pub unfair {𝓁} : unfair-given {𝓁, _}
@@ -57,3 +57,10 @@ is_empty = record {
 
 abbrev pub copy {𝓁} : copy-given {𝓁, _}
 copy = record { loop-here = λ now. now.copied ++ now.here-iterator ≡ now.set.now }
+
+abbrev pub marked {𝓁} : marked-given {𝓁, _}
+marked = record {
+  loop-i = λ now. (i k : ℕ) → i < now.i
+      → (now.slot ≡ None) ⊎ (now.slot ≡ Some k) → get_elem? now.marks.now i ≢ Some (k, now.atom);
+  loop-i-measure = λ now. length now.marks - now.i;
+}

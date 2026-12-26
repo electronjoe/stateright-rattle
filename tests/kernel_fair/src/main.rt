@@ -11,6 +11,15 @@ fn level(component: &[usize], blames: &[usize]) -> Level {
 
 fn main() {
     random::search_agrees();
+    // Slot and atom indices are independent. Duplicates and gaps do not merge slots.
+    let marks = [(2, 1), (2, 1), (1, 7), (0, 7), (usize::MAX, 3)];
+    for atom in [0, 1, 2, 3, 7, usize::MAX] {
+        for slot in [None, Some(0), Some(1), Some(2), Some(usize::MAX)] {
+            let expected = marks.iter().any(|&(k, a)| a == atom && (slot.is_none() || slot == Some(k)));
+            assert_eq!(sr_kernel_fair::marked(&marks, slot, atom), expected);
+            assert!(!sr_kernel_fair::marked(&[], slot, atom));
+        }
+    }
     let (yes, no) = (true, false);
 
     // 0 has a loop and an edge to 1, which has a loop. The class is the edge from 0 to 1.
