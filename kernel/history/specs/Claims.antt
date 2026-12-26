@@ -1,5 +1,5 @@
-from Rattle.sr_kernel_history.types use Access
-from RattleGenerated.Prelude use Bool, List, Some, false, ℕ, ◌≡◌, ◌≤◌, ◌<◌
+from Rattle.sr_kernel_history.types use Access, Observation
+from RattleGenerated.Prelude use Bool, List, Some, false, true, ℕ, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌
 from native.List use get_elem?
 
 -- A read goes backwards relative to an earlier operation of the same session.
@@ -9,3 +9,16 @@ Regression ops write i j = (prev read : Access)
     × (get_elem? ops i ≡ Some prev) × (get_elem? ops j ≡ Some read)
     × (prev.write ≡ write) × (read.write ≡ false) × (prev.client ≡ read.client)
     × (prev.end ≤ read.start) × (read.value < prev.value)
+
+-- The caller groups reads and writes by item and removes aborted readers.
+-- Versions are ordered per item. A write by the reader is its own update.
+abbrev pub Dirty : Observation → Type 0
+Dirty r = (r.aborted ≡ true) × (0 < r.version) × (r.writer ≢ r.reader)
+
+abbrev pub Intervenes : Observation → ℕ → ℕ → ℕ → Type 0
+Intervenes r own writer version = (r.aborted ≡ false) × (r.reader ≢ writer)
+    × (r.version < version) × (version < own)
+
+abbrev pub Newer : Observation → Observation → Type 0
+Newer a b = (a.aborted ≡ false) × (b.aborted ≡ false) × (a.reader ≢ b.reader)
+    × (b.version < a.version) × (a.writer ≢ a.reader) × (a.writer ≢ b.reader)

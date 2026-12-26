@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 #![total]
-//! Versioned sessions. Time intervals are half open. Positions refer to input order,
+//! Versioned sessions and transaction observations. Time intervals are half open. Positions refer to input order,
 //! which may differ from real time. The caller validates the history's input format.
 
 #[derive(Clone, Copy)]
@@ -59,4 +59,40 @@ fn consistent_at(ops: &[Access], write: bool, j: usize) -> bool
         i += 1;
     }
     true
+}
+
+/// A committed transaction's read of one item. The caller resolves the
+/// writer of this version, including whether that writer aborted. Version
+/// zero is the initial value and has no aborted writer.
+#[derive(Clone, Copy)]
+#[total]
+pub struct Observation {
+    pub reader: usize,
+    pub version: u64,
+    pub writer: usize,
+    pub aborted: bool,
+}
+
+/// G1a. A committed reader saw an actual version from an aborted writer.
+pub fn dirty(read: Observation) -> bool
+    ensures exact { result ≡ true ↔ specs.Dirty read }
+{
+    read.aborted && read.version > 0 && read.writer != read.reader
+}
+
+/// P4. A different transaction committed an update of the same item
+/// strictly between the observed version and the reader's own update.
+pub fn intervenes(read: Observation, own: u64, writer: usize, version: u64) -> bool
+    ensures exact { result ≡ true ↔ specs.Intervenes read own writer version }
+{
+    !read.aborted && read.reader != writer && read.version < version && version < own
+}
+
+/// One side of a Long Fork. Two different readers observed different
+/// committed versions of the same item. Neither reader produced the newer one.
+pub fn newer(a: Observation, b: Observation) -> bool
+    ensures exact { result ≡ true ↔ specs.Newer a b }
+{
+    !a.aborted && !b.aborted && a.reader != b.reader && a.version > b.version
+        && a.writer != a.reader && a.writer != b.reader
 }

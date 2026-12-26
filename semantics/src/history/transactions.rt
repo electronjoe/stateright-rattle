@@ -65,6 +65,7 @@ pub(super) fn check(tx: &[Transaction]) -> Result<Report, String> {
     }
     graph.certify(&report)?;
     long_fork(tx, &committed, &mut report);
+    super::transaction_certificate::confirm(tx, &report)?;
     Ok(report)
 }
 

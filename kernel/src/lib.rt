@@ -395,8 +395,10 @@ fn subset(small: &[bool], large: &[bool]) -> bool
     true
 }
 
-fn disjoint(one: &[bool], other: &[bool]) -> bool
+/// Whether two finite sets have no element in common. Unequal lengths are allowed.
+pub fn disjoint(one: &[bool], other: &[bool]) -> bool
     ensures sound { result ≡ true → (s : ℕ) → specs.In one.now s → ¬ specs.In other.now s }
+    ensures overlap { result ≡ false → (s : ℕ) × specs.In one.now s × specs.In other.now s }
 {
     let mut s = 0;
     while s < one.len() {

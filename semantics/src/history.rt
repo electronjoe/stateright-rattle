@@ -7,10 +7,12 @@
 mod json;
 mod register_certificate;
 mod session_certificate;
+mod transaction_certificate;
 mod transactions;
 
 pub use register_certificate::certify_register;
 pub use session_certificate::certify_session;
+pub use transaction_certificate::certify_transactions;
 pub use transactions::certify_transaction_cycles;
 
 use crate::SequentialSpec;

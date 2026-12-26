@@ -32,6 +32,10 @@ fn main() {
         }
     }
 
+    assert!(sr_kernel::disjoint(&[], &[true]));
+    assert!(sr_kernel::disjoint(&[false, true], &[true]));
+    assert!(!sr_kernel::disjoint(&[false, true], &[true, true, false]));
+
     // CTL* starts exactly at the roots. The same witness set gives opposite
     // labels for E f and A !f. Neither side may skip a state.
     let initials = [0, 2, 0];

@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+//! Independent checks of the non-cycle findings. The kernel decides the
+//! per-item relations and write-set disjointness. Grouping versions by key,
+//! resolving the writer and joining the two sides of a fork remain trusted.
+
+use super::{History, Report, Transaction, Verdict, certify_transaction_cycles};
+use sr_kernel_history::{Observation, dirty, intervenes, newer};
+use std::collections::BTreeMap;
+
+/// Check all six kinds of transaction findings, including omitted kinds.
+/// Any genuine witness is allowed. Finding order and tie-breaking are search details.
+pub fn certify_transactions(history: &History, report: &Report) -> Result<Verdict, String> {
+    certify_transaction_cycles(history, report)?;
+    let History::Transactions { operations } = history else {
+        return Err("expected a transaction history".into());
+    };
+    confirm(operations, report)?;
+    Ok(report.verdict)
+}
+
+/// An omitted kind must have no witness. A reported kind must have exactly
+/// one finding and the cited positions must be witnessed together.
+struct Claim<'a> {
+    kind: &'static str,
+    expected: Option<&'a [usize]>,
+    matched: bool,
+}
+
+impl<'a> Claim<'a> {
+    fn new(report: &'a Report, kind: &'static str) -> Result<Self, String> {
+        let mut findings = report.findings.iter().filter(|f| f.kind == kind);
+        let expected = findings.next().map(|f| f.operations.as_slice());
+        if findings.next().is_some() {
+            return Err(format!("duplicate {} finding", kind));
+        }
+        Ok(Claim { kind, expected, matched: false })
+    }
+
+    fn witness(&mut self, ids: &[usize]) -> Result<(), String> {
+        let Some(wanted) = self.expected else {
+            return Err(format!("missing {} finding", self.kind));
+        };
+        self.matched |= ids == wanted;
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.expected.is_some() && !self.matched {
+            return Err(format!("invalid {} witness", self.kind));
+        }
+        Ok(())
+    }
+}
+
+/// Both callers have checked bounds, unique writers and all read references.
+/// Group by item instead of following the dependency search's sorted versions.
+pub(super) fn confirm(tx: &[Transaction], report: &Report) -> Result<(), String> {
+    let mut g1a = Claim::new(report, "G1a")?;
+    let mut p4 = Claim::new(report, "P4")?;
+    let mut fork = Claim::new(report, "Long Fork")?;
+    let n = tx.len();
+    let mut items: BTreeMap<&str, Vec<(usize, u64)>> = BTreeMap::new();
+    for (i, t) in tx.iter().enumerate() {
+        for (k, &v) in &t.writes {
+            items.entry(k.as_str()).or_default().push((i, v));
+        }
+    }
+
+    // ahead[a][b] lists writers of committed versions that reader a saw
+    // ahead of b. An item with no writes cannot distinguish two readers.
+    let mut ahead = vec![vec![Vec::new(); n]; n];
+    let mut written = vec![vec![false; items.len()]; n];
+    for (item, (key, versions)) in items.iter().enumerate() {
+        for &(writer, _) in versions {
+            written[writer][item] = true;
+        }
+        let mut reads = Vec::new();
+        for (i, t) in tx.iter().enumerate() {
+            if t.aborted { continue; }
+            let Some(&v) = t.reads.get(*key) else { continue; };
+            let w = if v == 0 {
+                i // No writer. The initial version can never be the newer one.
+            } else {
+                versions.iter().find(|&&(_, version)| version == v)
+                    .ok_or("missing transaction version")?.0
+            };
+            let r = Observation { reader: i, version: v, writer: w, aborted: tx[w].aborted };
+            if dirty(r) { g1a.witness(&[w, i])?; }
+            if let Some(&own) = t.writes.get(*key) {
+                // The search uses the immediate successor. Existence of any
+                // intervening committed version is equivalent for a lost update.
+                for &(other, update) in versions {
+                    if !tx[other].aborted && intervenes(r, own, other, update) {
+                        p4.witness(&[i, other])?;
+                    }
+                }
+            }
+            reads.push(r);
+        }
+        for &a in &reads {
+            for &b in &reads {
+                if newer(a, b) {
+                    ahead[a.reader][b.reader].push(a.writer);
+                }
+            }
+        }
+    }
+    g1a.finish()?;
+    p4.finish()?;
+
+    // A witness requires opposite observations and disjoint write sets.
+    // Cache the latter test for pairs of writers shared by many reader pairs.
+    let mut separate = vec![vec![None; n]; n];
+    for a in 0..n {
+        for b in 0..n {
+            for &x in &ahead[a][b] {
+                for &y in &ahead[b][a] {
+                    let disjoint = *separate[x][y].get_or_insert_with(||
+                        sr_kernel::disjoint(&written[x], &written[y]));
+                    if disjoint {
+                        fork.witness(&[x, a, y, b])?;
+                        if fork.matched { return Ok(()); }
+                    }
+                }
+            }
+        }
+    }
+    fork.finish()
+}
