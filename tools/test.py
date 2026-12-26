@@ -4,6 +4,7 @@
 A test is a program that exits with 0. It runs as a child of its own, so a panic fails only that one.
 """
 
+import argparse
 import concurrent.futures
 import json
 import subprocess
@@ -18,7 +19,13 @@ ROOT = build.ROOT
 
 
 def main():
-    wanted = [Path(t).resolve() for t in sys.argv[1:]]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=2, help="concurrent test programs (default 2)")
+    parser.add_argument("targets", nargs="*", type=Path)
+    options = parser.parse_args()
+    if options.jobs < 1:
+        parser.error("--jobs must be positive")
+    wanted = [t.resolve() for t in options.targets]
     all_crates = build.crates()
     names = [
         n for n, (d, prog, _) in all_crates.items()
@@ -54,7 +61,7 @@ def main():
         return name, "ok", "", time.time() - start
 
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=options.jobs) as pool:
         for name, status, text, seconds in pool.map(one, names):
             print(f"{status:16} {name} ({seconds:.1f} s)")
             if status != "ok":

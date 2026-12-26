@@ -80,6 +80,7 @@ def build(all_crates, name, optimize, out):
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     args.add_argument("targets", nargs="*", help="folders of programs")
+    args.add_argument("--jobs", type=int, default=2, help="concurrent builds (default 2)")
     args.add_argument("-O", dest="optimize", action="store_true")
     args.add_argument("--run", action="store_true", help="run the program with the words after --")
     words, rest = sys.argv[1:], []
@@ -87,6 +88,8 @@ def main():
         at = words.index("--")
         words, rest = words[:at], words[at + 1 :]
     args = args.parse_args(words)
+    if args.jobs < 1:
+        sys.exit("--jobs must be positive")
     if not (RATTLE / "bazel-bin/library/std/std.rti").exists():
         sys.exit("run tools/setup.sh first")
     all_crates = crates()
@@ -99,7 +102,7 @@ def main():
         return name, *build(all_crates, name, args.optimize, ROOT / "bin" / name.replace("_", "-"))
 
     failed = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for name, code, text in pool.map(one, names):
             if text or code:
                 print(f"== {name}\n{text}", file=sys.stderr)
