@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+//! The ring workload from Stateright-TL examples/temporal_bench.rs.
+//! bin/tl-bench keeps the existing binary-tree bin/temporal-bench separate.
+
+use bench_ring::{Ring, peak_kib};
+use sr_checker::{Check, Specification};
+use stateright::Property;
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Verdict};
+use std::time::Instant;
+
+fn main() -> Result<(), String> {
+    let usage = || "Usage: tl-bench safety|dfs|parallel|fair|ltl STATES".to_string();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 3 {
+        return Err(usage());
+    }
+    let n = args[2].parse::<usize>().map_err(|_| usage())?;
+    if n == 0 || n > usize::MAX / 2 {
+        return Err(usage());
+    }
+    let m = Ring(n);
+    let now = Instant::now();
+    let kind = args[1].as_str();
+    if kind == "safety" {
+        let spec = Specification::new(&[Property::always("range", |m: &Ring, s: &usize| *s < m.0)]);
+        let checker = m.checker().with_specification(&spec)?.spawn_bfs().join();
+        checker.assert_properties();
+        assert_eq!(checker.unique_state_count(), n);
+    } else {
+        let g = if kind == "parallel" {
+            Graph::parallel(&m, Mode::Terminal, Limits::none(), 4)
+        } else {
+            Graph::explore(&m, Mode::Terminal, Limits::none())
+        }.map_err(|r| format!("{r:?}"))?;
+        assert_eq!(g.stats().states, n);
+        let build = now.elapsed();
+        let v = match kind {
+            "ltl" => g.check(&Formula::state("range", move |s: &usize| *s < n).eventually().always(), &[]),
+            "fair" => g.fair_eventually(
+                |s| *s == n - 1,
+                &[Fairness::weak("left", |_: &usize, a: &usize, _: &usize| *a == 1)],
+            ),
+            "dfs" | "parallel" => g.eventually(|s| *s == n - 1),
+            _ => return Err(usage()),
+        };
+        assert!(!matches!(v, Verdict::Inconclusive(_)));
+        if kind == "ltl" {
+            assert_eq!(v, Verdict::Verified);
+        }
+        print!("{:.3} ", build.as_secs_f64() * 1000.0);
+    }
+    let peak = peak_kib()?;
+    println!("{:.3} {}", now.elapsed().as_secs_f64() * 1000.0, peak);
+    Ok(())
+}

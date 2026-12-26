@@ -1,5 +1,9 @@
 #![dialect(Rust)]
 
-fn main() {
+fn main() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("compare") {
+        return leader_model::compare();
+    }
     leader_model::experiment();
+    Ok(())
 }

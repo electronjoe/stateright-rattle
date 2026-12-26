@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "tl_bench",
+    deps = [
+        "//examples/matched:bench_ring",
+        "//stateright",
+        "//checker:sr_checker",
+        "@rattle//library/std",
+    ],
+)

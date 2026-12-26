@@ -104,3 +104,22 @@ pub fn experiment() {
         }
     }
 }
+
+/// Queries from the Stateright-TL Lasso comparison suite.
+pub fn compare() -> Result<(), String> {
+    use lasso_suite as suite;
+    for partitions in [false, true] {
+        let pair = Pair { partitions };
+        let start = std::time::Instant::now();
+        let graph = Graph::explore(&pair, Mode::Tlc, Limits::default()).unwrap();
+        let explore = start.elapsed();
+        let groups = suite::standard(
+            |s: &State| s.up,
+            |s| s.missed == 0,
+            |_: &State, a: &Tick| matches!(a, Tick::Heartbeat),
+        );
+        let name = format!("heartbeat{}", partitions as u8);
+        suite::run(&name, &graph, explore, &groups)?;
+    }
+    Ok(())
+}

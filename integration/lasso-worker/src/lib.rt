@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+//! Port of Stateright-TL integration/lasso-worker/suite.rs. Every trial
+//! starts a new session per fairness group. Each failure must replay.
+
+use sr_json::Value;
+use stateright::Model;
+use stateright::temporal::{Fairness, Formula, Graph};
+use stateright::temporal::lasso::{Backend, LassoOptions};
+use std::time::Duration;
+
+pub struct Group<S, A> {
+    pub fairness: String,
+    pub assumptions: Vec<Fairness<S, A>>,
+    pub cases: Vec<(String, Formula<S, A>)>,
+}
+
+pub fn standard<S: 'static, A: 'static>(
+    p: impl Fn(&S) -> bool + 'static,
+    q: impl Fn(&S) -> bool + 'static,
+    taken: impl Fn(&S, &A) -> bool + Clone + 'static,
+) -> Vec<Group<S, A>> {
+    let p = Formula::state("p", p);
+    let q = Formula::state("q", q);
+    let formulas = [
+        p.clone().eventually(),
+        p.clone().always(),
+        q.clone().eventually().always(),
+        q.clone().always().eventually(),
+        q.clone().leads_to(p.clone()),
+        q.clone().until(p.clone()),
+        q.clone().next(),
+        p.clone().implies(p.clone().next()).always(),
+        p.and(q).eventually(),
+    ];
+    let weak = taken.clone();
+    let classes = [
+        Vec::new(),
+        vec![Fairness::weak("step", move |s: &S, a: &A, _: &S| weak(s, a))],
+        vec![Fairness::strong("step", move |s: &S, a: &A, _: &S| taken(s, a))],
+    ];
+    let mut groups = Vec::new();
+    for (j, assumptions) in classes.into_iter().enumerate() {
+        let mut cases = Vec::new();
+        for (i, f) in formulas.iter().enumerate() {
+            cases.push((i.to_string(), f.clone()));
+        }
+        groups.push(Group { fairness: j.to_string(), assumptions, cases });
+    }
+    groups
+}
+
+pub fn run<M: Model>(
+    name: &str,
+    g: &Graph<'_, M>,
+    explore: Duration,
+    groups: &[Group<M::State, M::Action>],
+) -> Result<(), String>
+where
+    M::State: Eq,
+    M::Action: Clone + PartialEq,
+{
+    let backend = match std::env::var("LASSO_BACKEND") {
+        Ok(s) => s.parse::<Backend>()?,
+        Err(_) => Backend::Both,
+    };
+    let trials = match std::env::var("LASSO_TRIALS") {
+        Ok(s) => s.parse::<usize>().map_err(|_| "invalid LASSO_TRIALS".to_string())?,
+        Err(_) => 1,
+    };
+    let stats = g.stats();
+    let data = Value::object(vec![
+        ("model", Value::text(name)),
+        ("stats", Value::object(vec![
+            ("states", Value::number(stats.states)), ("edges", Value::number(stats.edges)),
+            ("depth", Value::number(stats.depth)), ("logical_bytes", Value::number(stats.logical_bytes)),
+        ])),
+        ("explore_ms", Value::Other(format!("{}.{:06}", explore.as_millis(), explore.subsec_nanos() % 1_000_000))),
+        ("native_engine", Value::text("rattle")),
+    ]);
+    println!("{}", data.render());
+    for trial in 0..trials {
+        for group in groups {
+            let mut session = g.assuming(&group.assumptions).with_backend(backend, LassoOptions::default()).replaying();
+            for (property, formula) in &group.cases {
+                let result = session.check(formula);
+                let mut report = result.to_json();
+                // The reference compare.py consumes the native engine under
+                // "rust". Keep "rattle" and an explicit engine name as well.
+                let native = report.get("rattle").cloned().unwrap_or(Value::Null);
+                if let Value::Object(fields) = &mut report {
+                    fields.push(("rust".to_string(), native));
+                    fields.push(("native_engine".to_string(), Value::text("rattle")));
+                }
+                let item = Value::object(vec![
+                    ("model", Value::text(name)), ("trial", Value::number(trial)),
+                    ("property", Value::text(property)), ("fairness", Value::text(&group.fairness)),
+                    ("report", report),
+                ]);
+                println!("{}", item.render());
+            }
+        }
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut peak = Value::Null;
+    for line in status.lines() {
+        if let Some(text) = line.strip_prefix("VmHWM:") {
+            peak = Value::text(text.trim());
+        }
+    }
+    println!("{}", Value::object(vec![("model", Value::text(name)), ("peak", peak)]).render());
+    Ok(())
+}

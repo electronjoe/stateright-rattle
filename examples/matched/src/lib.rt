@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+//! Ring shared by Stateright-TL examples/matched.rs and temporal_bench.rs.
+
+use stateright::Model;
+
+pub struct Ring(pub usize);
+
+impl Model for Ring {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> { vec![0] }
+
+    fn actions(&self, _: &usize, out: &mut Vec<usize>) {
+        out.extend([1, 2]);
+    }
+
+    fn next_state(&self, s: &usize, action: usize) -> Option<usize> {
+        Some((*s * 2 + action) % self.0)
+    }
+}
+
+pub fn peak_kib() -> Result<usize, String> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") {
+            if let Some(n) = line.split_whitespace().nth(1) {
+                return n.parse::<usize>().map_err(|e| e.to_string());
+            }
+        }
+    }
+    Err("VmHWM missing from /proc/self/status".to_string())
+}

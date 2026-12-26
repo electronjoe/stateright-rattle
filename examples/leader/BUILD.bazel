@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 rattle_library(
     name = "leader_model",
     deps = [
+        "//integration/lasso-worker:lasso_suite",
         "//stateright",
         "@rattle//library/std",
     ],

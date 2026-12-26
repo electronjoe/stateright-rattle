@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+//! Stateright-TL examples/matched.rs. Same graph, three temporal queries.
+
+use bench_ring::{Ring, peak_kib};
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Verdict};
+use std::time::Instant;
+
+fn main() -> Result<(), String> {
+    let usage = || "Usage: matched EVEN_SIZE special|F|GF none|wf".to_string();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 4 {
+        return Err(usage());
+    }
+    let n = args[1].parse::<usize>().map_err(|_| usage())?;
+    if n < 2 || n % 2 != 0 || n > usize::MAX / 2 {
+        return Err(usage());
+    }
+    let model = Ring(n);
+    let start = Instant::now();
+    let g = Graph::explore(&model, Mode::Terminal, Limits::none()).map_err(|r| format!("{r:?}"))?;
+    let build = start.elapsed();
+    assert_eq!(g.stats().states, n);
+    let target = move |s: &usize| *s >= n / 2 - 1;
+    let f = Formula::state("upper", target).eventually();
+    let gf = f.clone().always();
+    let fair = match args[3].as_str() {
+        "wf" => vec![Fairness::weak("left", |_: &usize, a: &usize, _: &usize| *a == 1)],
+        "none" => Vec::new(),
+        _ => return Err(usage()),
+    };
+    let now = Instant::now();
+    let v = match args[2].as_str() {
+        "special" => g.fair_eventually(target, &fair),
+        "F" => g.check(&f, &fair),
+        "GF" => g.check(&gf, &fair),
+        _ => return Err(usage()),
+    };
+    let check = now.elapsed();
+    // Below n/2 - 1 both successors strictly increase without wrapping.
+    assert_eq!(v, Verdict::Verified);
+    println!("{:.4} {:.4} {}", build.as_secs_f64() * 1000.0, check.as_secs_f64() * 1000.0, peak_kib()?);
+    Ok(())
+}

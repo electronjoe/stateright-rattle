@@ -120,3 +120,63 @@ pub fn experiment() {
         assert_eq!([possible, now, unfair, fair], [true, false, false, defer]);
     }
 }
+
+/// Queries from the Stateright-TL Lasso comparison suite.
+pub fn compare() -> Result<(), String> {
+    use lasso_suite as suite;
+    for defer in [false, true] {
+        let model = Proposers { defer };
+        let start = std::time::Instant::now();
+        let graph = Graph::explore(&model, Mode::Tlc, Limits::default()).unwrap();
+        let explore = start.elapsed();
+        let mut groups = suite::standard(
+            |s: &State| s.decided,
+            |s| s.settled,
+            |_: &State, a: &Step| matches!(a, Step::Accept(_)),
+        );
+        let decided = Formula::state("decided", |s: &State| s.decided);
+        let settled = Formula::state("settled", |s: &State| s.settled);
+        let promised = Formula::state("promised", |s: &State| s.promised.is_some());
+        let recurs = |f: Formula<State, Step>| f.eventually().always();
+        let detector = Fairness::weak("settle", |_: &State, a: &Step, _: &State| {
+            matches!(a, Step::Settle)
+        });
+        let mut settles = scheduling();
+        settles.push(detector);
+        for (fairness, assumptions) in [
+            ("scheduling", scheduling()),
+            ("scheduling and settling", settles),
+        ] {
+            groups.push(suite::Group {
+                fairness: fairness.into(),
+                assumptions,
+                cases: vec![
+                    ("GF decided", recurs(decided.clone())),
+                    ("GF promised", recurs(promised.clone())),
+                    (
+                        "F settled => GF decided",
+                        settled
+                            .clone()
+                            .eventually()
+                            .implies(recurs(decided.clone())),
+                    ),
+                    (
+                        "settled ~> decided",
+                        settled.clone().leads_to(decided.clone()),
+                    ),
+                    ("F settled", settled.clone().eventually()),
+                    (
+                        "G(settled => G settled)",
+                        settled.clone().leads_to(settled.clone().always()),
+                    ),
+                ]
+                .into_iter()
+                .map(|(name, f)| (name.to_string(), f))
+                .collect(),
+            });
+        }
+        let name = format!("leader{}", defer as u8);
+        suite::run(&name, &graph, explore, &groups)?;
+    }
+    Ok(())
+}

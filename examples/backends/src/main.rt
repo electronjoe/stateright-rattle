@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+//! The retry example from Stateright-TL examples/backends.rs.
+//! Exit code 0 means verified, 1 violated and 2 inconclusive.
+//! Run tools/lasso.py -- bin/backends --backend both --fairness strong --json
+use sr_json::Value;
+use stateright::Model;
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Verdict};
+use stateright::temporal::lasso::{Backend, LassoOptions};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum State {
+    Idle,
+    Backoff,
+    Delivered,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Wait,
+    Retry,
+    Deliver,
+}
+struct Sender;
+impl Model for Sender {
+    type State = State;
+    type Action = Step;
+    fn init_states(&self) -> Vec<State> {
+        vec![State::Idle]
+    }
+    fn actions(&self, s: &State, out: &mut Vec<Step>) {
+        match s {
+            State::Idle => out.extend([Step::Wait, Step::Deliver]),
+            State::Backoff => out.push(Step::Retry),
+            State::Delivered => (),
+        }
+    }
+    fn next_state(&self, _: &State, a: Step) -> Option<State> {
+        Some(match a {
+            Step::Wait => State::Backoff,
+            Step::Retry => State::Idle,
+            Step::Deliver => State::Delivered,
+        })
+    }
+}
+
+/// Every step the sender can take continuously is taken eventually. Delivery has the given strength.
+fn assumptions(strong: bool) -> [Fairness<State, Step>; 2] {
+    let deliver = |_: &State, a: &Step, _: &State| *a == Step::Deliver;
+    [
+        Fairness::weak("clock", |_, _, _| true),
+        if strong {
+            Fairness::strong("delivery", deliver)
+        } else {
+            Fairness::weak("delivery", deliver)
+        },
+    ]
+}
+
+fn main() {
+    match run() {
+        Ok(status) => std::process::exit(status),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run() -> Result<i32, String> {
+    let usage = || "Usage: backends [--backend rattle|lasso|both] [--fairness weak|strong] [--json]".to_string();
+    let mut backend = Backend::Rattle;
+    let mut fairness = "weak".to_string();
+    let mut json = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--backend" => backend = args.next().ok_or_else(usage)?.parse::<Backend>()?,
+            "--fairness" => fairness = args.next().ok_or_else(usage)?,
+            "--json" => json = true,
+            _ => return Err(usage()),
+        }
+    }
+    if fairness != "weak" && fairness != "strong" {
+        return Err(usage());
+    }
+    let graph = Graph::explore(&Sender, Mode::Tlc, Limits::none()).map_err(|r| format!("{r:?}"))?;
+    let fair = assumptions(fairness == "strong");
+    let property = Formula::state("delivered", |s: &State| *s == State::Delivered).eventually();
+    let report = graph.assuming(&fair).with_backend(backend, LassoOptions::default()).replaying().check(&property);
+    if json {
+        let shown = report.trace().and_then(|t| graph.trace_json(t)).unwrap_or(Value::Null);
+        let out = Value::object(vec![
+            ("property", Value::text("F delivered")), ("fairness", Value::text(&fairness)),
+            ("report", report.to_json()), ("trace", shown),
+        ]);
+        println!("{}", out.render());
+    } else {
+        println!("F delivered under {fairness} fairness: {report}");
+        if let Some(t) = report.trace() {
+            assert!(graph.replay(t));
+            println!("{}", graph.display(t).unwrap());
+        }
+    }
+    Ok(match report.verdict {
+        Verdict::Verified => 0,
+        Verdict::Violated(_) => 1,
+        _ => 2,
+    })
+}

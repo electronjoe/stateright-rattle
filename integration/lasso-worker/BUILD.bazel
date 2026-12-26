@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "lasso_suite",
+    deps = [
+        "//json:sr_json",
+        "//stateright",
+        "@rattle//library/std",
+    ],
+)
