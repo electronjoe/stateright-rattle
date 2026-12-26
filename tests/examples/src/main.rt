@@ -49,6 +49,37 @@ fn two_phase() {
         let g = graph(&model);
         assert!(g.stats().states == states);
         assert_safety(&g, &model);
+        if rms == 3 {
+            for source in g.states() {
+                two_phase_successors(&model, source);
+            }
+        }
+    }
+}
+
+fn two_phase_successors(model: &two_phase_model::TwoPhaseSys, source: &two_phase_model::TwoPhaseState) {
+    let mut actions = Vec::new();
+    model.actions(source, &mut actions);
+    let mut scratch = source.clone();
+    for action in actions {
+        let expected = model.next_state(source, action).unwrap();
+        for keep in [false, true] {
+            let mut called = false;
+            let result = model.next_state_if(&mut scratch, action, |candidate| {
+                assert_eq!(candidate, &expected);
+                called = true;
+                keep
+            });
+            assert!(called);
+            assert_eq!(&scratch, source);
+            assert_eq!(result.as_ref(), if keep { Some(&expected) } else { None });
+        }
+
+        // Reapplying a send or receipt must preserve a message or bit that
+        // was already present before this attempt.
+        let mut repeated = expected.clone();
+        assert!(model.next_state_if(&mut repeated, action, |_| false).is_none());
+        assert_eq!(repeated, expected);
     }
 }
 

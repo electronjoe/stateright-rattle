@@ -254,23 +254,31 @@ where
             return;
         }
         model.actions(&state, &mut actions);
+        let mut state = state;
         let mut index = 0;
         let mut generated = 0;
         for action in actions.drain(..) {
-            if let Some(next) = model.next_state(&state, action) {
-                if model.within_boundary(&next) {
-                    generated += 1;
-                    let key = key(c, &next);
-                    if let Some(link) = trail.add(visited, key, index) {
-                        // Under symmetry this is the state itself and not its representative, to
-                        // which no action may lead from here.
-                        let job = Job { state: next, link, depth: depth + 1 };
-                        match order {
-                            Order::Breadth => pending.push_front(job),
-                            Order::Depth => pending.push_back(job),
-                        }
+            let mut link = None;
+            let next = model.next_state_if(&mut state, action, |candidate| {
+                if !model.within_boundary(candidate) {
+                    return false;
+                }
+                generated += 1;
+                link = trail.add(visited, key(c, candidate), index);
+                link.is_some()
+            });
+            match (next, link) {
+                (Some(next), Some(link)) => {
+                    // Under symmetry keep the concrete state, since no action
+                    // may lead from this parent to its representative.
+                    let job = Job { state: next, link, depth: depth + 1 };
+                    match order {
+                        Order::Breadth => pending.push_front(job),
+                        Order::Depth => pending.push_back(job),
                     }
                 }
+                (None, None) => (),
+                _ => panic!("Model::next_state_if returned a result inconsistent with keep"),
             }
             index += 1;
         }

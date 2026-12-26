@@ -6,6 +6,7 @@
 use sr_checker::{Representative, RewritePlan};
 use stateright::{Model, Property};
 use std::collections::BTreeSet;
+use std::mem::replace;
 
 /// A transaction manager (TM) and some resource managers (RMs), which are numbered from 0.
 pub struct TwoPhaseSys {
@@ -53,6 +54,52 @@ pub enum Action {
     RmRcvAbortMsg(usize),
 }
 
+/// Each action changes at most one scalar and adds at most one message.
+enum Previous {
+    Prepared(usize, bool),
+    Manager(TmState),
+    Resource(usize, RmState),
+}
+
+impl TwoPhaseState {
+    fn apply(&mut self, action: Action) -> (Previous, Option<Message>) {
+        let (before, message) = match action {
+            Action::TmRcvPrepared(rm) => (
+                Previous::Prepared(rm, replace(&mut self.tm_prepared[rm], true)), None,
+            ),
+            Action::TmCommit => (
+                Previous::Manager(replace(&mut self.tm_state, TmState::Committed)), Some(Message::Commit),
+            ),
+            Action::TmAbort => (
+                Previous::Manager(replace(&mut self.tm_state, TmState::Aborted)), Some(Message::Abort),
+            ),
+            Action::RmPrepare(rm) => (
+                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Prepared)),
+                Some(Message::Prepared { rm }),
+            ),
+            Action::RmChooseToAbort(rm) | Action::RmRcvAbortMsg(rm) => (
+                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Aborted)), None,
+            ),
+            Action::RmRcvCommitMsg(rm) => (
+                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Committed)), None,
+            ),
+        };
+        // Repeating a send must leave the existing message in place on rollback.
+        (before, message.filter(|m| self.msgs.insert(*m)))
+    }
+
+    fn restore(&mut self, change: (Previous, Option<Message>)) {
+        if let Some(msg) = change.1 {
+            self.msgs.remove(&msg);
+        }
+        match change.0 {
+            Previous::Prepared(rm, old) => self.tm_prepared[rm] = old,
+            Previous::Manager(old) => self.tm_state = old,
+            Previous::Resource(rm, old) => self.rm_state[rm] = old,
+        }
+    }
+}
+
 impl Model for TwoPhaseSys {
     type State = TwoPhaseState;
     type Action = Action;
@@ -74,6 +121,8 @@ impl Model for TwoPhaseSys {
         if undecided {
             actions.push(Action::TmAbort);
         }
+        let commit = state.msgs.contains(&Message::Commit);
+        let abort = state.msgs.contains(&Message::Abort);
         for rm in 0..self.rms {
             if undecided && state.msgs.contains(&Message::Prepared { rm }) {
                 actions.push(Action::TmRcvPrepared(rm));
@@ -82,10 +131,10 @@ impl Model for TwoPhaseSys {
                 actions.push(Action::RmPrepare(rm));
                 actions.push(Action::RmChooseToAbort(rm));
             }
-            if state.msgs.contains(&Message::Commit) {
+            if commit {
                 actions.push(Action::RmRcvCommitMsg(rm));
             }
-            if state.msgs.contains(&Message::Abort) {
+            if abort {
                 actions.push(Action::RmRcvAbortMsg(rm));
             }
         }
@@ -93,25 +142,20 @@ impl Model for TwoPhaseSys {
 
     fn next_state(&self, last_state: &TwoPhaseState, action: Action) -> Option<TwoPhaseState> {
         let mut state = last_state.clone();
-        match action {
-            Action::TmRcvPrepared(rm) => state.tm_prepared[rm] = true,
-            Action::TmCommit => {
-                state.tm_state = TmState::Committed;
-                state.msgs.insert(Message::Commit);
-            }
-            Action::TmAbort => {
-                state.tm_state = TmState::Aborted;
-                state.msgs.insert(Message::Abort);
-            }
-            Action::RmPrepare(rm) => {
-                state.rm_state[rm] = RmState::Prepared;
-                state.msgs.insert(Message::Prepared { rm });
-            }
-            Action::RmChooseToAbort(rm) => state.rm_state[rm] = RmState::Aborted,
-            Action::RmRcvCommitMsg(rm) => state.rm_state[rm] = RmState::Committed,
-            Action::RmRcvAbortMsg(rm) => state.rm_state[rm] = RmState::Aborted,
-        }
+        state.apply(action);
         Some(state)
+    }
+
+    fn next_state_if(
+        &self,
+        state: &mut TwoPhaseState,
+        action: Action,
+        keep: impl FnOnce(&TwoPhaseState) -> bool,
+    ) -> Option<TwoPhaseState> {
+        let change = state.apply(action);
+        let next = if keep(state) { Some(state.clone()) } else { None };
+        state.restore(change);
+        next
     }
 
     fn properties(&self) -> Vec<Property<Self>> {

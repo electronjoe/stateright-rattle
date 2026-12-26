@@ -22,6 +22,22 @@ pub trait Model: Sized {
     /// `None` means that the action is ignored in this state.
     fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State>;
 
+    /// Generate a successor for a search that may discard it immediately.
+    /// An ignored action returns `None` without calling `keep`. Otherwise call
+    /// `keep` exactly once with the result of `next_state`, and return that
+    /// successor only if accepted. Always restore the input state before returning.
+    ///
+    /// A model may temporarily apply a reversible change to the parent and
+    /// clone only accepted successors. Replay still uses `next_state`.
+    fn next_state_if(
+        &self,
+        state: &mut Self::State,
+        action: Self::Action,
+        keep: impl FnOnce(&Self::State) -> bool,
+    ) -> Option<Self::State> {
+        self.next_state(state, action).filter(keep)
+    }
+
     fn properties(&self) -> Vec<Property<Self>> {
         Vec::new()
     }
