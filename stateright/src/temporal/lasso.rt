@@ -1,0 +1,458 @@
+#![dialect(Rust)]
+//! The Lean Lasso backend from Stateright-TL's temporal/lasso.rs. The native backend here is
+//! Rattle. Run the application under tools/lasso.py for a local worker per session.
+
+mod query;
+mod report;
+mod worker;
+
+use super::{Assuming, Fairness, Formula, Graph, Limits, Reason, Trace, Verdict};
+use crate::Model;
+use query::{Columns, Node, Query};
+use std::fmt::{self, Display, Formatter};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+use worker::{Worker, random};
+
+pub const LASSO_REVISION: &str = "221eed6f68db435a6336282cb78134ffa5bc0e6b";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Rattle,
+    Lasso,
+    Both,
+}
+
+impl Default for Backend {
+    fn default() -> Self {
+        Backend::Rattle
+    }
+}
+
+impl Display for Backend {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Backend::Rattle => "rattle",
+            Backend::Lasso => "lasso",
+            Backend::Both => "both",
+        })
+    }
+}
+
+impl FromStr for Backend {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "rust" | "rattle" => Ok(Backend::Rattle),
+            "lasso" => Ok(Backend::Lasso),
+            "both" => Ok(Backend::Both),
+            _ => Err("expected rattle, lasso or both".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LassoOptions {
+    executable: Option<String>,
+    timeout: Option<Duration>,
+    bundles: Option<String>,
+}
+
+impl LassoOptions {
+    /// Require the launcher to use this executable. The stream cannot request an arbitrary program.
+    pub fn executable(mut self, path: impl Into<String>) -> Self {
+        self.executable = Some(path.into());
+        self
+    }
+
+    /// Limit one Lasso query, including its startup and validation.
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
+        self
+    }
+
+    /// Save binary requests and JSON details on disagreement or invalid counterexamples.
+    pub fn bundles(mut self, directory: impl Into<String>) -> Self {
+        self.bundles = Some(directory.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LassoFailure {
+    Missing(String),
+    Start(String),
+    Incompatible(String),
+    Exited(String),
+    Rejected(String),
+    Protocol(String),
+    InvalidTrace(String),
+    Impure(String),
+    Unsupported(String),
+    Interrupted(Reason),
+}
+
+impl From<Reason> for LassoFailure {
+    fn from(reason: Reason) -> Self {
+        LassoFailure::Interrupted(reason)
+    }
+}
+
+impl LassoFailure {
+    fn reason(&self) -> Reason {
+        match self {
+            Self::Interrupted(r) => r.clone(),
+            Self::Unsupported(m) => Reason::Unsupported(m.clone()),
+            _ => Reason::Internal(format!("Lasso: {:?}", self)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Times {
+    pub startup: Duration,
+    pub evaluate: Duration,
+    pub encode: Duration,
+    pub transport: Duration,
+    pub load: Duration,
+    pub parse: Duration,
+    pub check: Duration,
+    pub validate: Duration,
+    pub total: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerInfo {
+    pub executable: String,
+    pub protocol: u32,
+    pub lasso: String,
+    pub lean: String,
+    pub sources: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineReport {
+    pub verdict: Verdict,
+    pub failure: Option<LassoFailure>,
+    pub fair_run: Option<Trace>,
+    pub replayed: bool,
+    pub times: Times,
+    pub worker: Option<WorkerInfo>,
+    pub worker_peak_kib: Option<u64>,
+}
+
+impl EngineReport {
+    fn new(verdict: Verdict) -> Self {
+        EngineReport {
+            verdict, failure: None, fair_run: None, replayed: false,
+            times: Times::default(), worker: None, worker_peak_kib: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consensus {
+    Agree,
+    Disagree,
+    Incomplete,
+}
+
+#[derive(Clone, Debug)]
+pub struct BackendReport {
+    pub backend: Backend,
+    pub verdict: Verdict,
+    pub consensus: Option<Consensus>,
+    pub rattle: Option<EngineReport>,
+    pub lasso: Option<EngineReport>,
+    pub bundle: Option<String>,
+    pub bundle_error: Option<String>,
+}
+
+impl BackendReport {
+    pub fn is_verified(&self) -> bool {
+        self.verdict == Verdict::Verified
+    }
+
+    pub fn trace(&self) -> Option<&Trace> {
+        match &self.verdict {
+            Verdict::Violated(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+fn combine(a: &Verdict, b: &Verdict) -> (Verdict, Consensus) {
+    use Verdict::*;
+    for v in [a, b] {
+        match v {
+            Verified | Violated(_) | Inconclusive(Reason::NoFairBehavior) => (),
+            Inconclusive(_) => return (v.clone(), Consensus::Incomplete),
+            _ => return (Inconclusive(Reason::Internal("unexpected LTL verdict".into())), Consensus::Incomplete),
+        }
+    }
+    if a == b || matches!((a, b), (Violated(_), Violated(_))) {
+        (a.clone(), Consensus::Agree)
+    } else {
+        (Inconclusive(Reason::Internal("Rattle and Lasso disagree".into())), Consensus::Disagree)
+    }
+}
+
+enum Feasible {
+    Unknown,
+    Yes(Option<Trace>),
+    No,
+}
+
+type Replay<'m, M> = fn(&Graph<'m, M>, &Trace) -> bool;
+
+/// Keep a loaded graph, fairness assumptions and previously evaluated predicates across queries.
+pub struct Session<'g, 'm, M: Model> {
+    native: Assuming<'g, 'm, M>,
+    backend: Backend,
+    options: LassoOptions,
+    replay: Option<Replay<'m, M>>,
+    columns: Columns<M::State, M::Action>,
+    feasible: Feasible,
+    worker: Option<Worker>,
+    graph_id: u64,
+    query_id: u64,
+}
+
+impl<'g, 'm, M: Model> Assuming<'g, 'm, M> {
+    pub fn with_backend(self, backend: Backend, options: LassoOptions) -> Session<'g, 'm, M> {
+        Session {
+            native: self, backend, options, replay: None,
+            columns: Columns::new(), feasible: Feasible::Unknown,
+            worker: None, graph_id: 0, query_id: 0,
+        }
+    }
+}
+
+impl<'m, M: Model> Graph<'m, M> {
+    pub fn check_with_backend(
+        &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>], backend: Backend,
+    ) -> BackendReport {
+        self.assuming(fs).with_backend(backend, LassoOptions::default()).check(p)
+    }
+}
+
+impl<'g, 'm, M: Model> Session<'g, 'm, M> {
+    pub fn replaying(mut self) -> Self
+    where
+        M::State: PartialEq,
+        M::Action: Clone + PartialEq,
+    {
+        self.replay = Some(Graph::replay);
+        self
+    }
+
+    pub fn check(&mut self, p: &Formula<M::State, M::Action>) -> BackendReport {
+        self.check_with(p, self.backend)
+    }
+
+    pub fn check_with(&mut self, p: &Formula<M::State, M::Action>, backend: Backend) -> BackendReport {
+        let mut rattle = None;
+        let mut lasso = None;
+        if backend != Backend::Lasso {
+            let start = Instant::now();
+            let mut report = EngineReport::new(self.native.check(p));
+            report.times.check = start.elapsed();
+            if let (Verdict::Violated(t), Some(replay)) = (&report.verdict, self.replay) {
+                let validate = Instant::now();
+                report.replayed = replay(self.native.graph, t);
+                report.times.validate = validate.elapsed();
+                if !report.replayed {
+                    report.verdict = Verdict::Inconclusive(Reason::Internal("Rattle replay failed".into()));
+                }
+            }
+            report.times.total = start.elapsed();
+            rattle = Some(report);
+        }
+        if backend != Backend::Rattle {
+            let start = Instant::now();
+            let mut report = EngineReport::new(Verdict::Inconclusive(Reason::Cancelled));
+            match self.decide(p, &mut report) {
+                Ok(v) => {
+                    report.replayed = self.replay.is_some() && matches!(v, Verdict::Violated(_));
+                    report.verdict = v;
+                }
+                Err(failure) => {
+                    if !matches!(failure, LassoFailure::Unsupported(_)) {
+                        self.worker = None;
+                        self.feasible = Feasible::Unknown;
+                        if matches!(failure, LassoFailure::Impure(_)) {
+                            self.columns = Columns::new();
+                        }
+                    }
+                    report.verdict = Verdict::Inconclusive(failure.reason());
+                    report.failure = Some(failure);
+                }
+            }
+            if let Some(worker) = &self.worker {
+                report.worker_peak_kib = worker.peak_kib();
+            }
+            report.times.total = start.elapsed();
+            lasso = Some(report);
+        }
+        let (verdict, consensus) = match (&rattle, &lasso) {
+            (Some(a), Some(b)) => {
+                let (v, c) = combine(&a.verdict, &b.verdict);
+                (v, Some(c))
+            }
+            (Some(r), None) | (None, Some(r)) => (r.verdict.clone(), None),
+            _ => (Verdict::Inconclusive(Reason::Internal("no backend".into())), None),
+        };
+        let mut report = BackendReport { backend, verdict, consensus, rattle, lasso, bundle: None, bundle_error: None };
+        if let (Some(directory), Some(engine)) = (&self.options.bundles, &report.lasso) {
+            if consensus == Some(Consensus::Disagree) || matches!(engine.failure, Some(LassoFailure::InvalidTrace(_))) {
+                match self.save(directory, p, &report) {
+                    Ok(path) => report.bundle = Some(path),
+                    Err(error) => report.bundle_error = Some(error),
+                }
+            }
+        }
+        report
+    }
+
+    fn limits(&self) -> Result<Limits, LassoFailure> {
+        let mut limits = self.native.graph.limits.clone();
+        if let Some(time) = self.options.timeout {
+            if let Some(t) = Instant::now().checked_add(time) {
+                limits.deadline = Some(limits.deadline.unwrap_or(t).min(t));
+            }
+        }
+        limits.poll()?;
+        for (limit, name) in [
+            (limits.product_nodes, "product_nodes"), (limits.product_edges, "product_edges"),
+            (limits.bytes, "bytes"),
+        ] {
+            if limit.is_some() {
+                return Err(LassoFailure::Unsupported(format!("Lasso cannot enforce Limits::{}", name)));
+            }
+        }
+        Ok(limits)
+    }
+
+    pub fn warm_up(&mut self) -> Result<WorkerInfo, LassoFailure> {
+        let limits = self.limits()?;
+        self.connect(&limits, &mut Times::default())
+    }
+
+    fn connect(&mut self, limits: &Limits, times: &mut Times) -> Result<WorkerInfo, LassoFailure> {
+        if let Some(worker) = &self.worker {
+            return Ok(worker.info.clone());
+        }
+        let start = Instant::now();
+        let mut worker = Worker::start(&self.options, limits)?;
+        times.startup = start.elapsed();
+        self.graph_id = random()?;
+        let ids = (worker.session, self.graph_id, self.query_id);
+        let encode = Instant::now();
+        let frame = worker::graph(ids, self.native.graph, limits)?;
+        times.encode += encode.elapsed();
+        let wait = Instant::now();
+        times.load = worker.load(&frame, ids, self.native.graph, limits)?;
+        times.transport += wait.elapsed().saturating_sub(times.load);
+        let info = worker.info.clone();
+        self.worker = Some(worker);
+        Ok(info)
+    }
+
+    fn ask(
+        &mut self, nodes: Option<&[Node]>, limits: &Limits, times: &mut Times,
+    ) -> Result<Option<Trace>, LassoFailure> {
+        let Some(worker) = &mut self.worker else {
+            return Err(LassoFailure::Exited("no active session".into()));
+        };
+        self.query_id = self.query_id.checked_add(1)
+            .ok_or_else(|| LassoFailure::Unsupported("query id exhausted".into()))?;
+        let ids = (worker.session, self.graph_id, self.query_id);
+        let encode = Instant::now();
+        let mut frames = Vec::new();
+        if worker.epoch != self.columns.epoch {
+            worker.sent = worker.sent.min(self.native.fs.len() * 2);
+            frames.push(worker::keep(ids, worker.sent));
+            worker.epoch = self.columns.epoch;
+        }
+        for i in worker.sent..self.columns.all.len() {
+            limits.poll()?;
+            frames.push(worker::column(ids, i, &self.columns.all[i]));
+        }
+        worker.sent = self.columns.all.len();
+        frames.push(worker::query(ids, self.native.fs, nodes));
+        times.encode += encode.elapsed();
+        let wait = Instant::now();
+        let answer = worker.check(&frames, ids, limits)?;
+        times.parse += answer.parse;
+        times.check += answer.check;
+        times.transport += wait.elapsed().saturating_sub(answer.parse + answer.check);
+        Ok(answer.trace)
+    }
+
+    fn decide(
+        &mut self, p: &Formula<M::State, M::Action>, report: &mut EngineReport,
+    ) -> Result<Verdict, LassoFailure> {
+        let limits = self.limits()?;
+        let mut query = Query::new(p)?;
+        report.worker = Some(self.connect(&limits, &mut report.times)?);
+        let evaluate = Instant::now();
+        self.columns.prepare(self.native.graph, self.native.fs, &mut query, &limits)?;
+        report.times.evaluate = evaluate.elapsed();
+        if let Some(trace) = self.ask(Some(&query.nodes), &limits, &mut report.times)? {
+            let start = Instant::now();
+            self.validate(&trace, Some(p), &query.atoms, &limits)?;
+            report.times.validate = start.elapsed();
+            if matches!(self.feasible, Feasible::Unknown) {
+                self.feasible = Feasible::Yes(None);
+            }
+            return Ok(Verdict::Violated(trace));
+        }
+        // A universal implication is vacuous if no execution satisfies the assumptions.
+        if !self.native.fs.is_empty() && matches!(self.feasible, Feasible::Unknown) {
+            self.feasible = match self.ask(None, &limits, &mut report.times)? {
+                Some(t) => {
+                    let start = Instant::now();
+                    self.validate(&t, None, &[], &limits)?;
+                    report.times.validate = start.elapsed();
+                    Feasible::Yes(Some(t))
+                }
+                None => Feasible::No,
+            };
+        }
+        limits.poll()?;
+        match &self.feasible {
+            Feasible::No => return Ok(Verdict::Inconclusive(Reason::NoFairBehavior)),
+            Feasible::Yes(t) => report.fair_run = t.clone(),
+            Feasible::Unknown => (),
+        }
+        Ok(Verdict::Verified)
+    }
+
+    fn validate(
+        &self, t: &Trace, p: Option<&Formula<M::State, M::Action>>,
+        atoms: &[Formula<M::State, M::Action>], limits: &Limits,
+    ) -> Result<(), LassoFailure> {
+        let (g, fs) = (self.native.graph, self.native.fs);
+        if t.cycle.is_empty() || !g.connected(t) {
+            return Err(LassoFailure::InvalidTrace("not a rooted lasso over graph slots".into()));
+        }
+        limits.poll()?;
+        let fair = g.fair(t, fs);
+        let refutes = match p {
+            Some(p) => g.holds(t, p) == Some(false),
+            None => true,
+        };
+        self.columns.audit(g, fs, atoms, t, limits)?;
+        if !fair || !refutes {
+            return Err(LassoFailure::InvalidTrace("violates fairness or satisfies the property".into()));
+        }
+        if let Some(replay) = self.replay {
+            if !replay(g, t) {
+                return Err(LassoFailure::InvalidTrace("model replay failed".into()));
+            }
+        }
+        limits.poll()?;
+        Ok(())
+    }
+}

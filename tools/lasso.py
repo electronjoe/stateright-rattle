@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Run a Rattle application with access to the local Stateright-TL Lasso worker.
+
+    tools/lasso.py [--worker PATH] -- bin/test-lasso
+
+Rattle currently has no std::process::Command. Each authenticated loopback
+connection gets a fresh worker whose stdin and stdout are that socket. The
+supervisor never interprets a graph, query or reply and takes no executable
+names or arguments from the socket.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+
+
+DIGEST = "1241742721-43961"
+
+
+def locate(worker):
+    supplied = worker or os.environ.get("STATERIGHT_LASSO")
+    if supplied:
+        return Path(supplied).absolute()
+    base = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".local" / "share"
+    return base / "stateright-lasso" / DIGEST / "stateright-lasso"
+
+
+class Session(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = self.request
+        conn.settimeout(1)
+        prefix = bytearray()
+        try:
+            while len(prefix) < len(self.server.token):
+                chunk = conn.recv(len(self.server.token) - len(prefix))
+                if not chunk:
+                    return
+                prefix.extend(chunk)
+            if not secrets.compare_digest(prefix, self.server.token):
+                return
+            conn.settimeout(None)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                worker = subprocess.Popen([self.server.worker], stdin=conn, stdout=conn)
+            except OSError as exc:
+                print(f"Lasso startup failed: {exc}", file=sys.stderr)
+                conn.sendall(struct.pack("<I", 0))
+                return
+            try:
+                conn.sendall(struct.pack("<I", worker.pid))
+                # A closed client must reap even a worker stuck in a search or a blocked write.
+                events = select.poll()
+                events.register(conn, select.POLLRDHUP | select.POLLERR | select.POLLHUP)
+                while not self.server.done.is_set() and worker.poll() is None:
+                    if events.poll(20):
+                        break
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.wait()
+        except (ConnectionError, TimeoutError):
+            pass
+
+
+class Launcher(socketserver.ThreadingTCPServer):
+    request_queue_size = 64
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", help="explicit worker path, ahead of STATERIGHT_LASSO")
+    parser.add_argument("program", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.program[:1] == ["--"]:
+        args.program.pop(0)
+    if not args.program:
+        parser.error("expected -- PROGRAM [ARG...]")
+    with Launcher(("127.0.0.1", 0), Session) as server:
+        server.worker = locate(args.worker)
+        server.done = threading.Event()
+        server.token = secrets.token_hex(32).encode("ascii")
+        env = dict(os.environ, STATERIGHT_LASSO=str(server.worker),
+                   SR_LASSO_PORT=str(server.server_address[1]),
+                   SR_LASSO_TOKEN=server.token.decode("ascii"))
+        listener = threading.Thread(target=server.serve_forever, args=(0.05,))
+        listener.start()
+        try:
+            return subprocess.call(args.program, env=env)
+        finally:
+            server.done.set()
+            server.shutdown()
+            listener.join()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

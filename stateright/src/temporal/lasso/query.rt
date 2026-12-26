@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+//! Topological formula numbering and cached bit columns, following Stateright-TL's lasso/query.rs.
+
+use super::{Fairness, Formula, Graph, LassoFailure, Limits, Model, Trace};
+use super::super::ltl::Expr;
+use std::collections::HashMap;
+
+pub(super) type Node = (u8, u32, u32);
+
+pub(super) struct Query<S, A> {
+    pub nodes: Vec<Node>,
+    pub atoms: Vec<Formula<S, A>>,
+    // Keyed by the identity of the shared expression, never its name.
+    seen: HashMap<usize, (u32, usize, usize)>,
+}
+
+impl<S, A> Query<S, A> {
+    pub fn new(p: &Formula<S, A>) -> Result<Self, LassoFailure> {
+        let mut q = Query { nodes: Vec::new(), atoms: Vec::new(), seen: HashMap::new() };
+        q.visit(p, 0)?;
+        Ok(q)
+    }
+
+    // Return the node number, height and expanded size. Lean expands sharing during rewriting.
+    fn visit(&mut self, f: &Formula<S, A>, depth: usize) -> Result<(u32, usize, usize), LassoFailure> {
+        let deep = || LassoFailure::Unsupported("formula depth exceeds 256".into());
+        if depth > 256 {
+            return Err(deep());
+        }
+        if let Some(&known) = self.seen.get(&f.address()) {
+            if depth + known.1 > 256 {
+                return Err(deep());
+            }
+            return Ok(known);
+        }
+        let (op, left, right) = match &*f.0 {
+            Expr::Constant(b) => (*b as u8, None, None),
+            Expr::Atom(..) => (2, None, None),
+            Expr::Not(a) => (3, Some(a), None),
+            Expr::And(a, b) => (4, Some(a), Some(b)),
+            Expr::Or(a, b) => (5, Some(a), Some(b)),
+            Expr::Next(a) => (6, Some(a), None),
+            Expr::Until(a, b) => (7, Some(a), Some(b)),
+            Expr::Release(a, b) => (8, Some(a), Some(b)),
+        };
+        let mut height = 0;
+        let mut size = 1;
+        let mut refs = [0u32; 2];
+        for (i, part) in [left, right].into_iter().enumerate() {
+            if let Some(part) = part {
+                let (number, h, n) = self.visit(part, depth + 1)?;
+                refs[i] = number;
+                height = height.max(h + 1);
+                size += n;
+            }
+        }
+        if size > 16384 {
+            return Err(LassoFailure::Unsupported("expanded formula exceeds 16384 nodes".into()));
+        }
+        if op == 2 {
+            refs[0] = self.atoms.len() as u32;
+            self.atoms.push(f.clone());
+        }
+        let result = (self.nodes.len() as u32, height, size);
+        self.seen.insert(f.address(), result);
+        self.nodes.push((op, refs[0], refs[1]));
+        Ok(result)
+    }
+}
+
+pub(super) struct Column {
+    pub steps: bool,
+    pub bits: Vec<u8>,
+    n: usize,
+}
+
+impl Column {
+    fn new(steps: bool) -> Self {
+        Column { steps, bits: Vec::new(), n: 0 }
+    }
+
+    fn push(&mut self, value: bool) {
+        if self.n % 8 == 0 {
+            self.bits.push(0);
+        }
+        self.bits[self.n / 8] |= (value as u8) << (self.n % 8);
+        self.n += 1;
+    }
+
+    fn get(&self, index: usize) -> bool {
+        self.bits[index / 8] & (1 << (index % 8)) != 0
+    }
+}
+
+pub(super) struct Columns<S, A> {
+    pub all: Vec<Column>,
+    // Retain formulas while cached, preventing address recycling.
+    pub(super) atoms: HashMap<usize, (Formula<S, A>, usize)>,
+    atom_bytes: usize,
+    offsets: Vec<usize>,
+    pub epoch: usize,
+}
+
+impl<S, A> Columns<S, A> {
+    pub fn new() -> Self {
+        Columns {
+            all: Vec::new(), atoms: HashMap::new(), atom_bytes: 0,
+            offsets: Vec::new(), epoch: 0,
+        }
+    }
+
+    pub fn prepare<M: Model<State = S, Action = A>>(
+        &mut self, g: &Graph<M>, fs: &[Fairness<S, A>], q: &mut Query<S, A>, limits: &Limits,
+    ) -> Result<(), LassoFailure> {
+        if fs.len() > (u32::MAX as usize - 16384) / 2 {
+            return Err(LassoFailure::Unsupported("too many fairness classes".into()));
+        }
+        if self.offsets.is_empty() {
+            let mut offsets = Vec::new();
+            let mut start = 0;
+            for row in &g.out {
+                offsets.push(start);
+                start += row.len();
+            }
+            let mut columns = Vec::new();
+            for class in fs {
+                let mut enabled = Column::new(false);
+                let mut taken = Column::new(true);
+                for (state, row) in g.states.iter().zip(&g.out) {
+                    limits.poll()?;
+                    let mut any = false;
+                    for e in row {
+                        let hit = match &e.action {
+                            Some(a) => (class.taken)(state, a, &g.states[e.to]),
+                            None => false,
+                        };
+                        any |= hit;
+                        taken.push(hit);
+                    }
+                    enabled.push(match &class.enabled {
+                        Some(test) => test(state),
+                        None => any,
+                    });
+                }
+                columns.push(enabled);
+                columns.push(taken);
+            }
+            self.all = columns;
+            self.offsets = offsets;
+        }
+        if self.atoms.len() > 4096 || self.atom_bytes > 256 << 20 {
+            self.all.truncate(2 * fs.len());
+            self.atoms.clear();
+            self.atom_bytes = 0;
+            self.epoch += 1;
+        }
+        for node in &mut q.nodes {
+            if node.0 != 2 {
+                continue;
+            }
+            let f = &q.atoms[node.1 as usize];
+            if let Some((_, i)) = self.atoms.get(&f.address()) {
+                node.1 = *i as u32;
+                continue;
+            }
+            let Expr::Atom(_, test, local) = &*f.0 else {
+                return Err(LassoFailure::Protocol("missing atom".into()));
+            };
+            let mut column = Column::new(!*local);
+            for (state, row) in g.states.iter().zip(&g.out) {
+                limits.poll()?;
+                if *local {
+                    column.push(test(state, None, state));
+                } else {
+                    for e in row {
+                        column.push(test(state, e.action.as_ref(), &g.states[e.to]));
+                    }
+                }
+            }
+            node.1 = self.all.len() as u32;
+            self.atoms.insert(f.address(), (f.clone(), self.all.len()));
+            self.atom_bytes += column.bits.len();
+            self.all.push(column);
+        }
+        Ok(())
+    }
+
+    /// Only call after checking all edge slots. Unrelated cached atoms must stay unevaluated.
+    pub fn audit<M: Model<State = S, Action = A>>(
+        &self, g: &Graph<M>, fs: &[Fairness<S, A>], atoms: &[Formula<S, A>],
+        trace: &Trace, limits: &Limits,
+    ) -> Result<(), LassoFailure> {
+        for &(s, k) in trace.prefix.iter().chain(&trace.cycle) {
+            limits.poll()?;
+            let at = self.offsets[s] + k;
+            let edge = &g.out[s][k];
+            let (a, b) = (&g.states[s], &g.states[edge.to]);
+            for f in atoms {
+                if let Expr::Atom(name, test, local) = &*f.0 {
+                    let column = &self.all[self.atoms[&f.address()].1];
+                    if test(a, edge.action.as_ref(), b) != column.get(if *local { s } else { at }) {
+                        return Err(LassoFailure::Impure(name.clone()));
+                    }
+                }
+            }
+            for (i, class) in fs.iter().enumerate() {
+                let taken = match &edge.action {
+                    Some(action) => (class.taken)(a, action, b),
+                    None => false,
+                };
+                let different = match &class.enabled {
+                    Some(test) => test(a) != self.all[2 * i].get(s),
+                    None => false,
+                };
+                if different || taken != self.all[2 * i + 1].get(at) {
+                    return Err(LassoFailure::Impure(class.name.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+}

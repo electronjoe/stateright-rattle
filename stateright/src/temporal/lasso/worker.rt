@@ -1,0 +1,360 @@
+#![dialect(Rust)]
+//! Binary protocol v1 from Stateright-TL's integration/lasso-worker/PROTOCOL.md.
+//! The launcher supplies a private worker stream. All graph and verdict processing is here.
+
+use super::query::{Column, Node};
+use super::{Fairness, Graph, LASSO_REVISION, LassoFailure, LassoOptions, Limits, Model, Reason, Trace, WorkerInfo};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
+
+pub(super) const SOURCES: &str = "1241742721-43961";
+pub(super) type Ids = (u64, u64, u64);
+
+pub(super) fn random() -> Result<u64, LassoFailure> {
+    let mut bytes = [0; 8];
+    if std::os::linux::getrandom(&mut bytes, 0) != 8 {
+        return Err(LassoFailure::Start("cannot allocate a session identifier".into()));
+    }
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn frame(kind: u8, ids: Ids) -> Vec<u8> {
+    let mut out = vec![0; 8];
+    out.push(kind);
+    for n in [ids.0, ids.1, ids.2] {
+        out.extend(n.to_le_bytes());
+    }
+    out
+}
+
+fn finish(mut out: Vec<u8>) -> Vec<u8> {
+    let len = (out.len() - 8) as u64;
+    out[..8].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+pub(super) fn hello(ids: Ids) -> Vec<u8> {
+    let mut out = frame(1, ids);
+    out.extend_from_slice(b"stateright-lasso");
+    out.extend(1u32.to_le_bytes());
+    finish(out)
+}
+
+pub(super) fn graph<M: Model>(ids: Ids, g: &Graph<M>, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
+    let large = || LassoFailure::Unsupported("graph exceeds Lasso protocol bounds".into());
+    let (states, edges, roots) = (g.states.len(), g.stats.edges, g.roots.len());
+    let bytes = 49u128 + 4 * (states as u128 + edges as u128 + roots as u128) + (edges as u128 + 7) / 8;
+    if bytes > 16u128 << 30 {
+        return Err(large());
+    }
+    let mut out = frame(2, ids);
+    for n in [states, edges, roots] {
+        out.extend((n as u64).to_le_bytes());
+    }
+    for &root in &g.roots {
+        out.extend(u32::try_from(root).map_err(|_| large())?.to_le_bytes());
+    }
+    for row in &g.out {
+        out.extend(u32::try_from(row.len()).map_err(|_| large())?.to_le_bytes());
+    }
+    let mut stutters = vec![0u8; (edges + 7) / 8];
+    let mut i = 0;
+    for row in &g.out {
+        limits.poll()?;
+        for e in row {
+            out.extend(u32::try_from(e.to).map_err(|_| large())?.to_le_bytes());
+            if e.action.is_none() {
+                stutters[i / 8] |= 1 << (i % 8);
+            }
+            i += 1;
+        }
+    }
+    out.extend(stutters);
+    Ok(finish(out))
+}
+
+pub(super) fn column(ids: Ids, index: usize, c: &Column) -> Vec<u8> {
+    let mut out = frame(3, ids);
+    out.extend((index as u32).to_le_bytes());
+    out.push(c.steps as u8);
+    out.extend_from_slice(&c.bits);
+    finish(out)
+}
+
+pub(super) fn keep(ids: Ids, count: usize) -> Vec<u8> {
+    let mut out = frame(4, ids);
+    out.extend((count as u32).to_le_bytes());
+    finish(out)
+}
+
+pub(super) fn query<S, A>(ids: Ids, fs: &[Fairness<S, A>], nodes: Option<&[Node]>) -> Vec<u8> {
+    let mut out = frame(5, ids);
+    out.push(nodes.is_none() as u8);
+    out.extend((fs.len() as u32).to_le_bytes());
+    for (i, class) in fs.iter().enumerate() {
+        out.push(class.strong as u8);
+        out.extend(((2 * i) as u32).to_le_bytes());
+        out.extend(((2 * i + 1) as u32).to_le_bytes());
+    }
+    let nodes = nodes.unwrap_or(&[]);
+    out.extend((nodes.len() as u32).to_le_bytes());
+    for &(op, a, b) in nodes {
+        out.push(op);
+        out.extend(a.to_le_bytes());
+        out.extend(b.to_le_bytes());
+    }
+    finish(out)
+}
+
+pub(super) fn end(ids: Ids) -> Vec<u8> {
+    finish(frame(6, ids))
+}
+
+fn invalid(message: &str) -> LassoFailure {
+    LassoFailure::Protocol(message.into())
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], LassoFailure> {
+        if count > self.0.len() {
+            return Err(invalid("truncated payload"));
+        }
+        let head = &self.0[..count];
+        self.0 = &self.0[count..];
+        Ok(head)
+    }
+
+    fn byte(&mut self) -> Result<u8, LassoFailure> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, LassoFailure> {
+        let mut bytes = [0; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Result<u64, LassoFailure> {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn text(&mut self) -> Result<String, LassoFailure> {
+        let length = self.u32()?;
+        String::from_utf8(self.take(length as usize)?.to_vec()).map_err(|_| invalid("invalid UTF-8"))
+    }
+
+    fn end(&self) -> Result<(), LassoFailure> {
+        if !self.0.is_empty() {
+            return Err(invalid("trailing bytes"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Answer {
+    pub trace: Option<Trace>,
+    pub parse: Duration,
+    pub check: Duration,
+}
+
+fn answer(payload: &[u8]) -> Result<Answer, LassoFailure> {
+    let mut input = Reader(payload);
+    let parse = Duration::from_nanos(input.u64()?);
+    let check = Duration::from_nanos(input.u64()?);
+    let outcome = input.byte()?;
+    let _explored = input.u64()?;
+    let (prefix_len, cycle_len) = (input.u64()?, input.u64()?);
+    if prefix_len.checked_add(cycle_len).and_then(|n| n.checked_mul(8)) != Some(input.0.len() as u64) {
+        return Err(invalid("inconsistent trace lengths"));
+    }
+    let trace = match outcome {
+        0 if prefix_len == 0 && cycle_len == 0 => None,
+        1 => {
+            let mut prefix = Vec::new();
+            let mut cycle = Vec::new();
+            for _ in 0..prefix_len {
+                prefix.push((input.u32()? as usize, input.u32()? as usize));
+            }
+            for _ in 0..cycle_len {
+                cycle.push((input.u32()? as usize, input.u32()? as usize));
+            }
+            let Some(&(start, _)) = prefix.first().or(cycle.first()) else {
+                return Err(invalid("empty counterexample"));
+            };
+            Some(Trace { start, prefix, cycle })
+        }
+        _ => return Err(invalid("invalid worker outcome")),
+    };
+    input.end()?;
+    Ok(Answer { trace, parse, check })
+}
+
+fn channel_error(e: std::io::Error) -> LassoFailure {
+    LassoFailure::Exited(e.to_string())
+}
+
+fn retry(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
+}
+
+fn send(stream: &mut TcpStream, bytes: &[u8], limits: &Limits) -> Result<(), LassoFailure> {
+    let mut i = 0;
+    while i < bytes.len() {
+        limits.poll()?;
+        match stream.write(&bytes[i..]) {
+            Ok(0) => return Err(LassoFailure::Exited("input closed".into())),
+            Ok(n) => i += n,
+            Err(e) if retry(&e) => (),
+            Err(e) => return Err(channel_error(e)),
+        }
+    }
+    Ok(())
+}
+
+fn receive(stream: &mut TcpStream, n: usize, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
+    // Allocate only as data arrives, including for a fraudulent one-GiB length.
+    let mut result = Vec::new();
+    let mut chunk = [0; 16384];
+    while result.len() < n {
+        limits.poll()?;
+        let count = chunk.len().min(n - result.len());
+        match stream.read(&mut chunk[..count]) {
+            Ok(0) => return Err(LassoFailure::Exited("output closed".into())),
+            Ok(k) => result.extend_from_slice(&chunk[..k]),
+            Err(e) if retry(&e) => (),
+            Err(e) => return Err(channel_error(e)),
+        }
+    }
+    limits.poll()?;
+    Ok(result)
+}
+
+pub(super) struct Worker {
+    stream: TcpStream,
+    pid: u32,
+    pub info: WorkerInfo,
+    pub session: u64,
+    pub sent: usize,
+    pub epoch: usize,
+}
+
+impl Worker {
+    pub fn start(options: &LassoOptions, limits: &Limits) -> Result<Self, LassoFailure> {
+        let mut limits = limits.clone();
+        let patience = Instant::now() + Duration::from_secs(60);
+        limits.deadline = Some(limits.deadline.unwrap_or(patience).min(patience));
+        let missing = || LassoFailure::Missing("launch the application with tools/lasso.py".into());
+        let path = std::env::var("STATERIGHT_LASSO").map_err(|_| missing())?;
+        if !std::fs::metadata(path.as_str()).is_ok_and(|meta| meta.is_file()) {
+            return Err(LassoFailure::Missing(path));
+        }
+        if let Some(expected) = &options.executable {
+            let same = std::fs::canonicalize(expected.as_str()).is_ok_and(|a| {
+                std::fs::canonicalize(path.as_str()).is_ok_and(|b| a == b)
+            });
+            if !same {
+                return Err(LassoFailure::Missing(format!("launch with --worker {}", expected)));
+            }
+        }
+        let port = std::env::var("SR_LASSO_PORT").ok().and_then(|p| p.parse::<u16>().ok())
+            .ok_or_else(missing)?;
+        let token = std::env::var("SR_LASSO_TOKEN").map_err(|_| missing())?;
+        if token.len() != 64 {
+            return Err(missing());
+        }
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        limits.poll()?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+            .map_err(|e| LassoFailure::Start(e.to_string()))?;
+        stream.set_nodelay(true).map_err(channel_error)?;
+        let timeout = Some(Duration::from_millis(10));
+        stream.set_read_timeout(timeout).map_err(channel_error)?;
+        stream.set_write_timeout(timeout).map_err(channel_error)?;
+        send(&mut stream, token.as_bytes(), &limits)?;
+        let pid = Reader(&receive(&mut stream, 4, &limits)?).u32()?;
+        if pid == 0 {
+            return Err(LassoFailure::Start(format!("could not execute {}", path)));
+        }
+        let session = random()?;
+        let ids = (session, 0, 0);
+        send(&mut stream, &hello(ids), &limits)?;
+        let data = match reply(&mut stream, ids, 129, &limits) {
+            Err(LassoFailure::Rejected(m)) => return Err(LassoFailure::Incompatible(m)),
+            r => r?,
+        };
+        let mut p = Reader(&data);
+        let protocol = p.u32()?;
+        if protocol != 1 {
+            return Err(LassoFailure::Incompatible(format!("expected protocol 1, received {}", protocol)));
+        }
+        let info = WorkerInfo {
+            executable: path, protocol, lasso: p.text()?, lean: p.text()?, sources: p.text()?, target: p.text()?,
+        };
+        p.end()?;
+        if info.lasso != LASSO_REVISION || info.sources != SOURCES {
+            return Err(LassoFailure::Incompatible("Lasso revision or worker sources differ".into()));
+        }
+        Ok(Worker { stream, pid, info, session, sent: 0, epoch: 0 })
+    }
+
+    pub fn peak_kib(&self) -> Option<u64> {
+        let file = format!("/proc/{}/status", self.pid);
+        let text = std::fs::read_to_string(file.as_str()).ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                return rest.trim().strip_suffix(" kB")?.trim().parse().ok();
+            }
+        }
+        None
+    }
+
+    pub fn load<M: Model>(
+        &mut self, bytes: &[u8], ids: Ids, g: &Graph<M>, limits: &Limits,
+    ) -> Result<Duration, LassoFailure> {
+        send(&mut self.stream, bytes, limits)?;
+        let data = reply(&mut self.stream, ids, 130, limits)?;
+        let mut p = Reader(&data);
+        if p.u64()? != g.states.len() as u64 || p.u64()? != g.stats.edges as u64 {
+            return Err(invalid("worker loaded different graph counts"));
+        }
+        let time = Duration::from_nanos(p.u64()?);
+        p.end()?;
+        Ok(time)
+    }
+
+    pub fn check(&mut self, frames: &[Vec<u8>], ids: Ids, limits: &Limits) -> Result<Answer, LassoFailure> {
+        for f in frames {
+            send(&mut self.stream, f, limits)?;
+        }
+        answer(&reply(&mut self.stream, ids, 133, limits)?)
+    }
+}
+
+fn reply(stream: &mut TcpStream, ids: Ids, kind: u8, limits: &Limits) -> Result<Vec<u8>, LassoFailure> {
+    let n = Reader(&receive(stream, 8, limits)?).u64()?;
+    if n < 25 || n > 1 << 30 {
+        return Err(invalid("invalid frame length"));
+    }
+    let head = receive(stream, 25, limits)?;
+    let mut p = Reader(&head);
+    let got = p.byte()?;
+    if (p.u64()?, p.u64()?, p.u64()?) != ids {
+        return Err(invalid("answer to another request"));
+    }
+    if got != kind && got != 255 {
+        return Err(invalid("unexpected frame kind"));
+    }
+    let payload = receive(stream, (n - 25) as usize, limits)?;
+    if got == 255 {
+        let mut p = Reader(&payload);
+        let message = p.text()?;
+        p.end()?;
+        return Err(LassoFailure::Rejected(message));
+    }
+    Ok(payload)
+}

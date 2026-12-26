@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+//! Per-engine reports and reproducible Lasso request bundles, following Stateright-TL.
+
+use super::{BackendReport, EngineReport, Formula, LASSO_REVISION, Limits, Model, Query, Reason, Session, Trace, Verdict, worker};
+use super::super::ltl::Expr;
+use sr_json::Value as V;
+use std::fmt::{self, Display, Formatter};
+use std::fs;
+use std::time::Duration;
+
+fn trace(t: &Trace) -> V {
+    let hops = |steps: &[(usize, usize)]| V::List(steps.iter()
+        .map(|&(s, k)| V::List(vec![V::number(s), V::number(k)])).collect());
+    V::object(vec![
+        ("start", V::number(t.start)), ("prefix", hops(&t.prefix)), ("cycle", hops(&t.cycle)),
+    ])
+}
+
+fn verdict(v: &Verdict) -> V {
+    match v {
+        Verdict::Verified => V::text("Verified"),
+        Verdict::Unreachable => V::text("Unreachable"),
+        Verdict::Violated(t) => V::object(vec![("Violated", trace(t))]),
+        Verdict::Witness(t) => V::object(vec![("Witness", trace(t))]),
+        Verdict::Inconclusive(r) => {
+            let reason = match r {
+                Reason::Internal(s) => V::object(vec![("Internal", V::text(s))]),
+                Reason::Unsupported(s) => V::object(vec![("Unsupported", V::text(s))]),
+                _ => V::Text(format!("{:?}", r)),
+            };
+            V::object(vec![("Inconclusive", reason)])
+        }
+    }
+}
+
+impl EngineReport {
+    pub fn to_json(&self) -> V {
+        let t = &self.times;
+        let ms = |d: Duration| V::Other(format!("{}.{:06}", d.as_millis(), d.subsec_nanos() % 1_000_000));
+        let times = V::object(vec![
+            ("startup_ms", ms(t.startup)), ("evaluate_ms", ms(t.evaluate)),
+            ("encode_ms", ms(t.encode)), ("transport_ms", ms(t.transport)),
+            ("load_ms", ms(t.load)), ("parse_ms", ms(t.parse)), ("check_ms", ms(t.check)),
+            ("validate_ms", ms(t.validate)), ("total_ms", ms(t.total)),
+        ]);
+        let worker = self.worker.as_ref().map_or(V::Null, |w| V::object(vec![
+            ("executable", V::text(&w.executable)), ("protocol", V::number(w.protocol as usize)),
+            ("lasso", V::text(&w.lasso)), ("lean", V::text(&w.lean)),
+            ("sources", V::text(&w.sources)), ("target", V::text(&w.target)),
+        ]));
+        V::object(vec![
+            ("verdict", verdict(&self.verdict)),
+            ("failure", self.failure.as_ref().map_or(V::Null, |e| V::Text(format!("{:?}", e)))),
+            ("fair_run", self.fair_run.as_ref().map_or(V::Null, trace)),
+            ("replayed", V::Bool(self.replayed)), ("times", times), ("worker", worker),
+            ("worker_peak_kib", self.worker_peak_kib.map_or(V::Null, V::Uint)),
+        ])
+    }
+}
+
+impl BackendReport {
+    pub fn to_json(&self) -> V {
+        V::object(vec![
+            ("backend", V::Text(self.backend.to_string())), ("verdict", verdict(&self.verdict)),
+            ("consensus", self.consensus.map_or(V::Null, |c| V::Text(format!("{:?}", c)))),
+            ("rattle", self.rattle.as_ref().map_or(V::Null, EngineReport::to_json)),
+            ("lasso", self.lasso.as_ref().map_or(V::Null, EngineReport::to_json)),
+            ("bundle", self.bundle.clone().map_or(V::Null, V::Text)),
+            ("bundle_error", self.bundle_error.clone().map_or(V::Null, V::Text)),
+        ])
+    }
+}
+
+impl Display for BackendReport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}", self.backend, self.verdict)?;
+        for (name, engine) in [("rattle", &self.rattle), ("lasso", &self.lasso)] {
+            if let Some(e) = engine {
+                write!(f, "\n  {} {:?} ({} ms)", name, e.verdict, e.times.total.as_millis())?;
+            }
+        }
+        if let Some(path) = &self.bundle {
+            write!(f, "\n  record {}", path)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'g, 'm, M: Model> Session<'g, 'm, M> {
+    pub(super) fn save(
+        &self, directory: &str, p: &Formula<M::State, M::Action>, result: &BackendReport,
+    ) -> Result<String, String> {
+        let (graph, fs) = (self.native.graph, self.native.fs);
+        let ids = (1, 1, 1);
+        let mut q = Query::new(p).map_err(|e| format!("{:?}", e))?;
+        let mut atoms = Vec::new();
+        for node in &mut q.nodes {
+            if node.0 == 2 {
+                let atom = &q.atoms[node.1 as usize];
+                let Some((_, n)) = self.columns.atoms.get(&atom.address()) else {
+                    return Err("missing predicate column".into());
+                };
+                node.1 = *n as u32;
+                if let Expr::Atom(name, _, state) = &*atom.0 {
+                    atoms.push(V::object(vec![
+                        ("column", V::number(*n)), ("name", V::text(name)), ("state", V::Bool(*state)),
+                    ]));
+                }
+            }
+        }
+        let mut request = worker::hello(ids);
+        request.extend(worker::graph(ids, graph, &Limits::none()).map_err(|e| format!("{:?}", e))?);
+        for (i, col) in self.columns.all.iter().enumerate() {
+            request.extend(worker::column(ids, i, col));
+        }
+        request.extend(worker::query(ids, fs, Some(&q.nodes)));
+        if !fs.is_empty() {
+            request.extend(worker::query(ids, fs, None));
+        }
+        request.extend(worker::end(ids));
+        let mut classes = Vec::new();
+        for (j, class) in fs.iter().enumerate() {
+            classes.push(V::object(vec![
+                ("name", V::text(&class.name)), ("strong", V::Bool(class.strong)),
+                ("enabled", V::number(2 * j)), ("taken", V::number(2 * j + 1)),
+            ]));
+        }
+        let mut rows = Vec::new();
+        for row in &graph.out {
+            rows.push(V::List(row.iter().map(|e| V::List(vec![
+                V::number(e.to), V::Bool(e.action.is_some()),
+            ])).collect()));
+        }
+        let nodes = q.nodes.iter().map(|&(op, a, b)| V::List(vec![
+            V::number(op as usize), V::number(a as usize), V::number(b as usize),
+        ])).collect();
+        let names = ["false", "true", "atom", "not", "and", "or", "next", "until", "release"];
+        let record = V::object(vec![
+            ("schema", V::text("stateright.lasso-bundle/1")), ("lasso", V::text(LASSO_REVISION)),
+            ("protocol", V::number(1)), ("sources", V::text(worker::SOURCES)),
+            ("reproduce", V::text("stateright-lasso < request.bin > response.bin")),
+            ("graph", V::object(vec![
+                ("mode", V::Text(format!("{:?}", graph.mode))),
+                ("initial", V::List(graph.roots.iter().copied().map(V::number).collect())),
+                ("stats", V::object(vec![
+                    ("states", V::number(graph.stats.states)), ("edges", V::number(graph.stats.edges)),
+                    ("depth", V::number(graph.stats.depth)), ("logical_bytes", V::number(graph.stats.logical_bytes)),
+                ])), ("rows", V::List(rows)),
+            ])),
+            ("query", V::object(vec![
+                ("operators", V::List(names.into_iter().map(V::text).collect())),
+                ("nodes", V::List(nodes)), ("atoms", V::List(atoms)), ("fairness", V::List(classes)),
+            ])),
+            ("report", result.to_json()),
+        ]);
+        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        let suffix = worker::random().map_err(|e| format!("{:?}", e))?;
+        let dir = format!("{}/query-{:016x}", directory, suffix);
+        fs::create_dir(dir.as_str()).map_err(|e| e.to_string())?;
+        let file = |name: &str| format!("{}/{}", dir, name);
+        fs::write(file("request.bin").as_str(), &request).map_err(|e| e.to_string())?;
+        fs::write(file("bundle.json").as_str(), record.render().as_bytes()).map_err(|e| e.to_string())?;
+        Ok(dir)
+    }
+}
