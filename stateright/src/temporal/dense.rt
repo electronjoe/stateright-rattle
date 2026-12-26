@@ -7,6 +7,9 @@ use crate::Model;
 const NEW: u8 = 0;
 const ACTIVE: u8 = 1;
 const DONE: u8 = 2;
+// A back edge has already been seen to this vertex. It no longer
+// matters whether a later edge to it is another back edge.
+const TARGET: u8 = 3;
 
 struct Colors(Vec<u8>);
 
@@ -63,7 +66,27 @@ pub fn dense_eventually<M: Model<State = usize>>(
         Ok(())
     };
     for avoiding in [false, true] {
-        colors.0.fill(0);
+        if avoiding {
+            // Every directed cycle contains a DFS back edge. If every
+            // target satisfies the goal, no avoiding cycle exists. Reuse
+            // the fourth color, without storing the graph or a new bitset.
+            // Skip this scan on sparse inputs or with a second-pass depth cap.
+            if limits.depth.is_none() && capacity <= stats.states.saturating_mul(2) {
+                let mut covered = true;
+                for v in 0..capacity {
+                    limits.poll()?;
+                    if colors.get(v) == TARGET && !p(v) {
+                        covered = false;
+                        break;
+                    }
+                }
+                if covered {
+                    limits.poll()?;
+                    return Ok((stats, Verdict::Verified));
+                }
+            }
+            colors.0.fill(0);
+        }
         for &start in &roots {
             valid(start)?;
             stack.push((start, 0));
@@ -72,7 +95,7 @@ pub fn dense_eventually<M: Model<State = usize>>(
                 let depth = stack.len() - 1;
                 let (v, k) = stack[depth];
                 if k == 0 {
-                    if colors.get(v) == DONE || (avoiding && p(v)) {
+                    if colors.get(v) >= DONE || (avoiding && p(v)) {
                         stack.pop();
                         continue;
                     }
@@ -114,7 +137,9 @@ pub fn dense_eventually<M: Model<State = usize>>(
                 }
                 if k == rows[depth].len() {
                     stack.pop();
-                    colors.set(v, DONE);
+                    if avoiding || colors.get(v) != TARGET {
+                        colors.set(v, DONE);
+                    }
                     continue;
                 }
                 let t = rows[depth][k];
@@ -122,7 +147,9 @@ pub fn dense_eventually<M: Model<State = usize>>(
                 let color = colors.get(t);
                 if color == NEW {
                     stack.push((t, 0));
-                } else if color == ACTIVE && avoiding {
+                } else if color == ACTIVE && !avoiding {
+                    colors.set(t, TARGET);
+                } else if color == ACTIVE {
                     let mut prefix: Vec<Hop> = Vec::new();
                     let mut cycle: Vec<Hop> = Vec::new();
                     for &(s, next) in &stack {
