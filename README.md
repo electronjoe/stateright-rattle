@@ -4,7 +4,7 @@ A model checker for distributed systems, written in [Rattle](https://github.com/
 with Rust's syntax and machine-checked proofs. You describe a protocol as states and actions. The checker
 explores every reachable state and returns either a verdict or a counterexample that you can replay.
 
-This is a from-scratch port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) and of the engine side
+This is a port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) and of the engine side
 of [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0`. The Go, C, C++, Java,
 Python and JavaScript clients of the latter work with these engines unchanged.
 
@@ -56,39 +56,45 @@ this repository's `bin/` first on `PATH`. See [the protocol](docs/protocol.md).
 |---|---|
 | A model as closures, and temporal properties | [`frontend/`](frontend/src/lib.rt) |
 | A `Model` type, with exact graphs, LTL, CTL, CTL\*, fairness, refinement | [`stateright/`](stateright/src/temporal.rt) |
-| A large state space, threads, symmetry or simulation | [`checker/`](checker/src/lib.rt), which tells states apart by a 64-bit fingerprint |
-| Actors that exchange messages | [`actors/`](actors/src/lib.rt) |
+| Threads, symmetry, simulation or progress reports | [Classic checkers](docs/checker.md), which identify states by 64-bit fingerprints |
+| Actors that exchange messages | [Actor models](actors/src/lib.rt) and the [UDP runtime](docs/actors.md) |
+| A model to explore interactively | [Explorer](docs/explorer.md) with actor diagrams and trace import |
+| More reachable states than fit in RAM | [Restartable disk search](docs/disk.md) |
+| An independent LTL result | [Lean Lasso and dual-backend checks](docs/lasso.md) |
+| Evidence for a branching-time result | [CTL and CTL* examples](docs/temporal-examples.md) |
 | A recorded history to check for linearizability or transaction anomalies | [`semantics/`](semantics/src/lib.rt) or `bin/stateright-history` |
 
 [`examples/`](examples/) has two-phase commit, Paxos, Raft, registers and more, such as `bin/paxos check 2`.
 
-`Terminal` mode stutters only at dead ends, and `Tlc` mode at every state, as TLC does. In the engines and exact
-graphs, a run that hits a limit gives `Inconclusive`, never a pass. The checkers in `checker/` follow the original
-instead: after a limit you set, their assertions cover only what was explored. Ask `is_exhaustive()`.
+`Terminal` mode stutters only at dead ends. `Tlc` mode adds a stutter at every state.
+An exact search interrupted by a limit reports `Inconclusive`. A [partial graph](docs/semantics.md)
+can still supply a witness or a counterexample. For a classic search, use the report's
+`verdict(name)` and `status()` to distinguish resolved properties from unknown ones.
 
 ## How it is checked
 
-The Rust comparison engine uses the [pinned commit](tests/stateright-tl.rev) on
-[Stateright-TL’s development branch](https://github.com/ANRGUSC/stateright-tl/tree/temporal).
-To advance the comparison, update that file with the full commit ID and rerun `tests/reference.sh`.
-The six clients still come from Stateright Frontends 0.4.0.
+The [comparison baseline](tests/stateright-tl.rev) is a specific commit on
+[Stateright-TL’s temporal branch](https://github.com/ANRGUSC/stateright-tl/tree/temporal).
+The six frontend clients stay at 0.4.0. [Parity and reproduction](docs/parity.md) explains
+how to advance the baseline and run both repositories with the same Lean worker.
 
-- Every verdict of the engines agrees with the Rust originals on thousands of random graphs, formulas and histories, and
-  each counterexample is checked independently. The scripts are `tests/differential*.py`.
-- The originals' own client suites run unmodified (`tests/clients.py`), with Rattle as a seventh language.
-- State counts of the examples equal the published ones, such as 16,668 for Paxos with two clients.
+The [test inventory](tests/parity.tsv) covers all 322 Rust tests, eight fault groups
+and 42 documentation tests at this revision. Nine panic cases have partial coverage.
+Rattle terminates on panic, so a child process can verify the diagnostic but cannot
+test unwinding, recovery of typed payloads or post-panic joins.
 
 ```sh
-tools/test.py         # this repository's tests
-tests/reference.sh    # fetches and builds the originals, for the two kinds below
+tools/test.py         # Rattle programs, expected failures, mock worker and inventory
+tests/temporal_examples.py
+tests/reference.sh    # Build the reference engines and frontend clients
 tests/clients.py
-tests/differential.py --reference .reference/frontends/engine/target/release/stateright-engine
-tools/prove.sh        # every proof: slow the first time, see docs/toolchain.md
+tests/differential.py --reference .reference/frontends/engine/target/release/stateright-engine --count 2000
+tools/prove.sh        # Check the proof kernels separately, see docs/toolchain.md
 ```
 
 ## Speed and memory
 
-Compared with the Rust originals on the same models, with 4 CPUs and 15 GB of memory:
+The following historical measurements used Stateright-TL v0.4, 4 CPUs and 15 GB of memory.
 
 | Model | Distinct states | Rust | This port | Rust memory | Port's memory |
 |---|---|---|---|---|---|
@@ -101,11 +107,12 @@ These are one or two runs each, and times vary by up to about 25%. On one CPU th
 in Rust. The gains come mostly from different data structures and not from the language.
 [Benchmarks](docs/benchmarks.md) has all results, the reasons and the commands.
 
-## Not ported
+## Compatibility
 
-The Explorer web UI and the UDP actor runtime are planned next. Disk-backed search, the Lean certificates, the
-Malachite case study and the papers aren't planned. In Rattle a panic ends the process, so a model that panics takes
-its checker with it.
+Use fresh checkpoint files for Rattle's disk format. The Rust SQLite format is incompatible.
+The [proof scopes](docs/proofs.md) differ between implementations. The upstream Rust-to-Lean
+proof does not cover this port. The [parity notes](docs/parity.md) also track callback,
+runtime and external integration differences.
 
 ## License
 

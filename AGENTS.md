@@ -2,13 +2,15 @@
 
 A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) (the `temporal` commit in `tests/stateright-tl.rev`) and
 [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0` to
-[Rattle](https://github.com/anthropics/rattle), written from scratch. x86-64 Linux only.
+[Rattle](https://github.com/anthropics/rattle), for x86-64 Linux.
 
 ## Commands
 
 - `tools/setup.sh` puts Rattle's sources and a pinned compiler in `.toolchain/`.
-- `tools/build.py [-O] [FOLDER..]` builds programs into `bin/` in under a second, without proofs.
+- `tools/build.py [-O] [FOLDER..]` builds programs into `bin/` without running proofs.
 - `tools/test.py [FOLDER..]` builds and runs the tests in `tests/*/`.
+- `tests/parity.py --reference ../stateright-tl` checks the pin and the entire upstream test list.
+  See `docs/parity.md` for the full paired run and the meaning of partial coverage.
 - `tests/reference.sh` builds the original Rust engines and clients in `.reference/`. Then `tests/clients.py` runs
   the original clients on `bin/`, and `tests/differential.py`, `tests/differential_upstream.py` and
   `tests/differential_history.py` compare with the original engines on random input. `ci.yml` has the arguments.
@@ -34,11 +36,11 @@ A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) (the `tempor
 | `kernel/` | `sr_kernel` | Proved checkers of certificates and traces |
 | `kernel/word/` | `sr_kernel_word` | Proved evaluation of a formula and of fairness on a lasso |
 | `kernel/fair/`, `kernel/ltl/` | `sr_kernel_fair`, `sr_kernel_ltl` | Proved checkers of claims about every fair path |
-| `stateright/` | `stateright` | `Model`, exact graphs, temporal logic |
-| `checker/` | `sr_checker` | The classic fingerprinting checkers |
+| `stateright/` | `stateright` | `Model`, complete, partial and disk graphs, temporal logic, certificates and the Lasso client |
+| `checker/` | `sr_checker` | Classic checkers, reusable specifications, progress and Explorer |
 | `semantics/` | `sr_semantics` | Consistency testers and history checkers |
 | `util/` | `sr_util` | Hashable collections, `DenseNatMap`, `VectorClock` |
-| `actors/` | `sr_actors` | Actor models, networks, registers |
+| `actors/` | `sr_actors` | Actor models, networks, registers, timers and UDP |
 | `protocol/` | `sr_protocol` | `stateright/1` |
 | `backend/`, `backend-upstream/`, `backend-both/` | `sr_engine`, `sr_upstream`, `sr_both` | What the engines do |
 | `certify/` | `sr_certify` | Has the kernel confirm a report |

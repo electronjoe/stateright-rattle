@@ -15,6 +15,19 @@ Check them with `tools/prove.sh //kernel/...`.
 The claims themselves are short. Read `specs/Claims.antt` of a crate and the `ensures` clauses in its
 `src/lib.rt`. `specs/Parts.antt`, `lemmas/` and `proofs/` can be skipped, since the compiler checks them.
 
+## Search and evidence in the temporal library
+
+The Rust-to-Lean proof of the upstream serial checker applies to the Rust implementation
+at its documented revisions. Rattle's signed tableau and shared product are search code.
+Names such as `check_kernel_ctl_star` identify the corresponding search strategy. They
+do not establish a proof of that implementation. The optional Lean Lasso worker has its
+own scope, beginning with its decoded problem. Comparing two answers tests agreement.
+
+CTL certificate validation, CTL* witness replay, partial graphs, disk searches and classic
+reports do not add to the certified count below. An exported [Lean CTL instance](temporal-examples.md)
+can separately prove a claim about its concrete tables. It leaves model extraction and
+translation outside the claim.
+
 ## Which verdicts are certified
 
 `certify/` wraps the engines and `frontend/`. It rebuilds the graph from the client's rows, asks the kernel about each

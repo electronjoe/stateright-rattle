@@ -19,6 +19,15 @@ step from a state to itself without an action, is added
 An action whose `next_state` is `None` is no transition. A state atom looks at the current state. A step atom looks at
 the step that is taken from it, and in the engines is false on a stutter.
 
+## Partial exploration
+
+Use `Partial::explore` to retain reachable states when exploration stops. An open state may be
+missing transitions. It cannot establish a deadlock. A cycle used to refute a fair property must
+have enough information to evaluate its assumptions. Check `missing()` for the first cutoff,
+`open(id)` for an individual row and `replay` for evidence. A partial query can return
+`Witness`, `Violated` or `Inconclusive`. Call `complete()` to obtain a `Graph` before concluding
+that no witness or counterexample exists. See [the cutoff tests](../tests/temporal/src/partial.rt).
+
 ## Questions
 
 | Question | Verdict |
@@ -56,8 +65,29 @@ you say otherwise with `Fairness::enabled`.
 A check looks only at runs that meet every assumption. If there is no such run, any formula would hold, so
 the answer is `Inconclusive` with `NoFairBehavior` instead.
 
+## Branching time and evidence
+
+`check_fair_ctl_star` restricts every path quantifier, including nested ones, to fair paths.
+A feasible failing initial state decides the query. If no such failure exists and an initial
+state lacks a fair path, the result is `Inconclusive(NoFairBehavior)`.
+`ctl_star_witness` asks for a path from a specified graph state. When the optional path search
+hits its budget, an established failing state still stands. Invalid evidence raises an error.
+
+`check_kernel_ctl_star` uses the serial search. `check_audited_ctl_star` compares each
+quantifier's full label vector with the shared search, including feasibility. The two searches
+share graph and fairness machinery. `ctl_star_certificate` and `validate_ctl_star` record and
+recheck positive paths and search unresolved states. CTL uses a [separate certificate
+checker](temporal-examples.md) over supplied edges, atom tables, labels and ranks.
+
 ## Counterexamples
 
 A `Trace` has a start, a prefix and a cycle that repeats forever. Each hop is a state and the position of
-an edge in its row. A linear counterexample always has a cycle, and the others never do. Engines may pick different
-runs for one violated formula, and only direct queries promise a shortest path.
+an edge in its row. An infinite counterexample has a nonempty cycle.
+A state or finite prefix can stand alone. Engines may choose different valid runs.
+
+`invariant_violations`, `deadlock_violations` and `step_violations` group failures by a
+caller-supplied key. `sample_violations` searches for an accepting tour per cyclic product
+component. `all_violations` excludes the groups already found and checks again. Its `Rule`
+must describe exactly the runs that belong to each group. `Coverage::AtLeast` can omit groups
+and `Stopped(reason)` records an interruption. Only an empty list with `Coverage::Complete`
+establishes absence. See the [exclusion examples](../tests/doctests/src/violations.rt).
