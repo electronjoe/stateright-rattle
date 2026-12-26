@@ -2,11 +2,16 @@
 """Compares an engine with a reference engine on random graphs, formulas and fairness.
 
     tests/differential.py --reference PATH/stateright-engine --count 2000 [--seed 0] [--engine PATH]
+    tests/differential.py --certification-only [--count 2000] [--seed 0] [--engine PATH]
 
 Verdicts and graph statistics have to agree. Engines may choose different counterexamples to a
 linear property, so those are checked here, on the lasso alone. Other traces have to be equal, since
 both search breadth first. Some cases also look for the least product limits that suffice, which
 compares the sizes of the products.
+
+The reference comparison on seeds 0 through 1999 also requires the kernel to confirm every
+decisive verdict on that workload. Other workloads and --certification-only measure coverage
+without imposing a threshold, since certification has independent resource limits.
 """
 
 import argparse
@@ -20,6 +25,7 @@ from pathlib import Path
 
 UNARY = ["not", "next", "always", "eventually"]
 BINARY = ["and", "or", "implies", "until", "weak_until", "release", "leads_to"]
+REGRESSION_CASES = 2000
 
 
 def case(seed):
@@ -216,8 +222,10 @@ def compare(engine, reference, request, rows, tally):
     ours, theirs = run(engine, request, rows), run(reference, request, rows)
     assert ours["backend"] == theirs["backend"] and ours["version"] == theirs["version"]
     # The original has no proved checker to count for.
-    ours.get("complete", {}).pop("certified", None)
-    assert ours.get("complete") == theirs.get("complete"), (ours.get("complete"), theirs.get("complete"))
+    stats = ours.get("complete")
+    if stats is not None:
+        stats = {k: v for k, v in stats.items() if k != "certified"}
+    assert stats == theirs.get("complete"), (stats, theirs.get("complete"))
     assert len(ours["results"]) == len(theirs["results"]) == len(request["queries"])
     for query, a, b in zip(request["queries"], ours["results"], theirs["results"]):
         assert a["verdict"] == b["verdict"], (query, a, b)
@@ -228,6 +236,60 @@ def compare(engine, reference, request, rows, tally):
         else:
             assert a == b, (query, a, b)
         tally[query["kind"], a["verdict"], a.get("reason", "")] += 1
+    return ours
+
+
+def certified(report, decisive):
+    """A graph cut short by a limit has no complete record and no decisive results."""
+    if "complete" not in report and not decisive:
+        return 0
+    count = report["complete"]["certified"]
+    if type(count) is not int or not 0 <= count <= decisive:
+        raise AssertionError(f"invalid certified count {count!r} for {decisive} decisive results")
+    return count
+
+
+def coverage(engine, request, rows, report):
+    """Return certified, decisive and inconclusive counts per kind from the wire report."""
+    groups = {}
+    for q, result in zip(request["queries"], report["results"], strict=True):
+        verdict = result["verdict"]
+        if verdict not in ("Verified", "Violated", "Unreachable", "Witness", "Inconclusive"):
+            raise AssertionError(f"unknown verdict {verdict!r}")
+        groups.setdefault(q["kind"], []).append((q, verdict))
+    decisive = {kind: sum(v != "Inconclusive" for _, v in group) for kind, group in groups.items()}
+    total = sum(decisive.values())
+    confirmed = certified(report, total)
+    counts = {}
+    for kind, group in groups.items():
+        n = decisive[kind]
+        # Only a partially confirmed mixed batch leaves the per-kind counts ambiguous.
+        if not n or not confirmed:
+            count = 0
+        elif confirmed == total:
+            count = n
+        elif n == total:
+            count = confirmed
+        else:
+            split = run(engine, {**request, "queries": [q for q, _ in group]}, rows)
+            if [r["verdict"] for r in split["results"]] != [v for _, v in group]:
+                raise AssertionError(f"verdict changed when measuring {kind} separately")
+            count = certified(split, n)
+        counts[kind] = count, n, len(group) - n
+    if sum(c for c, _, _ in counts.values()) != confirmed:
+        raise AssertionError(f"per-kind certification counts {counts} disagree with total {confirmed}")
+    return counts
+
+
+def show_coverage(totals, gaps):
+    print("kind       certified   decisive  inconclusive  coverage")
+    for kind in [*sorted(totals), "total"]:
+        row = sum(totals.values(), Counter()) if kind == "total" else totals[kind]
+        confirmed, decisive = row["certified"], row["decisive"]
+        ratio = f"{confirmed / decisive:.2%}" if decisive else "n/a"
+        print(f"{kind:10} {confirmed:9} {decisive:10} {row['inconclusive']:13} {ratio:>9}")
+    for kind in sorted(gaps):
+        print(f"{kind} had uncertified verdicts in {len(gaps[kind])} cases, first seeds {gaps[kind][:10]}")
 
 
 def sizes(engine, reference, request, rows, tally):
@@ -260,29 +322,54 @@ def sizes(engine, reference, request, rows, tally):
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     args.add_argument("--engine", default=str(Path(__file__).resolve().parents[1] / "bin/stateright-engine"))
-    args.add_argument("--reference", required=True)
-    args.add_argument("--count", type=int, default=500)
+    mode = args.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--reference")
+    mode.add_argument("--certification-only", action="store_true", help="measure without a reference engine")
+    args.add_argument("--count", type=int)
     args.add_argument("--seed", type=int, default=0)
     args.add_argument("--jobs", type=int, default=2)
     args.add_argument("--sizes", type=int, default=20, help="measure the products of one case in this many")
     args = args.parse_args()
-    tally, failed = Counter(), []
+    if args.count is None:
+        args.count = REGRESSION_CASES if args.certification_only else 500
+    tally, failed, totals, gaps = Counter(), [], {}, {}
 
     def one(seed):
         request, rows = case(seed)
+        local = Counter()
         try:
-            compare(args.engine, args.reference, request, rows, tally)
-            if args.sizes and seed % args.sizes == 0:
-                sizes(args.engine, args.reference, request, rows, tally)
+            if args.certification_only:
+                report = run(args.engine, request, rows)
+            else:
+                report = compare(args.engine, args.reference, request, rows, local)
+                if args.sizes and seed % args.sizes == 0:
+                    sizes(args.engine, args.reference, request, rows, local)
+            return seed, local, coverage(args.engine, request, rows, report)
         except (AssertionError, KeyError, IndexError, ValueError, subprocess.TimeoutExpired) as e:
-            failed.append(seed)
             print(f"seed {seed}: {type(e).__name__}: {str(e)[:600]}", file=sys.stderr)
+            return seed, local, None
 
     with ThreadPoolExecutor(args.jobs) as pool:
-        list(pool.map(one, range(args.seed, args.seed + args.count)))
+        for seed, local, counts in pool.map(one, range(args.seed, args.seed + args.count)):
+            tally.update(local)
+            if counts is None:
+                failed.append(seed)
+                continue
+            for kind, (confirmed, decisive, inconclusive) in counts.items():
+                totals.setdefault(kind, Counter()).update(
+                    certified=confirmed, decisive=decisive, inconclusive=inconclusive
+                )
+                if confirmed < decisive:
+                    gaps.setdefault(kind, []).append(seed)
     for key, n in sorted(tally.items()):
         print(f"{n:8} {' '.join(k for k in key if k)}")
-    print(f"{args.count - len(failed)} cases agree, {len(failed)} differ")
+    show_coverage(totals, gaps)
+    if args.certification_only:
+        print(f"{args.count - len(failed)} cases measured, {len(failed)} failed")
+    else:
+        print(f"{args.count - len(failed)} cases agree, {len(failed)} differ")
+        if args.seed == 0 and args.count == REGRESSION_CASES and gaps:
+            sys.exit("The certification regression workload has uncertified decisive verdicts")
     sys.exit(1 if failed else 0)
 
 
