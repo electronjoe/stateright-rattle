@@ -299,3 +299,20 @@ impl Streett {
         Ok(all)
     }
 }
+
+impl Rows {
+    /// The least ID of each active node's strongly connected component.
+    /// Inactive nodes have no label and cannot connect active nodes.
+    pub fn components(&self, active: &[bool], limits: &Limits) -> Result<Vec<Option<usize>>, Reason> {
+        limits.poll()?;
+        let n = active.len();
+        if self.start.len() != n + 1 || self.start[0] != 0 || self.start[n] != self.target.len()
+            || self.start.windows(2).any(|p| p[0] > p[1])
+            || self.target.iter().any(|&t| t as usize >= n) {
+            return Err(Reason::Invalid("invalid component rows or active mask".to_string()));
+        }
+        let hidden: Vec<_> = active.iter().map(|&b| !b).collect();
+        let parts = partition(self, &hidden, 1, limits)?;
+        Ok(parts.into_iter().map(|i| if i == GONE { None } else { Some(i as usize) }).collect())
+    }
+}

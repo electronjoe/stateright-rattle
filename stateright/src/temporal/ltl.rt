@@ -111,12 +111,12 @@ impl<S, A> Formula<S, A> {
     }
 
     /// The conjunction, as a balanced tree so that it stays shallow.
-    pub fn all(parts: Vec<Self>) -> Self {
-        Formula::combine(parts, true)
+    pub fn all(parts: impl IntoIterator<Item = Self>) -> Self {
+        Formula::combine(parts.into_iter().collect(), true)
     }
 
-    pub fn any(parts: Vec<Self>) -> Self {
-        Formula::combine(parts, false)
+    pub fn any(parts: impl IntoIterator<Item = Self>) -> Self {
+        Formula::combine(parts.into_iter().collect(), false)
     }
 
     fn combine(parts: Vec<Self>, and: bool) -> Self {

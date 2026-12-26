@@ -10,6 +10,7 @@ mod disk;
 mod fair_ctl_star;
 mod graphs;
 mod inclusion;
+mod kernel;
 mod linear;
 mod net;
 mod partial;
@@ -23,6 +24,7 @@ mod violations;
 mod words;
 
 fn main() {
+    kernel::run();
     graphs::exploration();
     graphs::evidence();
     graphs::eventually();

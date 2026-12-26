@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+//! Stateright-TL's kernel_tests.rs, exercised via Rattle's flat rows and graph API.
+use crate::net::{graph, net, relation};
+use stateright::temporal::{Fairness, Formula, Graph, Limits, Mode, Reason, Rows, Trace, Verdict};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn components_of_all_small_graphs() {
+    for bits in 0..512 {
+        let edges = relation(bits);
+        let mut rows = Rows::new();
+        for i in 0..3 {
+            for &(src, dst) in &edges {
+                if src == i { rows.target.push(dst as u32); }
+            }
+            rows.close();
+        }
+        for mask in 0..8 {
+            let active: Vec<_> = (0..3).map(|i| mask & (1 << i) != 0).collect();
+            let label = rows.components(&active, &Limits::none()).unwrap();
+            let mut reach = [[false; 3]; 3];
+            for i in 0..3 { reach[i][i] = true; }
+            for _ in 0..3 {
+                for &(a, b) in &edges {
+                    let (a, b) = (a as usize, b as usize);
+                    if active[a] && active[b] {
+                        for row in &mut reach { row[b] = row[b] || row[a]; }
+                    }
+                }
+            }
+            for a in 0..3 {
+                if !active[a] {
+                    assert_eq!(label[a], None);
+                    continue;
+                }
+                let root = label[a].unwrap();
+                assert!(active[root] && reach[a][root] && reach[root][a]);
+                for b in 0..3 {
+                    if active[b] { assert_eq!(label[a] == label[b], reach[a][b] && reach[b][a]); }
+                }
+            }
+        }
+    }
+}
+
+fn components_of_long_cycles_and_chains() {
+    let n = 100_000;
+    let mut rows = Rows::new();
+    for i in 1..n { rows.target.push(i as u32); rows.close(); }
+    rows.close();
+    let active = vec![true; n];
+    let chain = rows.components(&active, &Limits::none()).unwrap();
+    for i in 0..n { assert_eq!(chain[i], Some(i)); }
+    rows.target.push(0);
+    rows.start[n] = n;
+    let cycle = rows.components(&active, &Limits::none()).unwrap();
+    assert!(cycle.iter().all(|&l| l == Some(0)));
+}
+
+fn interruption_and_limits_are_inconclusive() {
+    let m = net(&[0], &[(0, 1), (1, 0)]);
+    let f = Formula::constant(true);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limits = Limits { cancel: Some(cancel.clone()), ..Limits::none() };
+    let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else { panic!() };
+    assert_eq!(g.check(&f, &[]), Verdict::Verified);
+    cancel.store(true, Ordering::SeqCst);
+    assert_eq!(g.check(&f, &[]), Verdict::Inconclusive(Reason::Cancelled));
+    let limits = Limits { product_nodes: Some(0), ..Limits::none() };
+    let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else { panic!() };
+    assert_eq!(g.check(&f, &[]), Verdict::Inconclusive(Reason::Product));
+}
+
+fn replay_rejects_mutated_traces() {
+    let m = net(&[0], &[(0, 1), (1, 2), (2, 1), (2, 0), (3, 3)]);
+    let g = graph(&m);
+    let goal = |s| Formula::state("goal", move |v: &u8| *v == s).eventually();
+    let trace = |start, prefix: &[(usize, usize)], cycle: &[(usize, usize)]| Trace {
+        start, prefix: prefix.to_vec(), cycle: cycle.to_vec(),
+    };
+    let good = trace(0, &[(0, 0)], &[(1, 0), (2, 0)]);
+    assert!(g.replay(&good));
+    assert_eq!(g.holds(&good, &goal(3)), Some(false));
+    for bad in [
+        trace(1, &[], &[(1, 0), (2, 0)]),
+        trace(0, &[(0, 0)], &[]),
+        trace(0, &[(0, 0)], &[(1, 0)]),
+        trace(0, &[(0, 1)], &[(1, 0), (2, 0)]),
+        trace(0, &[(0, 0)], &[(1, 0), (2, 1)]),
+        trace(0, &[(0, 0)], &[(2, 0), (1, 0)]),
+        trace(0, &[(0, 0), (1, 0)], &[(1, 0), (2, 0)]),
+    ] {
+        assert!(!(g.replay(&bad) && g.holds(&bad, &goal(3)) == Some(false)));
+    }
+    assert_eq!(g.holds(&good, &goal(1)), Some(true));
+    let back = |s: &u8, _: &u8, t: &u8| *s == 2 && *t == 0;
+    assert!(g.fair(&good, &[Fairness::weak("back", back)]));
+    assert!(!g.fair(&good, &[Fairness::strong("back", back)]));
+}
+
+// Each state has every possible successor. The full product has one initial
+// node plus two states times 2^k distinct sets of pending steps.
+fn growing_tables_keep_their_entries() {
+    let m = net(&[0], &[(0, 0), (0, 1), (1, 0), (1, 1)]);
+    for k in [3, 8, 12] {
+        let a = Formula::state("one", |x: &u8| *x == 1);
+        let mut later = a.clone();
+        for _ in 0..k { later = later.next(); }
+        let f = !a.implies(later).always();
+        let run = |nodes| {
+            let limits = Limits { product_nodes: Some(nodes), ..Limits::none() };
+            let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else { panic!() };
+            g.check(&f, &[])
+        };
+        let size = 1 + (2 << k);
+        assert!(matches!(run(size), Verdict::Violated(_)));
+        assert_eq!(run(size - 1), Verdict::Inconclusive(Reason::Product));
+    }
+}
+
+pub fn run() {
+    components_of_all_small_graphs();
+    components_of_long_cycles_and_chains();
+    interruption_and_limits_are_inconclusive();
+    replay_rejects_mutated_traces();
+    growing_tables_keep_their_entries();
+}
