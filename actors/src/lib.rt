@@ -264,11 +264,19 @@ pub fn react<S: Clone>(state: &S, reaction: impl FnOnce(&mut Cow<S>)) -> Option<
     }
 }
 
-/// Sends its messages in order, and waits for any message between them. Useful in tests.
-#[derive(Clone, Debug)]
-pub struct Script<Msg>(pub Vec<(Id, Msg)>);
+/// A silent actor, useful in examples and tests.
+impl Actor for () {
+    type Msg = ();
+    type State = ();
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
 
-impl<Msg: Clone + Debug + Eq + Hash> Actor for Script<Msg> {
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) {}
+}
+
+/// Sends its messages in order, waiting for one delivery between each pair.
+impl<Msg: Clone + Debug + Eq + Hash> Actor for Vec<(Id, Msg)> {
     type Msg = Msg;
     /// How many messages were sent.
     type State = usize;
@@ -277,7 +285,7 @@ impl<Msg: Clone + Debug + Eq + Hash> Actor for Script<Msg> {
     type Storage = ();
 
     fn on_start(&self, _id: Id, _storage: &Option<()>, o: &mut Out<Self>) -> usize {
-        match self.0.first() {
+        match self.first() {
             Some((dst, msg)) => {
                 o.send(*dst, msg.clone());
                 1
@@ -287,10 +295,30 @@ impl<Msg: Clone + Debug + Eq + Hash> Actor for Script<Msg> {
     }
 
     fn on_msg(&self, _id: Id, state: &mut Cow<usize>, _src: Id, _msg: Msg, o: &mut Out<Self>) {
-        if let Some((dst, msg)) = self.0.get(**state) {
+        if let Some((dst, msg)) = self.get(**state) {
             o.send(*dst, msg.clone());
             *state.to_mut() += 1;
         }
+    }
+}
+
+/// Named wrapper for a scripted vector of messages.
+#[derive(Clone, Debug)]
+pub struct Script<Msg>(pub Vec<(Id, Msg)>);
+
+impl<Msg: Clone + Debug + Eq + Hash> Actor for Script<Msg> {
+    type Msg = Msg;
+    type State = usize;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+
+    fn on_start(&self, id: Id, storage: &Option<()>, o: &mut Out<Self>) -> usize {
+        o.nest(|inner| self.0.on_start(id, storage, inner))
+    }
+
+    fn on_msg(&self, id: Id, state: &mut Cow<usize>, src: Id, msg: Msg, o: &mut Out<Self>) {
+        o.nest(|inner| self.0.on_msg(id, state, src, msg, inner))
     }
 }
 

@@ -11,6 +11,7 @@ pub fn test() {
     names();
     lists();
     script();
+    vector_and_unit_actors();
 }
 
 fn helpers() {
@@ -108,4 +109,23 @@ fn script() {
         texts.push(text);
     }
     assert!(texts == ["AC", "ABC", "ACD", "ABCD", "ABCD", "ABCD", "ABCD"]);
+}
+
+fn vector_and_unit_actors() {
+    use sr_actors::Actor;
+    let idle = ActorModel::<()>::new((), ()).actor(());
+    assert_eq!(graph(&idle).stats().states, 1);
+    let script = vec![(Id(1), 'A'), (Id(1), 'B')];
+    let mut out = Out::new();
+    let start = script.on_start(Id(0), &None, &mut out);
+    assert_eq!(start, 1);
+    assert_eq!(out.commands, [Command::Send(Id(1), 'A')]);
+    let mut state = Cow::Borrowed(&start);
+    script.on_msg(Id(0), &mut state, Id(1), 'C', &mut out);
+    assert_eq!(*state, 2);
+    assert_eq!(out[1], Command::Send(Id(1), 'B'));
+    script.on_msg(Id(0), &mut state, Id(1), 'D', &mut out);
+    assert_eq!(out.len(), 2);
+    let model = ActorModel::new((), ()).actor(script).actor(vec![(Id(0), 'C'), (Id(0), 'D')]);
+    assert_eq!(graph(&model).stats().states, 7);
 }
