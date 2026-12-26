@@ -1,0 +1,374 @@
+# ANRGUSC/stateright-tl aec3f37f855e4c0eaf4dab2739e4c3b596d1f308
+source	test	path	function	note	status
+src/lib.rs	actor::model::choice_test::choice_correctly_implements_actor	tests/actors/src/any.rt	test		ported
+src/lib.rs	actor::model::test::can_reach_max	tests/actors/src/ping_pong.rt	duplicating		ported
+src/lib.rs	actor::model::test::choose_random	tests/actors/src/model.rt	choices		ported
+src/lib.rs	actor::model::test::crash_test	tests/actors/src/model.rt	crashes		ported
+src/lib.rs	actor::model::test::eventually_reaches_max_on_perfect_delivery_network	tests/actors/src/ping_pong.rt	perfect_delivery		ported
+src/lib.rs	actor::model::test::exact_ping_pong	tests/actors/src/ping_pong.rt	exact_ping_pong		ported
+src/lib.rs	actor::model::test::handles_ordered_network_flag	tests/actors/src/model.rt	ordered_network		ported
+src/lib.rs	actor::model::test::handles_undeliverable_messages	tests/actors/src/model.rt	undeliverable		ported
+src/lib.rs	actor::model::test::maintains_fixed_delta_despite_lossy_duplicating_network	tests/actors/src/ping_pong.rt	lossy_and_duplicating		ported
+src/lib.rs	actor::model::test::may_never_reach_max_on_lossy_network	tests/actors/src/ping_pong.rt	lossy_and_duplicating		ported
+src/lib.rs	actor::model::test::might_never_reach_beyond_max	tests/actors/src/ping_pong.rt	perfect_delivery		ported
+src/lib.rs	actor::model::test::no_op_depends_on_network	tests/actors/src/model.rt	no_op_depends_on_network		ported
+src/lib.rs	actor::model::test::overwrite_choose_random	tests/actors/src/model.rt	replaced_choices		ported
+src/lib.rs	actor::model::test::recover_test	tests/actors/src/model.rt	recovery		ported
+src/lib.rs	actor::model::test::reliable_delivery_keeps_at_most_one_message_in_flight	tests/actors/src/ping_pong.rt	histories		ported
+src/lib.rs	actor::model::test::resets_timer	tests/actors/src/model.rt	timers		ported
+src/lib.rs	actor::model::test::unordered_network_has_a_bug	tests/actors/src/model.rt	copies_of_a_message		ported
+src/lib.rs	actor::model::test::visits_expected_states	tests/actors/src/ping_pong.rt	visits_expected_states		ported
+src/lib.rs	actor::model_state::test::can_find_representative_from_equivalence_class	tests/actors/src/symmetry.rt	finds_the_representative		ported
+src/lib.rs	actor::network::test::can_enumerate_and_parse_names	tests/actors/src/network.rt	names		ported
+src/lib.rs	actor::ordered_reliable_link::test::both_messages_can_be_delivered	tests/actors/src/link.rt	delivers_both		ported
+src/lib.rs	actor::ordered_reliable_link::test::messages_are_delivered_in_order	tests/actors/src/link.rt	delivers_once_in_order		ported
+src/lib.rs	actor::ordered_reliable_link::test::messages_are_not_delivered_twice	tests/actors/src/link.rt	delivers_once_in_order		ported
+src/lib.rs	actor::spawn::test::can_crash_and_then_recover	tests/actors/src/spawn.rt	can_crash_and_then_recover		ported
+src/lib.rs	actor::spawn::test::can_decode_id	tests/actors/src/spawn.rt	can_decode_id		ported
+src/lib.rs	actor::spawn::test::can_encode_id	tests/actors/src/spawn.rt	can_encode_id		ported
+src/lib.rs	actor::test::majority_is_computed_correctly	tests/actors/src/network.rt	helpers		ported
+src/lib.rs	actor::test::peer_ids_are_computed_correctly	tests/actors/src/network.rt	helpers		ported
+src/lib.rs	actor::test::vec_can_serve_as_actor	tests/actors/src/network.rt	script		ported
+src/lib.rs	checker::bfs::test::can_complete_by_eliminating_properties	tests/checker_basics/src/counts.rt	first_solution		ported
+src/lib.rs	checker::bfs::test::can_complete_by_enumerating_all_states	tests/checker_basics/src/counts.rt	all_states		ported
+src/lib.rs	checker::bfs::test::handles_panics_gracefully	tests/checker_basics/src/panics.rt	run	BFS process abort and model panic message. Rattle has no unwinding.	partial
+src/lib.rs	checker::bfs::test::visits_states_in_bfs_order	tests/checker_basics/src/main.rt	bfs_order		ported
+src/lib.rs	checker::dfs::test::can_apply_symmetry_reduction	tests/checker_basics/src/counts.rt	two_phase_commit		ported
+src/lib.rs	checker::dfs::test::can_complete_by_eliminating_properties	tests/checker_basics/src/counts.rt	first_solution		ported
+src/lib.rs	checker::dfs::test::propagates_model_panics_to_the_caller	tests/checker_basics/src/panics.rt	run	DFS process abort and model panic message. Rattle has no unwinding.	partial
+src/lib.rs	checker::dfs::test::visits_states_in_dfs_order	tests/checker_basics/src/main.rt	dfs_order		ported
+src/lib.rs	checker::path::test::panics_if_unable_to_reconstruct_init_state	tests/checker_basics/src/main.rt	path_from_indices	Invalid initial-state index returns Err.	adapted
+src/lib.rs	checker::path::test::panics_if_unable_to_reconstruct_next_state	tests/checker_basics/src/main.rt	path_from_indices	Invalid action index returns Err.	adapted
+src/lib.rs	checker::rewrite::test::can_rewrite_id_vec	tests/actors/src/symmetry.rt	rewrites_ids		ported
+src/lib.rs	checker::rewrite::test::can_rewrite_network	tests/actors/src/symmetry.rt	rewrites_networks		ported
+src/lib.rs	checker::rewrite_plan::test::can_reindex	tests/checker_basics/src/symmetry.rt	reindexes		ported
+src/lib.rs	checker::rewrite_plan::test::can_rewrite	tests/checker_basics/src/symmetry.rt	rewrites		ported
+src/lib.rs	checker::rewrite_plan::test::from_sort_sorts	tests/checker_basics/src/symmetry.rt	sorts		ported
+src/lib.rs	checker::simulation::test::can_complete_by_eliminating_properties	tests/checker_simulation/src/main.rt	solution		ported
+src/lib.rs	checker::simulation::test::can_discover_a_loop_that_never_satisfies_an_eventually_property	tests/checker_simulation/src/main.rt	loops		ported
+src/lib.rs	checker::simulation::test::cancellation_calls_finish_once_on_the_calling_thread	tests/checker_basics/src/progress.rt	borrowed_reporter_can_request_updates_and_cancel		ported
+src/lib.rs	checker::simulation::test::checks_leads_to_on_symmetry_reduced_cycles	tests/checker_simulation/src/main.rt	symmetric_cycles		ported
+src/lib.rs	checker::simulation::test::detects_a_leads_to_violation_when_the_response_precedes_the_cycle	tests/checker_simulation/src/main.rt	loop_after_a_trigger		ported
+src/lib.rs	checker::simulation::test::detects_both_leads_to_and_eventually_violations	tests/checker_simulation/src/main.rt	symmetric_cycles		ported
+src/lib.rs	checker::simulation::test::equivalent_states_alone_do_not_establish_a_fair_cycle	tests/checker_simulation/src/main.rt	unfair_loops		ported
+src/lib.rs	checker::simulation::test::finds_no_leads_to_violation_when_the_response_recurs_in_the_cycle	tests/checker_simulation/src/main.rt	loop_after_a_trigger		ported
+src/lib.rs	checker::simulation::test::ignored_attempt_does_not_satisfy_fairness	tests/checker_simulation/src/main.rt	boundaries		ported
+src/lib.rs	checker::simulation::test::ignores_unfair_loops_with_and_without_identity_symmetry	tests/checker_simulation/src/main.rt	unfair_loops		ported
+src/lib.rs	checker::simulation::test::records_paths_that_replay_after_an_ignored_action	tests/checker_simulation/src/main.rt	ignored_action		ported
+src/lib.rs	checker::simulation::test::rejects_a_mixed_specification_before_visiting_or_reporting	tests/checker_basics/src/specification.rt	rejects_unsupported_simulation_properties	Fallible simulation startup reports Err before visiting.	adapted
+src/lib.rs	checker::simulation::test::simulation_only_uses_in_bounds_successors	tests/checker_simulation/src/main.rt	boundaries		ported
+src/lib.rs	checker::simulation::test::simulation_rejects_always_reachable_properties	tests/checker_basics/src/specification.rt	rejects_unsupported_simulation_properties	Fallible simulation startup reports Err before visiting.	adapted
+src/lib.rs	checker::simulation::test::simulation_timeout_does_not_cause_an_eventuality_violation	tests/checker_basics/src/verdicts.rt	simulation_timeout_does_not_cause_an_eventuality_violation		ported
+src/lib.rs	checker::simulation::test::symmetry_preserves_a_concrete_fair_loop	tests/checker_simulation/src/main.rt	boundaries		ported
+src/lib.rs	checker::simulation::test::visitor_and_discovery_replay_after_two_ignored_actions	tests/checker_simulation/src/main.rt	visitor_and_discovery_replay_after_two_ignored_actions		ported
+src/lib.rs	checker::test_check::liveness_panic_stops_parallel_search_and_preserves_the_payload	tests/checker_basics/src/panics.rt	liveness_panic_stops_parallel_search	Parallel liveness process abort with message 17. No typed panic payload recovery.	partial
+src/lib.rs	checker::test_check::one_model_can_be_checked_against_different_properties	tests/checker_basics/src/specification.rt	one_model_can_be_checked_against_different_properties		ported
+src/lib.rs	checker::test_check::rejects_duplicate_property_names	tests/checker_basics/src/specification.rt	rejects_duplicate_property_names	Duplicate specification names return Err.	adapted
+src/lib.rs	checker::test_check::simultaneous_checks_borrow_the_same_model	tests/checker_basics/src/specification.rt	simultaneous_checks_borrow_the_same_model		ported
+src/lib.rs	checker::test_check::traversal_without_properties_continues_past_the_first_batch	tests/checker_basics/src/verdicts.rt	traversal_without_properties_continues_past_the_first_batch		ported
+src/lib.rs	checker::test_eventually_property_checker::agrees_with_an_oracle_on_random_graphs	tests/checker_liveness/src/oracle.rt	run		ported
+src/lib.rs	checker::test_eventually_property_checker::can_discover_counterexample_only_on_fair_cycles	tests/checker_liveness/src/main.rt	only_fair_cycles		ported
+src/lib.rs	checker::test_eventually_property_checker::can_discover_counterexample_when_revisiting_a_state	tests/checker_liveness/src/main.rt	revisited_states		ported
+src/lib.rs	checker::test_eventually_property_checker::can_discover_leads_to_counterexample	tests/checker_liveness/src/main.rt	leads_to_counterexample		ported
+src/lib.rs	checker::test_eventually_property_checker::can_ignore_cycles_that_strong_fairness_rules_out	tests/checker_liveness/src/main.rt	strong_fairness		ported
+src/lib.rs	checker::test_eventually_property_checker::can_validate_counterexamples_against_fairness	tests/checker_liveness/src/main.rt	given_counterexamples_against_fairness		ported
+src/lib.rs	checker::test_eventually_property_checker::can_validate_cycles_that_satisfy_the_property	tests/checker_liveness/src/main.rt	cycles_that_satisfy		ported
+src/lib.rs	checker::test_eventually_property_checker::can_validate_leads_to	tests/checker_liveness/src/main.rt	can_validate_leads_to		ported
+src/lib.rs	checker::test_eventually_property_checker::depth_limit_does_not_cause_an_eventuality_violation	tests/checker_basics/src/verdicts.rt	depth_limit_does_not_cause_an_eventuality_violation		ported
+src/lib.rs	checker::test_eventually_property_checker::finds_a_fair_subcycle_under_strong_fairness	tests/checker_liveness/src/main.rt	fair_part_of_a_component		ported
+src/lib.rs	checker::test_eventually_property_checker::finds_eventuality_violations_on_finite_paths	tests/checker_liveness/src/main.rt	counterexamples		ported
+src/lib.rs	checker::test_eventually_property_checker::report_retains_fairness_assumptions	tests/checker_basics/src/specification.rt	report_retains_fairness_assumptions		ported
+src/lib.rs	checker::test_eventually_property_checker::retains_discoveries_when_checking_multiple_properties	tests/checker_liveness/src/main.rt	other_properties		ported
+src/lib.rs	checker::test_eventually_property_checker::validates_eventuality_on_finite_paths	tests/checker_liveness/src/main.rt	can_validate		ported
+src/lib.rs	checker::test_first_discovery::retains_the_first_counterexample_as_search_continues	tests/checker_basics/src/main.rt	first_violations		ported
+src/lib.rs	checker::test_path::can_build_path_from_action_indices	tests/checker_basics/src/main.rt	path_from_indices		ported
+src/lib.rs	checker::test_path::paths_start_at_the_right_init_state	tests/checker_basics/src/boundary.rt	paths_start_at_the_right_init_state		ported
+src/lib.rs	checker::test_path::paths_stay_within_the_boundary	tests/checker_basics/src/boundary.rt	paths_stay_within_the_boundary		ported
+src/lib.rs	checker::test_reachable_property_checker::agrees_with_a_transitive_closure_on_random_graphs	tests/checker_liveness/src/reachable.rt	agrees_with_a_transitive_closure		ported
+src/lib.rs	checker::test_reachable_property_checker::both_exhaustive_checkers_detect_that_zero_becomes_unreachable	tests/checker_liveness/src/reachable.rt	run		ported
+src/lib.rs	checker::test_reachable_property_checker::can_discover_a_dead_end_or_a_cycle_that_never_returns	tests/checker_liveness/src/reachable.rt	run		ported
+src/lib.rs	checker::test_reachable_property_checker::depth_cutoff_leaves_reachability_unknown	tests/checker_basics/src/verdicts.rt	independent_outcomes_survive_a_cutoff		ported
+src/lib.rs	checker::test_reachable_property_checker::validates_reachability_from_every_state	tests/checker_liveness/src/reachable.rt	run		ported
+src/lib.rs	checker::test_report::report_includes_property_names_and_paths	tests/checker_basics/src/text.rt	reports		ported
+src/lib.rs	checker::worker_group::tests::caller_panic_survives_a_worker_panic_during_cleanup	tests/checker_basics/src/panics.rt	caller_panic_while_worker_is_active	Aborts with caller message and worker still active. No cleanup unwinding.	partial
+src/lib.rs	checker::worker_group::tests::last_worker_wakes_reporter_without_waiting_for_next_tick	tests/checker_basics/src/progress.rt	last_worker_wakes_reporter_without_waiting_for_next_tick		ported
+src/lib.rs	checker::worker_group::tests::panic_stops_a_sibling_before_the_caller_recovers	tests/checker_basics/src/panics.rt	concurrent_failure	Aborts with message 42 while another worker is busy. No post-panic sibling join.	partial
+src/lib.rs	checker::worker_group::tests::pending_wake_requests_are_coalesced	tests/checker_basics/src/progress.rt	last_worker_wakes_reporter_without_waiting_for_next_tick		ported
+src/lib.rs	checker::worker_group::tests::retaining_a_waker_does_not_prevent_completion	tests/checker_basics/src/progress.rt	last_worker_wakes_reporter_without_waiting_for_next_tick		ported
+src/lib.rs	checker::worker_group::tests::simultaneous_panics_propagate_one_original_payload	tests/checker_basics/src/panics.rt	concurrent_failure	Racing worker failures terminate process with a worker message. No typed payload recovery.	partial
+src/lib.rs	checker::worker_group::tests::startup_failure_joins_already_started_threads	tests/checker_basics/src/panics.rt	startup_failure_after_starting_threads	Aborts on reporter startup after workers start. No cleanup unwinding or join.	partial
+src/lib.rs	checker::worker_group::tests::worker_completion_is_recorded_even_if_the_wake_channel_is_full	tests/checker_basics/src/progress.rt	last_worker_wakes_reporter_without_waiting_for_next_tick		ported
+src/lib.rs	explorer::test::a_panic_during_check_startup_propagates_to_the_caller	tests/checker_explorer/src/http.rt	a_panic_during_check_startup_propagates_to_the_caller	Startup panic terminates the process with the expected message.	partial
+src/lib.rs	explorer::test::bind_failure_prevents_the_check_from_starting	tests/checker_explorer/src/http.rt	bind_failure_prevents_the_check_from_starting		ported
+src/lib.rs	explorer::test::browsing_only_queries_actions_for_the_requested_state	tests/checker_explorer/src/main.rt	lazy		ported
+src/lib.rs	explorer::test::can_follow_a_discovery_during_and_after_a_check	tests/checker_explorer/src/http.rt	can_follow_a_discovery_during_and_after_a_check		ported
+src/lib.rs	explorer::test::can_init	tests/checker_explorer/src/main.rt	clock		ported
+src/lib.rs	explorer::test::can_next	tests/checker_explorer/src/main.rt	clock		ported
+src/lib.rs	explorer::test::check_without_progress_updates_still_serves_final_report	tests/checker_explorer/src/http.rt	check_without_progress_updates_still_serves_final_report		ported
+src/lib.rs	explorer::test::err_for_invalid_index	tests/checker_explorer/src/main.rt	clock		ported
+src/lib.rs	explorer::test::evaluates_always_and_sometimes_on_individual_states	tests/checker_explorer/src/main.rt	local_verdicts		ported
+src/lib.rs	explorer::test::explorer_disables_periodic_progress_updates	tests/checker_explorer/src/http.rt	explorer_disables_periodic_progress_updates	Observes no idle path replay across an interval. Explorer reads directly on request.	adapted
+src/lib.rs	explorer::test::explorer_handles_concurrent_clients_and_cancels_on_shutdown	tests/checker_explorer/src/http.rt	concurrent_clients_and_shutdown		ported
+src/lib.rs	explorer::test::omits_local_verdicts_after_leaving_the_model_boundary	tests/checker_explorer/src/main.rt	detour		ported
+src/lib.rs	explorer::test::run_to_completion_endpoint_is_unavailable	tests/checker_explorer/src/http.rt	manual_and_invalid_requests		ported
+src/lib.rs	explorer::test::server_failure_cancels_checking_and_preserves_error	tests/checker_explorer/src/http.rt	server_failure_cancels_checking_and_preserves_error	Tests cancellation and error propagation through the Rattle server controlling task.	adapted
+src/lib.rs	explorer::test::smoke_test_states	tests/checker_explorer/src/actors.rt	smoke_test_states		ported
+src/lib.rs	report::test::a_sampled_trace_cannot_prove_exhaustion	tests/checker_basics/src/verdicts.rt	traversal_without_properties_continues_past_the_first_batch		ported
+src/lib.rs	report::test::assert_no_discovery_rejects_unknown_property_names	tests/checker_basics/src/panics.rt	assert_no_discovery_rejects_unknown_property_names	Checks expected assertion panic in a child process.	adapted
+src/lib.rs	report::test::assert_properties_panics_on_unknown_verdicts_during_progress	tests/checker_basics/src/panics.rt	assert_properties_panics_on_unknown_verdicts_during_progress	Checks expected assertion panic in a child process.	adapted
+src/lib.rs	report::test::borrowed_reporter_can_request_updates_and_cancel	tests/checker_basics/src/progress.rt	borrowed_reporter_can_request_updates_and_cancel		ported
+src/lib.rs	report::test::cancellation_during_the_last_expansion_preserves_the_result	tests/checker_basics/src/progress.rt	cancellation_during_the_last_expansion_preserves_the_result		ported
+src/lib.rs	report::test::cancellation_preserves_established_verdicts	tests/checker_basics/src/progress.rt	cancellation_preserves_established_verdicts		ported
+src/lib.rs	report::test::depth_limit_preserves_resolved_eventuality_verdicts	tests/checker_basics/src/verdicts.rt	independent_outcomes_survive_a_cutoff		ported
+src/lib.rs	report::test::exhaustion_without_discoveries_satisfies_always_and_violates_sometimes	tests/checker_basics/src/progress.rt	exhaustion_without_discoveries_satisfies_always_and_violates_sometimes		ported
+src/lib.rs	report::test::progress_closure_is_not_called_again_after_cancellation	tests/checker_basics/src/progress.rt	progress_closure_is_not_called_again_after_cancellation		ported
+src/lib.rs	report::test::reaching_a_limit_does_not_imply_an_incomplete_search	tests/checker_basics/src/verdicts.rt	traversal_without_properties_continues_past_the_first_batch		ported
+src/lib.rs	report::test::reporter_panic_stops_workers_and_preserves_panic_payload	tests/checker_basics/src/panics.rt	reporter_panic_stops_workers	Reporter aborts with message 29. No typed payload recovery or cleanup unwinding.	partial
+src/lib.rs	report::test::simulation_can_be_conclusive_without_being_exhaustive	tests/checker_basics/src/progress.rt	simulation_can_be_conclusive_without_being_exhaustive		ported
+src/lib.rs	report::test::stopping_on_one_discovery_leaves_other_properties_unknown	tests/checker_basics/src/progress.rt	stopping_on_one_discovery_leaves_other_properties_unknown		ported
+src/lib.rs	semantics::linearizability::test::identifies_linearizable_register_history	tests/semantics/src/linearizability.rt	identifies_linearizable_register_history		ported
+src/lib.rs	semantics::linearizability::test::identifies_linearizable_vec_history	tests/semantics/src/linearizability.rt	identifies_linearizable_vec_history		ported
+src/lib.rs	semantics::linearizability::test::identifies_unlinearizable_register_history	tests/semantics/src/linearizability.rt	identifies_unlinearizable_register_history		ported
+src/lib.rs	semantics::linearizability::test::identifies_unlinearizable_vec_history	tests/semantics/src/linearizability.rt	identifies_unlinearizable_vec_history		ported
+src/lib.rs	semantics::linearizability::test::rejects_invalid_history	tests/semantics/src/linearizability.rt	rejects_invalid_history		ported
+src/lib.rs	semantics::register::test::accepts_valid_histories	tests/semantics/src/register.rt	accepts_valid_histories		ported
+src/lib.rs	semantics::register::test::models_expected_semantics	tests/semantics/src/register.rt	models_expected_semantics		ported
+src/lib.rs	semantics::register::test::rejects_invalid_histories	tests/semantics/src/register.rt	rejects_invalid_histories		ported
+src/lib.rs	semantics::sequential_consistency::test::identifies_serializable_register_history	tests/semantics/src/sequential_consistency.rt	identifies_serializable_register_history		ported
+src/lib.rs	semantics::sequential_consistency::test::identifies_serializable_vec_history	tests/semantics/src/sequential_consistency.rt	identifies_serializable_vec_history		ported
+src/lib.rs	semantics::sequential_consistency::test::identifies_unserializable_register_history	tests/semantics/src/sequential_consistency.rt	identifies_unserializable_register_history		ported
+src/lib.rs	semantics::sequential_consistency::test::identifies_unserializable_vec_history	tests/semantics/src/sequential_consistency.rt	identifies_unserializable_vec_history		ported
+src/lib.rs	semantics::sequential_consistency::test::rejects_invalid_history	tests/semantics/src/sequential_consistency.rt	rejects_invalid_history		ported
+src/lib.rs	semantics::vec::test::accepts_valid_histories	tests/semantics/src/vec.rt	accepts_valid_histories		ported
+src/lib.rs	semantics::vec::test::models_expected_semantics	tests/semantics/src/vec.rt	models_expected_semantics		ported
+src/lib.rs	semantics::vec::test::rejects_invalid_histories	tests/semantics/src/vec.rt	rejects_invalid_histories		ported
+src/lib.rs	semantics::write_once_register::test::accepts_valid_histories	tests/semantics/src/write_once_register.rt	accepts_valid_histories		ported
+src/lib.rs	semantics::write_once_register::test::models_expected_semantics	tests/semantics/src/write_once_register.rt	models_expected_semantics		ported
+src/lib.rs	semantics::write_once_register::test::rejects_invalid_histories	tests/semantics/src/write_once_register.rt	rejects_invalid_histories		ported
+src/lib.rs	temporal::ctl::storage_tests::cancellation_stops_before_the_first_predecessor	tests/temporal/src/ctl_cert.rt	cancellation_stops_before_the_first_predecessor	Checks labels, discovery ranks or cancellation through the public graph API.	adapted
+src/lib.rs	temporal::ctl::storage_tests::universal_scan_counts_parallel_edges_and_skips_blocked_predecessors	tests/temporal/src/ctl_cert.rt	universal_scan_counts_parallel_edges_and_skips_blocked_predecessors	Checks labels, discovery ranks or cancellation through the public graph API.	adapted
+src/lib.rs	temporal::ctl_star::tests::limits_do_not_hide_a_violation_but_failed_evidence_does	tests/temporal/src/fair_ctl_star.rt	limits_do_not_hide_a_violation_but_failed_evidence_does		ported
+src/lib.rs	temporal::ctl_star::tests::shared_gate_checks_every_bit_and_both_lengths	tests/temporal/src/fair_ctl_star.rt	shared_gate_checks_every_bit_and_both_lengths		ported
+src/lib.rs	temporal::kernel_tests::components_of_all_small_graphs	tests/temporal/src/kernel.rt	components_of_all_small_graphs		ported
+src/lib.rs	temporal::kernel_tests::components_of_long_cycles_and_chains	tests/temporal/src/kernel.rt	components_of_long_cycles_and_chains		ported
+src/lib.rs	temporal::kernel_tests::growing_tables_keep_their_entries	tests/temporal/src/kernel.rt	growing_tables_keep_their_entries		ported
+src/lib.rs	temporal::kernel_tests::interruption_and_limits_are_inconclusive	tests/temporal/src/kernel.rt	interruption_and_limits_are_inconclusive		ported
+src/lib.rs	temporal::kernel_tests::malformed_input_is_rejected	tests/kernel_ltl/src/main.rt	malformed_input_is_rejected	Checks adjacency, word and fairness inputs through separate Rattle interfaces.	adapted
+src/lib.rs	temporal::kernel_tests::replay_rejects_mutated_traces	tests/temporal/src/kernel.rt	replay_rejects_mutated_traces		ported
+src/lib.rs	temporal::lasso::tests::a_record_reproduces_its_query	tests/lasso/run.py	a_record_reproduces_its_query	Replays a disagreement bundle on the real worker and compares its trace to a normal session.	adapted
+src/lib.rs	temporal::lasso::tests::no_rust_search_runs_for_lasso	tests/lasso/src/faults.rt	no_rust_search_runs_for_lasso	Counts predicate evaluations with Lasso alone and both engines. Uses the real worker.	adapted
+src/lib.rs	temporal::lasso::tests::old_columns_are_dropped	tests/lasso/src/faults.rt	old_columns_are_dropped	Checks the wire contents of 5,000 queries and the cache-eviction message.	adapted
+src/lib.rs	temporal::lasso::tests::only_matching_conclusions_conclude	tests/lasso/src/main.rt	only_matching_conclusions_conclude		ported
+src/lib.rs	temporal::lasso::tests::shared_subformulas_are_sent_once_and_bounded	tests/lasso/src/faults.rt	shared_subformulas_are_sent_once_and_bounded	Checks exact request nodes and depth and expansion limits.	adapted
+src/lib.rs	temporal::lasso::tests::the_digest_is_that_of_the_setup_script	tests/lasso/run.py	the_digest_is_that_of_the_setup_script	Pass --reference with a pinned Stateright-TL checkout.	adapted
+src/lib.rs	temporal::lasso::worker::tests::a_false_length_allocates_nothing	tests/lasso/run.py	a_false_length_allocates_nothing	Exercises truncated near-limit replies through the worker stream.	adapted
+src/lib.rs	temporal::lasso::worker::tests::answers_are_checked	tests/lasso/run.py	answers_are_checked	Checks encoded replies through the worker stream.	adapted
+src/lib.rs	temporal::symmetry::tests::audit_rejects_asymmetric_state_action_and_transition	tests/temporal/src/symmetry.rt	audit_rejects_asymmetric_state_action_and_transition		ported
+src/lib.rs	temporal::symmetry::tests::audited_replica_quotient_preserves_queries_under_both_modes	tests/temporal/src/symmetry.rt	audited_replica_quotient_preserves_queries_under_both_modes		ported
+src/lib.rs	temporal::symmetry::tests::bounds_and_rejected_states_are_never_hidden	tests/temporal/src/symmetry.rt	bounds_and_rejected_states_are_never_hidden		ported
+src/lib.rs	temporal::symmetry::tests::two_overlapping_writes_fit_below_ten_thousand_states	tests/temporal/src/symmetry.rt	two_overlapping_writes_fit_below_ten_thousand_states		ported
+src/lib.rs	util::collection_boundaries::hashing_preserves_map_boundaries	tests/util/src/boundaries.rt	hashing_preserves_map_boundaries		ported
+src/lib.rs	util::collection_boundaries::hashing_preserves_nested_collection_boundaries	tests/util/src/boundaries.rt	hashing_preserves_nested_collection_boundaries		ported
+src/lib.rs	util::collection_boundaries::hashing_preserves_set_boundaries	tests/util/src/boundaries.rt	hashing_preserves_set_boundaries		ported
+src/lib.rs	util::collection_boundaries::map_hashing_is_order_independent	tests/util/src/boundaries.rt	map_hashing_is_order_independent		ported
+src/lib.rs	util::collection_boundaries::set_hashing_is_order_independent	tests/util/src/boundaries.rt	set_hashing_is_order_independent		ported
+src/lib.rs	util::densenatmap::test::can_construct_and_insert	tests/util/src/dense.rt	can_construct_and_insert		ported
+src/lib.rs	util::densenatmap::test::can_rewrite	tests/util/src/dense.rt	can_rewrite		ported
+src/lib.rs	util::densenatmap::test::panics_on_out_of_order_insertion	tests/util/src/dense.rt	panics_on_out_of_order_insertion		ported
+src/lib.rs	util::hashable_hash_map_test::can_hash_map_of_maps	tests/util/src/map.rt	can_hash_map_of_maps		ported
+src/lib.rs	util::hashable_hash_map_test::different_hash_if_items_differ	tests/util/src/map.rt	different_hash_if_items_differ		ported
+src/lib.rs	util::hashable_hash_map_test::insertion_order_is_irrelevant	tests/util/src/map.rt	insertion_order_is_irrelevant		ported
+src/lib.rs	util::hashable_hash_set_test::can_hash_set_of_sets	tests/util/src/set.rt	can_hash_set_of_sets		ported
+src/lib.rs	util::hashable_hash_set_test::different_hash_if_items_differ	tests/util/src/set.rt	different_hash_if_items_differ		ported
+src/lib.rs	util::hashable_hash_set_test::insertion_order_is_irrelevant	tests/util/src/set.rt	insertion_order_is_irrelevant		ported
+src/lib.rs	util::vector_clock::test::can_display	tests/util/src/vector_clock.rt	can_display		ported
+src/lib.rs	util::vector_clock::test::can_equate	tests/util/src/vector_clock.rt	can_equate		ported
+src/lib.rs	util::vector_clock::test::can_hash	tests/util/src/vector_clock.rt	can_hash		ported
+src/lib.rs	util::vector_clock::test::can_increment	tests/util/src/vector_clock.rt	can_increment		ported
+src/lib.rs	util::vector_clock::test::can_merge	tests/util/src/vector_clock.rt	can_merge		ported
+src/lib.rs	util::vector_clock::test::can_order_partially	tests/util/src/vector_clock.rt	can_order_partially		ported
+tests/baseline.rs	avoiding_cycles	tests/checker_liveness/src/upstream.rt	run		ported
+tests/baseline.rs	unsatisfied_join_in_either_order	tests/checker_liveness/src/upstream.rt	run		ported
+tests/baseline.rs	upstream_limits	tests/checker_liveness/src/upstream.rt	run		ported
+tests/components.rs	parallel_avoiding_paths	tests/temporal/src/components.rt	parallel_avoiding_paths		ported
+tests/components.rs	parallel_fairness_keeps_enabling_exits	tests/temporal/src/components.rt	parallel_fairness_keeps_enabling_exits		ported
+tests/components.rs	partitions	tests/temporal/src/components.rt	partitions		ported
+tests/components.rs	queries	tests/temporal/src/components.rt	queries		ported
+tests/ctl.rs	differential_all_three_state_relations	tests/temporal/src/branching.rt	differential_all_three_state_relations		ported
+tests/ctl.rs	formula_sharing_is_by_identity	tests/temporal/src/branching.rt	formula_sharing_is_by_identity		ported
+tests/ctl.rs	interruption_is_inconclusive	tests/temporal/src/branching.rt	interruption_is_inconclusive		ported
+tests/ctl.rs	losing_recovery_is_a_replayable_prefix	tests/temporal/src/branching.rt	losing_recovery_is_a_replayable_prefix		ported
+tests/ctl.rs	nested_ctl_and_ctl_star_agree	tests/temporal/src/branching.rt	nested_ctl_and_ctl_star_agree		ported
+tests/ctl.rs	parallel_edges_completion_and_multiple_roots	tests/temporal/src/branching.rt	parallel_edges_completion_and_multiple_roots		ported
+tests/ctl.rs	possible_recovery_does_not_imply_progress	tests/temporal/src/branching.rt	possible_recovery_does_not_imply_progress		ported
+tests/ctl_cert.rs	all_three_state_graphs_and_both_completion_modes	tests/temporal/src/ctl_cert.rt	all_three_state_graphs_and_both_completion_modes		ported
+tests/ctl_cert.rs	reject_circular_membership_and_omitted_membership	tests/temporal/src/ctl_cert.rt	reject_circular_membership_and_omitted_membership		ported
+tests/ctl_cert.rs	serialized_evidence_is_checked_against_separate_inputs	tests/temporal/src/ctl_cert.rt	serialized_evidence_is_checked_against_separate_inputs		ported
+tests/ctl_cert.rs	shared_subformulas_and_cancellation	tests/temporal/src/ctl_cert.rt	shared_subformulas_and_cancellation		ported
+tests/ctl_star.rs	all_paths_match_ltl_over_every_three_state_relation	tests/temporal/src/star.rt	all_paths_match_ltl_over_every_three_state_relation		ported
+tests/ctl_star.rs	malformed_and_bounded_searches_never_certify	tests/temporal/src/star.rt	malformed_and_bounded_searches_never_certify		ported
+tests/ctl_star.rs	nested_quantification_with_multiple_buchi_sets	tests/temporal/src/star.rt	nested_quantification_with_multiple_buchi_sets		ported
+tests/ctl_star.rs	one_future_must_satisfy_both_obligations	tests/temporal/src/star.rt	one_future_must_satisfy_both_obligations		ported
+tests/dense.rs	dense_paths	tests/temporal/src/dense.rt	dense_paths		ported
+tests/disk.rs	disk_agrees_on_small_graphs	tests/temporal/src/disk.rt	disk_agrees_on_small_graphs	Uses Rattle checkpoint files for the same disk operations.	adapted
+tests/disk.rs	disk_streett_subcycle_and_limits	tests/temporal/src/disk.rt	disk_streett_subcycle_and_limits	Uses Rattle checkpoint files for the same disk operations.	adapted
+tests/disk.rs	disk_tour_multiple_labels	tests/temporal/src/disk.rt	disk_tour_multiple_labels	Uses Rattle checkpoint files for the same disk operations.	adapted
+tests/disk.rs	exact_disk_collision	tests/temporal/src/disk.rt	exact_disk_collision	Uses Rattle checkpoint files for the same disk operations.	adapted
+tests/disk.rs	resume_and_reject	tests/temporal/src/disk.rt	resume_and_reject	Uses Rattle checkpoint files for the same disk operations.	adapted
+tests/exclude.rs	a_wrong_rule_is_an_error_and_not_a_loop	tests/temporal/src/exclude.rt	a_wrong_rule_is_an_error_and_not_a_loop		ported
+tests/exclude.rs	another_checker_is_not_trusted_with_traces	tests/temporal/src/exclude.rt	another_checker_is_not_trusted_with_traces		ported
+tests/exclude.rs	faults_in_one_component_are_told_apart	tests/temporal/src/exclude.rt	faults_in_one_component_are_told_apart		ported
+tests/exclude.rs	interruption_and_infeasible_assumptions	tests/temporal/src/exclude.rt	interruption_and_infeasible_assumptions		ported
+tests/exclude.rs	no_group_is_missing	tests/temporal/src/exclude.rt	no_group_is_missing		ported
+tests/fair_ctl_star.rs	audit_rejects_hidden_nested_and_feasibility_disagreements	tests/temporal/src/fair_ctl_star.rt	audit_rejects_hidden_nested_and_feasibility_disagreements		ported
+tests/fair_ctl_star.rs	branching_costs	tests/temporal/src/fair_ctl_star.rt	branching_costs	Includes the timing experiment in the normal suite. No speed threshold.	adapted
+tests/fair_ctl_star.rs	budgets_and_cancellation_are_inconclusive	tests/temporal/src/fair_ctl_star.rt	budgets_and_cancellation_are_inconclusive		ported
+tests/fair_ctl_star.rs	cancellation_during_last_atom_prevents_a_verdict	tests/temporal/src/fair_ctl_star.rt	cancellation_during_last_atom_prevents_a_verdict		ported
+tests/fair_ctl_star.rs	certificate_limits_do_not_become_negative_labels	tests/temporal/src/fair_ctl_star.rt	certificate_limits_do_not_become_negative_labels		ported
+tests/fair_ctl_star.rs	compare_branching_certificates_with_shared_search	tests/temporal/src/fair_ctl_star.rt	compare_branching_certificates_with_shared_search		ported
+tests/fair_ctl_star.rs	evidence_comes_from_the_operand_that_fails	tests/temporal/src/fair_ctl_star.rt	evidence_comes_from_the_operand_that_fails		ported
+tests/fair_ctl_star.rs	infeasible_assumptions_never_certify	tests/temporal/src/fair_ctl_star.rt	infeasible_assumptions_never_certify		ported
+tests/fair_ctl_star.rs	nested_formulas_match_recurrent_set_oracle	tests/temporal/src/fair_ctl_star.rt	nested_formulas_match_recurrent_set_oracle		ported
+tests/fair_ctl_star.rs	nested_witness_starts_at_the_requested_state	tests/temporal/src/fair_ctl_star.rt	nested_witness_starts_at_the_requested_state		ported
+tests/fair_ctl_star.rs	removing_nodes_for_one_strong_class_exposes_another	tests/temporal/src/fair_ctl_star.rt	removing_nodes_for_one_strong_class_exposes_another		ported
+tests/fair_ctl_star.rs	replay_nested_evidence_and_reject_edits	tests/temporal/src/fair_ctl_star.rt	replay_nested_evidence_and_reject_edits		ported
+tests/fair_ctl_star.rs	root_verdict_prioritizes_first_feasible_failure_in_every_order	tests/temporal/src/fair_ctl_star.rt	root_verdict_prioritizes_first_feasible_failure_in_every_order		ported
+tests/fair_ctl_star.rs	single_quantifiers_match_fair_ltl_backend	tests/temporal/src/fair_ctl_star.rt	single_quantifiers_match_fair_ltl_backend		ported
+tests/fair_ctl_star.rs	unfair_check_keeps_identifying_only_the_state	tests/temporal/src/fair_ctl_star.rt	unfair_check_keeps_identifying_only_the_state		ported
+tests/history.rs	all_three_vertex_dependency_graphs	tests/history/src/graphs.rt	all_three_vertex_dependency_graphs		ported
+tests/history.rs	bad_inputs_do_not_pass	tests/history/src/decoding.rt	bad_inputs_do_not_pass		ported
+tests/history.rs	both_input_and_search_limits_are_inconclusive	tests/history/src/registers.rt	both_input_and_search_limits_are_inconclusive		ported
+tests/history.rs	dependency_classes_overlap_but_not_every_cycle_is_g_single	tests/history/src/graphs.rt	dependency_classes_overlap_but_not_every_cycle_is_g_single		ported
+tests/history.rs	long_fork_needs_incomparable_observers	tests/history/src/graphs.rt	long_fork_needs_incomparable_observers		ported
+tests/history.rs	only_committed_transactions_enter_the_graph	tests/history/src/graphs.rt	only_committed_transactions_enter_the_graph		ported
+tests/history.rs	register_agrees_with_streaming_oracle	tests/history/src/registers.rt	register_agrees_with_streaming_oracle		ported
+tests/history.rs	register_obeys_real_time_and_returns_serialization	tests/history/src/registers.rt	register_obeys_real_time_and_returns_serialization		ported
+tests/history.rs	reject_duplicate_items_before_overwriting_evidence	tests/history/src/decoding.rt	reject_duplicate_items_before_overwriting_evidence		ported
+tests/history.rs	session_compares_only_earlier_versions_of_same_client	tests/history/src/registers.rt	session_compares_only_earlier_versions_of_same_client		ported
+tests/inclusion.rs	distinction_and_fairness	tests/temporal/src/inclusion.rt	distinction_and_fairness		ported
+tests/inclusion.rs	exhaustive_visible_two_state_graphs	tests/temporal/src/inclusion.rt	exhaustive_visible_two_state_graphs		ported
+tests/inclusion.rs	nondeterministic_inclusion	tests/temporal/src/inclusion.rt	nondeterministic_inclusion		ported
+tests/lasso.rs	a_real_self_loop_is_not_a_stutter	tests/lasso/src/real.rt	a_real_self_loop_is_not_a_stutter		ported
+tests/lasso.rs	a_running_search_can_be_stopped	tests/lasso/src/real.rt	a_running_search_can_be_stopped		ported
+tests/lasso.rs	a_worker_can_be_started_early	tests/lasso/src/real.rt	a_worker_can_be_started_early		ported
+tests/lasso.rs	all_groups_of_violations	tests/lasso/src/real.rt	all_groups_of_violations	100 graphs and two grouping rules using SplitMix64 draws.	adapted
+tests/lasso.rs	an_abandoned_worker_stops	tests/lasso/run.py	an_abandoned_worker_stops	A wrapper launches the real worker. A timeout interrupts the wrapper, then the test waits for the worker to stop.	adapted
+tests/lasso.rs	an_impure_predicate_does_not_spoil_other_queries	tests/lasso/src/real.rt	an_impure_predicate_does_not_spoil_other_queries		ported
+tests/lasso.rs	atoms_are_told_apart_by_predicate_not_name	tests/lasso/src/real.rt	atoms_are_told_apart_by_predicate_not_name		ported
+tests/lasso.rs	impure_predicates_are_noticed	tests/lasso/src/real.rt	impure_predicates_are_noticed		ported
+tests/lasso.rs	infeasible_assumptions_verify_nothing	tests/lasso/src/real.rt	infeasible_assumptions_verify_nothing		ported
+tests/lasso.rs	limits_are_kept_or_refused	tests/lasso/src/real.rt	limits_are_kept_or_refused		ported
+tests/lasso.rs	many_parallel_steps	tests/lasso/src/real.rt	many_parallel_steps		ported
+tests/lasso.rs	nested_until_and_release	tests/lasso/src/real.rt	nested_until_and_release		ported
+tests/lasso.rs	next_and_positions	tests/lasso/src/real.rt	next_and_positions		ported
+tests/lasso.rs	only_some_initial_states_have_fair_runs	tests/lasso/src/real.rt	only_some_initial_states_have_fair_runs		ported
+tests/lasso.rs	parallel_steps_keep_their_identity	tests/lasso/src/real.rt	parallel_steps_keep_their_identity		ported
+tests/lasso.rs	predicates_are_evaluated_once	tests/lasso/src/real.rt	predicates_are_evaluated_once		ported
+tests/lasso.rs	random_models_formulas_and_fairness	tests/lasso/src/real.rt	random_models_formulas_and_fairness	6,000 paired queries by default using SplitMix64 draws.	adapted
+tests/lasso.rs	sessions_are_independent	tests/lasso/src/real.rt	sessions_are_independent		ported
+tests/lasso.rs	several_roots_and_terminal_states	tests/lasso/src/real.rt	several_roots_and_terminal_states		ported
+tests/lasso.rs	sharing_does_not_slow_validation_down	tests/lasso/src/real.rt	sharing_does_not_slow_validation_down		ported
+tests/lasso.rs	single_runs_against_the_definitions	tests/lasso/src/real.rt	single_runs_against_the_definitions	3,200 independent word evaluations using SplitMix64 draws.	adapted
+tests/lasso.rs	step_predicates_see_both_ends	tests/lasso/src/real.rt	step_predicates_see_both_ends		ported
+tests/lasso.rs	strong_fairness_is_stronger_than_weak	tests/lasso/src/real.rt	strong_fairness_is_stronger_than_weak		ported
+tests/lasso.rs	weak_fairness_of_a_continuously_enabled_action	tests/lasso/src/real.rt	weak_fairness_of_a_continuously_enabled_action		ported
+tests/lasso_faults.rs	faults are never conclusions	tests/lasso/src/faults.rt	faults	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	handshake	tests/lasso/src/faults.rt	handshake	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	discovery	tests/lasso/src/faults.rt	discovery	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	verdict table	tests/lasso/src/faults.rt	table	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	feasibility	tests/lasso/src/faults.rt	feasibility	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	interruption	tests/lasso/src/faults.rt	interruption	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	recovery	tests/lasso/src/faults.rt	recovery	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/lasso_faults.rs	records	tests/lasso/src/faults.rt	records	tests/lasso/run.py launches the mock workers and checks lifecycle and filesystem effects.	adapted
+tests/partial.rs	a_complete_part_is_a_graph	tests/temporal/src/partial.rt	a_complete_part_is_a_graph		ported
+tests/partial.rs	a_deadline_keeps_what_was_found	tests/temporal/src/partial.rt	a_deadline_keeps_what_was_found		ported
+tests/partial.rs	an_open_state_is_no_deadlock_and_no_loop	tests/temporal/src/partial.rt	an_open_state_is_no_deadlock_and_no_loop		ported
+tests/partial.rs	every_kind_of_cut	tests/temporal/src/partial.rt	every_kind_of_cut		ported
+tests/partial.rs	fairness_is_not_read_off_missing_steps	tests/temporal/src/partial.rt	fairness_is_not_read_off_missing_steps		ported
+tests/partial.rs	findings_carry_over_to_the_whole_model	tests/temporal/src/partial.rt	findings_carry_over_to_the_whole_model		ported
+tests/partial.rs	finds_a_bug_before_the_limit	tests/temporal/src/partial.rt	finds_a_bug_before_the_limit		ported
+tests/partial.rs	open_states_may_lead_to_a_loop	tests/temporal/src/partial.rt	open_states_may_lead_to_a_loop		ported
+tests/temporal.rs	assumptions_are_shared_between_formulas	tests/temporal/src/linear.rt	assumptions_are_shared_between_formulas		ported
+tests/temporal.rs	collisions	tests/temporal/src/graphs.rt	collisions		ported
+tests/temporal.rs	eventually	tests/temporal/src/graphs.rt	eventually		ported
+tests/temporal.rs	evidence	tests/temporal/src/graphs.rt	evidence		ported
+tests/temporal.rs	exhaustive_three_state_eventuality	tests/temporal/src/graphs.rt	exhaustive_three_state_eventuality		ported
+tests/temporal.rs	fairness	tests/temporal/src/linear.rt	fairness		ported
+tests/temporal.rs	formulas_with_many_branches	tests/temporal/src/linear.rt	formulas_with_many_branches		ported
+tests/temporal.rs	graph	tests/temporal/src/graphs.rt	exploration		ported
+tests/temporal.rs	incomplete	tests/temporal/src/graphs.rt	incomplete		ported
+tests/temporal.rs	ltl	tests/temporal/src/linear.rt	ltl		ported
+tests/temporal.rs	parallel	tests/temporal/src/graphs.rt	parallel		ported
+tests/temporal.rs	partial_graph_does_not_justify_a_pass	tests/temporal/src/graphs.rt	partial_graph_does_not_justify_a_pass		ported
+tests/temporal.rs	refinement	tests/temporal/src/refinement.rt	refinement		ported
+tests/temporal.rs	replay	tests/temporal/src/graphs.rt	replay		ported
+tests/temporal.rs	state_atoms_are_evaluated_once_per_state	tests/temporal/src/linear.rt	state_atoms_are_evaluated_once_per_state		ported
+tests/upstream.rs	absent_trigger_and_multiple_initials	tests/checker_liveness/src/upstream.rt	progress		ported
+tests/upstream.rs	default_checkers_agree_with_the_graph	tests/checker_liveness/src/upstream.rt	default_checkers_agree_with_the_graph		ported
+tests/upstream.rs	possible_is_distinct_from_inevitable_and_fair	tests/checker_liveness/src/upstream.rt	progress		ported
+tests/upstream.rs	reachable_trap_and_late_trigger	tests/checker_liveness/src/upstream.rt	progress		ported
+tests/verified.rs	agrees_with_the_unverified_search	tests/temporal/src/verified.rt	agrees_with_the_unverified_search		ported
+tests/verified.rs	fairness_controls	tests/temporal/src/verified.rt	fairness_controls		ported
+tests/verified.rs	leader_election_needs_the_right_fairness	tests/temporal/src/verified.rt	leader_election_needs_the_right_fairness		ported
+tests/verified.rs	many_obligation_sets	tests/temporal/src/verified.rt	many_obligation_sets		ported
+tests/verified.rs	parallel_edges_and_self_loops_are_distinct	tests/temporal/src/verified.rt	parallel_edges_and_self_loops_are_distinct		ported
+tests/verified.rs	product_limits_do_not_apply_to_feasibility	tests/temporal/src/verified.rt	product_limits_do_not_apply_to_feasibility		ported
+tests/verified.rs	weak_and_strong_fairness_differ	tests/temporal/src/verified.rt	weak_and_strong_fairness_differ		ported
+tests/violations.rs	consequences_are_marked	tests/temporal/src/violations.rt	consequences_are_marked		ported
+tests/violations.rs	every_component_is_sampled	tests/temporal/src/violations.rt	every_component_is_sampled		ported
+tests/violations.rs	initial_states_deadlocks_and_steps	tests/temporal/src/violations.rt	initial_states_deadlocks_and_steps		ported
+tests/violations.rs	interruption_is_never_complete	tests/temporal/src/violations.rt	interruption_is_never_complete		ported
+tests/violations.rs	invariant_groups_match_brute_force	tests/temporal/src/violations.rt	invariant_groups_match_brute_force		ported
+tests/violations.rs	samples_are_genuine	tests/temporal/src/violations.rt	samples_are_genuine		ported
+tests/violations.rs	seeded_faults_are_told_apart	tests/temporal/src/violations.rt	seeded_faults_are_told_apart		ported
+tests/words.rs	seeded_words	tests/temporal/src/words.rt	seeded_words		ported
+tests/words.rs	shared_subformulas	tests/temporal/src/words.rt	shared_subformulas		ported
+examples/2pc.rs	can_model_2pc	tests/examples/src/main.rt	two_phase		ported
+examples/heartbeat.rs	election_after_reconnection	tests/heartbeat/src/main.rt	election_after_reconnection		ported
+examples/leader.rs	only_fair_branching_time_separates_the_designs	tests/leader/src/main.rt	only_fair_branching_time_separates_the_designs		ported
+examples/linearizable-register.rs	can_model_linearizable_register	tests/examples/src/main.rt	linearizable_register		ported
+examples/paxos.rs	can_model_paxos	tests/examples/src/main.rt	paxos		ported
+examples/raft.rs	visits_expected_number_of_unique_states	tests/examples/src/main.rt	raft		ported
+examples/single-copy-register.rs	can_model_single_copy_register	tests/examples/src/main.rt	single_copy_register		ported
+doctest	src/actor.rs - actor (line 11)	tests/doctests/src/actors.rt	logical_clock		ported
+doctest	src/actor.rs - actor::Actor::Msg (line 311)	tests/doctests/src/actors.rt	associated_types	Explicit tagged JSON round trip with sr_json in place of Serde derives.	adapted
+doctest	src/actor.rs - actor::Actor::Random (line 353)	tests/doctests/src/actors.rt	associated_types		ported
+doctest	src/actor.rs - actor::Actor::State (line 333)	tests/doctests/src/actors.rt	associated_types		ported
+doctest	src/actor.rs - actor::Actor::Storage (line 343)	tests/doctests/src/actors.rt	associated_types		ported
+doctest	src/actor.rs - actor::Actor::Timer (line 323)	tests/doctests/src/actors.rt	associated_types		ported
+doctest	src/actor.rs - actor::Id::vec_from (line 136)	tests/doctests/src/actors.rt	run		ported
+doctest	src/actor/spawn.rs - actor::spawn::spawn (line 49)	tests/doctests/src/actors.rt	spawn_actors	Compile only, as upstream. Idle is a no-op actor with unit message and storage.	adapted
+doctest	src/checker.rs - checker::BfsChecker (line 239)	tests/doctests/compile_fail/bfs/src/main.rt	main	tests/doctests/compile_fail.py expects the missing BfsChecker::symmetry_fn diagnostic.	adapted
+doctest	src/checker.rs - checker::Report (line 504)	tests/doctests/src/main.rt	reports		ported
+doctest	src/checker/representative.rs - checker::representative::Representative (line 22)	tests/doctests/src/collections.rt	rewrite		ported
+doctest	src/checker/visitor.rs - checker::visitor::CheckerVisitor (line 13)	tests/doctests/src/main.rt	visitors		ported
+doctest	src/checker/visitor.rs - checker::visitor::PathRecorder (line 37)	tests/doctests/src/main.rt	visitors		ported
+doctest	src/checker/visitor.rs - checker::visitor::StateRecorder (line 81)	tests/doctests/src/main.rt	visitors		ported
+doctest	src/explorer.rs - explorer::serve (line 40)	tests/doctests/src/explorer.rt	run	Blocking launcher type-checked, corresponding view exercised in process.	adapted
+doctest	src/explorer.rs - explorer::serve_with_check (line 149)	tests/doctests/src/explorer.rt	run	Blocking launcher type-checked, corresponding view exercised in process.	adapted
+doctest	src/explorer.rs - explorer::serve_with_spec (line 112)	tests/doctests/src/explorer.rt	run	Blocking launcher type-checked, corresponding view exercised in process.	adapted
+doctest	src/history.rs - history (line 7)	tests/history/src/registers.rt	documented_examples		ported
+doctest	src/lib.rs - (line 39)	tests/doctests/src/main.rt	puzzle		ported
+doctest	src/lib.rs - Model::explore (line 261)	tests/doctests/src/explorer.rt	run	Blocking launcher type-checked, corresponding view exercised in process.	adapted
+doctest	src/lib.rs - Specification (line 290)	tests/doctests/src/main.rt	specification		ported
+doctest	src/lib.rs - temporal (line 25)	tests/doctests/src/temporal.rt	delivery	Graph obtains the same delivery property from Model::properties.	adapted
+doctest	src/report.rs - report (line 23)	tests/doctests/src/main.rt	reports		ported
+doctest	src/report.rs - report (line 36)	tests/doctests/src/main.rt	reports		ported
+doctest	src/temporal/../../docs/temporal/partial.md - temporal::partial::Guide (line 5)	tests/doctests/src/temporal.rt	tickets		ported
+doctest	src/temporal/../../docs/temporal/violations.md - temporal::violations::Guide (line 100)	tests/doctests/src/violations.rt	lock		ported
+doctest	src/temporal/../../docs/temporal/violations.md - temporal::violations::Guide (line 19)	tests/doctests/src/violations.rt	lock		ported
+doctest	src/temporal/../../docs/temporal/violations.md - temporal::violations::Guide (line 79)	tests/doctests/src/violations.rt	lock		ported
+doctest	src/temporal/ctl.rs - temporal::ctl::Ctl (line 101)	tests/doctests/src/temporal.rt	checked		ported
+doctest	src/temporal/ctl.rs - temporal::ctl::Ctl (line 30)	tests/doctests/src/temporal.rt	ctl		ported
+doctest	src/temporal/ctl_star.rs - temporal::ctl_star::CtlStar (line 30)	tests/doctests/src/temporal.rt	ctl_star		ported
+doctest	src/temporal/ctl_star.rs - temporal::ctl_star::CtlStar (line 56)	tests/doctests/src/temporal.rt	fair_ctl_star		ported
+doctest	src/temporal/ctl_star.rs - temporal::ctl_star::CtlStar (line 90)	tests/doctests/src/temporal.rt	audit		ported
+doctest	src/temporal/lasso.rs - temporal::lasso::Backend (line 61)	tests/doctests/src/temporal.rt	backends	Native queries always run. tools/lasso.py also exercises the Lasso and Both branches.	adapted
+doctest	src/temporal/partial.rs - temporal::partial::Partial (line 14)	tests/doctests/src/temporal.rt	counter		ported
+doctest	src/temporal/violations.rs - temporal::violations::Graph<'_,M>::invariant_violations (line 100)	tests/doctests/src/violations.rt	tank		ported
+doctest	src/util.rs - util (line 33)	tests/doctests/src/collections.rt	hashable_set		ported
+doctest	src/util.rs - util (line 7)	tests/doctests/compile_fail/set/src/main.rt	main	tests/doctests/compile_fail.py expects the missing hash implementation diagnostic.	adapted
+doctest	src/util/densenatmap.rs - util::densenatmap::DenseNatMap (line 18)	tests/doctests/src/collections.rt	typed_indices		ported
+doctest	src/util/densenatmap.rs - util::densenatmap::DenseNatMap (line 34)	tests/doctests/src/collections.rt	typed_indices		ported
+doctest	src/util/densenatmap.rs - util::densenatmap::DenseNatMap (line 55)	tests/util/src/dense.rt	can_construct_and_insert		ported
+doctest	src/util/densenatmap.rs - util::densenatmap::DenseNatMap (line 63)	tests/util/src/dense.rt	can_construct_and_insert		ported

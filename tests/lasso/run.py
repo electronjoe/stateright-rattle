@@ -341,8 +341,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, help="also exercise the real, pinned Lean worker")
     parser.add_argument("--reference", type=Path, help="also verify the pinned source digest")
+    parser.add_argument("--built", action="store_true", help="use an already tested binary")
     args = parser.parse_args()
-    subprocess.run([ROOT / "tools/test.py", ROOT / "tests/lasso"], check=True)
+    if not args.built:
+        subprocess.run([ROOT / "tools/test.py", ROOT / "tests/lasso"], check=True)
     if args.reference:
         the_digest_is_that_of_the_setup_script(args.reference)
         print("ok worker sources", flush=True)

@@ -60,7 +60,20 @@ def main():
             if status != "ok":
                 failed += 1
                 print(text[-4000:])
-    print(f"{len(names) - failed} passed, {failed} failed")
+    print(f"{len(names) - failed} passed, {failed} failed", flush=True)
+    if not failed and names:
+        # Also run the negative compiler tests and mock worker protocol
+        # cases in a clean build. Neither requires a reference checkout.
+        extras = []
+        if not wanted:
+            extras.append(["tests/parity.py"])
+        if "test_doctests" in names:
+            extras.append(["tests/doctests/compile_fail.py"])
+        if not wanted:
+            extras.append(["tests/lasso/run.py", "--built"])
+        for args in extras:
+            if subprocess.run([sys.executable, *args], cwd=ROOT).returncode:
+                failed += 1
     sys.exit(1 if failed or not names else 0)
 
 
