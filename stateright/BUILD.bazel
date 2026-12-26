@@ -2,5 +2,5 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "stateright",
-    deps = ["@rattle//library/std"],
+    deps = ["//json:sr_json", "@rattle//library/std"],
 )

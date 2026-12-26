@@ -6,6 +6,7 @@ mod basic;
 mod ctl;
 mod ctl_star;
 mod dense;
+mod evidence;
 mod fair;
 mod inclusion;
 mod ltl;
@@ -29,6 +30,7 @@ pub use basic::{Hop, Trace, Verdict};
 pub use ctl::Ctl;
 pub use ctl_star::CtlStar;
 pub use dense::dense_eventually;
+pub use evidence::EvidenceValue;
 pub use fair::Fairness;
 pub use inclusion::{Inclusion, TraceLanguage};
 pub use ltl::Formula;
@@ -58,6 +60,7 @@ pub enum Reason {
     Unsupported(String),
     Invalid(String),
     Internal(String),
+    Storage(String),
     NoFairBehavior,
 }
 

@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+//! Stateright-TL stateright.graph/1 evidence. Atoms are tabulated on completed edges.
+use super::{Fairness, Formula, Graph, Reason};
+use super::ltl::Expr;
+use super::rows::has;
+use crate::Model;
+use sr_json::Value;
+use std::collections::HashMap;
+
+/// A model can supply its own encoding for states or actions.
+pub trait EvidenceValue {
+    fn evidence_value(&self) -> Value;
+}
+
+impl EvidenceValue for u8 { fn evidence_value(&self) -> Value { Value::Uint(*self as u64) } }
+impl EvidenceValue for u16 { fn evidence_value(&self) -> Value { Value::Uint(*self as u64) } }
+impl EvidenceValue for u32 { fn evidence_value(&self) -> Value { Value::Uint(*self as u64) } }
+impl EvidenceValue for u64 { fn evidence_value(&self) -> Value { Value::Uint(*self) } }
+impl EvidenceValue for usize { fn evidence_value(&self) -> Value { Value::number(*self) } }
+impl EvidenceValue for i32 { fn evidence_value(&self) -> Value { Value::signed(*self as i64) } }
+impl EvidenceValue for i64 { fn evidence_value(&self) -> Value { Value::signed(*self) } }
+impl EvidenceValue for bool { fn evidence_value(&self) -> Value { Value::Bool(*self) } }
+impl EvidenceValue for String { fn evidence_value(&self) -> Value { Value::Text(self.clone()) } }
+impl EvidenceValue for () { fn evidence_value(&self) -> Value { Value::Null } }
+impl EvidenceValue for Value { fn evidence_value(&self) -> Value { self.clone() } }
+
+impl<'a, M: Model> Graph<'a, M> {
+    pub fn evidence(&self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>])
+        -> Result<Value, Reason>
+    where
+        M::State: EvidenceValue,
+        M::Action: EvidenceValue,
+    {
+        self.evidence_with(p, fs, |s| s.evidence_value(), |a| a.evidence_value())
+    }
+
+    pub fn evidence_with(
+        &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>],
+        state: impl Fn(&M::State) -> Value, action: impl Fn(&M::Action) -> Value,
+    ) -> Result<Value, Reason> {
+        let tables = self.classes(fs)?;
+        let mut fairness = Vec::new();
+        for j in 0..fs.len() {
+            let mut enabled = Vec::new();
+            let mut taken = Vec::new();
+            for i in 0..self.states.len() {
+                self.limits.poll()?;
+                enabled.push(Value::Bool(has(tables.enabled(i), j)));
+                let mut row = Vec::new();
+                for k in tables.rows.start[i]..tables.rows.start[i + 1] {
+                    row.push(Value::Bool(has(tables.taken(k), j)));
+                }
+                taken.push(Value::List(row));
+            }
+            fairness.push(Value::object(vec![
+                ("name", Value::text(&fs[j].name)), ("strong", Value::Bool(fs[j].strong)),
+                ("enabled", Value::List(enabled)), ("taken", Value::List(taken)),
+            ]));
+        }
+        let mut nodes = Vec::new();
+        let root = self.encode_formula(p, &mut nodes, &mut HashMap::new(), 0)?;
+        let mut initial = Vec::new();
+        for &i in &self.roots {
+            initial.push(Value::number(i));
+        }
+        let mut states = Vec::new();
+        let mut edges = Vec::new();
+        for s in 0..self.states.len() {
+            self.limits.poll()?;
+            states.push(state(&self.states[s]));
+            let mut row = Vec::new();
+            for e in &self.out[s] {
+                row.push(Value::object(vec![
+                    ("to", Value::number(e.to)),
+                    ("index", match e.index { Some(i) => Value::number(i), None => Value::Null }),
+                    ("action", match &e.action { Some(a) => action(a), None => Value::Null }),
+                ]));
+            }
+            edges.push(Value::List(row));
+        }
+        self.limits.poll()?;
+        Ok(Value::object(vec![
+            ("schema", Value::text("stateright.graph/1")),
+            ("mode", Value::Text(format!("{:?}", self.mode))),
+            ("initial", Value::List(initial)), ("states", Value::List(states)), ("edges", Value::List(edges)),
+            ("predicates", Value::List(Vec::new())), ("fairness", Value::List(fairness)),
+            ("root", root), ("formula", Value::List(nodes)),
+        ]))
+    }
+
+    fn encode_formula(
+        &self, p: &Formula<M::State, M::Action>, nodes: &mut Vec<Value>,
+        ids: &mut HashMap<usize, usize>, depth: usize,
+    ) -> Result<Value, Reason> {
+        self.limits.poll()?;
+        if depth > 256 {
+            return Err(Reason::Unsupported("formula depth exceeds 256".to_string()));
+        }
+        if let Some(&id) = ids.get(&p.address()) {
+            return Ok(Value::number(id));
+        }
+        let mut sub = |x: &Formula<M::State, M::Action>| self.encode_formula(x, nodes, ids, depth + 1);
+        let node = match &*p.0 {
+            Expr::Constant(v) => vec![Value::text("const"), Value::Bool(*v)],
+            Expr::Atom(name, test) => {
+                let mut rows = Vec::new();
+                for i in 0..self.out.len() {
+                    self.limits.poll()?;
+                    let mut row = Vec::new();
+                    for e in &self.out[i] {
+                        row.push(Value::Bool(test(&self.states[i], e.action.as_ref(), &self.states[e.to])));
+                    }
+                    rows.push(Value::List(row));
+                }
+                vec![Value::text("atom"), Value::text(name), Value::List(rows)]
+            }
+            Expr::Not(x) => vec![Value::text("not"), sub(x)?],
+            Expr::Next(x) => vec![Value::text("X"), sub(x)?],
+            Expr::And(a, b) => vec![Value::text("and"), sub(a)?, sub(b)?],
+            Expr::Or(a, b) => vec![Value::text("or"), sub(a)?, sub(b)?],
+            Expr::Until(a, b) => vec![Value::text("U"), sub(a)?, sub(b)?],
+            Expr::Release(a, b) => vec![Value::text("R"), sub(a)?, sub(b)?],
+        };
+        let id = nodes.len();
+        ids.insert(p.address(), id);
+        nodes.push(Value::List(node));
+        Ok(Value::number(id))
+    }
+}

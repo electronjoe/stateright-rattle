@@ -60,7 +60,10 @@ where
         self.model.within_boundary(s) && (self.canonical)(s) == *s
     }
 
-    fn format_action(&self, a: &M::Action) -> String {
+    fn format_action(&self, a: &M::Action) -> String
+    where
+        M::Action: std::fmt::Debug,
+    {
         self.model.format_action(a)
     }
 }

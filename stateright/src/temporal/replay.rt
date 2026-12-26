@@ -2,6 +2,7 @@
 use super::{Graph, Hop, Mode, Trace};
 use crate::Model;
 use std::fmt::Debug;
+use sr_json::Value;
 
 impl<'a, M: Model> Graph<'a, M> {
     /// Whether the trace starts at a root, follows edges of the graph and closes its cycle.
@@ -83,6 +84,7 @@ where
 impl<'a, M: Model> Graph<'a, M>
 where
     M::State: Debug,
+    M::Action: Debug,
 {
     /// The trace as text, one state or step per line. `None` if it isn't a path of this graph.
     pub fn display(&self, t: &Trace) -> Option<String> {
@@ -99,13 +101,58 @@ where
     }
 
     fn describe(&self, hops: &[Hop], out: &mut String) {
-        for &(s, k) in hops {
-            let e = &self.out[s][k];
-            let label = match &e.action {
-                Some(a) => self.model.format_action(a),
-                None => "stutter".to_string(),
-            };
-            out.push_str(&format!("\n#{} --{}--> #{} {:?}", s, label, e.to, self.states[e.to]));
+        for &hop in hops {
+            out.push_str("\n");
+            out.push_str(&self.describe_hop(hop));
         }
+    }
+
+    fn describe_hop(&self, hop: Hop) -> String {
+        let (s, k) = hop;
+        let e = &self.out[s][k];
+        let label = match &e.action {
+            Some(a) => self.model.format_action(a),
+            None => "stutter".to_string(),
+        };
+        format!("#{} --{}--> #{} {:?}", s, label, e.to, self.states[e.to])
+    }
+
+    /// Explorer's stateright.trace/1 record. Edge slots disambiguate parallel actions.
+    pub fn trace_json(&self, t: &Trace) -> Option<Value> {
+        if !self.connected(t) {
+            return None;
+        }
+        let render = |part: &[Hop]| {
+            let mut lines = Vec::new();
+            for &hop in part {
+                lines.push(Value::Text(self.describe_hop(hop)));
+            }
+            Value::List(lines)
+        };
+        Some(Value::object(vec![
+            ("schema", Value::text("stateright.trace/1")),
+            ("mode", Value::Text(format!("{:?}", self.mode))),
+            ("trace", t.to_json()),
+            ("start", Value::Text(format!("#{} {:?}", t.start, self.states[t.start]))),
+            ("prefix", render(&t.prefix)),
+            ("cycle", render(&t.cycle)),
+        ]))
+    }
+}
+
+impl Trace {
+    pub fn to_json(&self) -> Value {
+        let slots = |part: &[Hop]| {
+            let mut list = Vec::new();
+            for &(s, k) in part {
+                list.push(Value::List(vec![Value::number(s), Value::number(k)]));
+            }
+            Value::List(list)
+        };
+        Value::object(vec![
+            ("start", Value::number(self.start)),
+            ("prefix", slots(&self.prefix)),
+            ("cycle", slots(&self.cycle)),
+        ])
     }
 }

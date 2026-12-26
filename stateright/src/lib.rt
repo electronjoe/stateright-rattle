@@ -34,8 +34,25 @@ pub trait Model: Sized {
         true
     }
 
-    fn format_action(&self, _action: &Self::Action) -> String {
-        "action".to_string()
+    /// Display name of an action in Explorer and temporal traces.
+    fn format_action(&self, action: &Self::Action) -> String
+    where
+        Self::Action: std::fmt::Debug,
+    {
+        format!("{:?}", action)
+    }
+
+    /// Describe a transition for Explorer. The default shows its resulting state.
+    fn format_step(&self, state: &Self::State, action: Self::Action) -> Option<String>
+    where
+        Self::State: std::fmt::Debug,
+    {
+        self.next_state(state, action).map(|s| format!("{:#?}", s))
+    }
+
+    /// Optional Explorer diagram. Each state has its outgoing action except for the last.
+    fn as_svg(&self, _steps: &[(Self::State, Option<Self::Action>)]) -> Option<String> {
+        None
     }
 }
 

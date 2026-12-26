@@ -17,6 +17,7 @@ mod words;
 
 fn main() {
     graphs::exploration();
+    graphs::evidence();
     graphs::eventually();
     graphs::replay();
     graphs::incomplete();
