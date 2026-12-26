@@ -6,6 +6,7 @@ use std::sync::Arc;
 use stateright::{Fairness, Property};
 
 pub fn run() {
+    unit_model_and_discovery_names();
     simultaneous_checks_borrow_the_same_model();
     scoped_progress_and_cancellation();
     simultaneous_checks_share_the_same_model();
@@ -166,5 +167,31 @@ fn scoped_progress_and_cancellation() {
         assert!(std::ptr::eq(r.model(), &model));
         assert_eq!(r.status(), Status::Incomplete(StopReason::Cancelled));
         assert!(r.verify_properties().is_err());
+    }
+}
+
+fn unit_model_and_discovery_names() {
+    use sr_checker::{HasDiscoveries, SpecificationFor};
+    use std::collections::BTreeSet;
+
+    let model = ();
+    let spec: SpecificationFor<()> = Specification::new(&[
+        Property::sometimes("root", |_, _| true),
+        Property::always("no states", |_, _| false),
+    ]);
+    let report = model.check(&spec).unwrap();
+    let discovery = report.assert_any_discovery("root");
+    let pairs: Vec<((), Option<()>)> = discovery.into();
+    assert_eq!(pairs, vec![((), None)]);
+    assert_eq!(model.next_steps(&()), vec![((), ())]);
+
+    let mut names = BTreeSet::new();
+    names.insert("root");
+    assert!(HasDiscoveries::Any.matches(&names, &spec.properties));
+    assert!(!HasDiscoveries::AnyFailures.matches(&names, &spec.properties));
+    names.insert("no states");
+    for condition in [HasDiscoveries::All, HasDiscoveries::AllFailures, HasDiscoveries::AnyFailures] {
+        assert!(condition.matches(&names, &spec.properties));
+        assert!(condition.matches(report.discoveries(), &spec.properties));
     }
 }

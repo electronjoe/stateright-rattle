@@ -172,6 +172,12 @@ impl<State, Action> Path<State, Action> {
     }
 }
 
+impl<State, Action> From<Path<State, Action>> for Vec<(State, Option<Action>)> {
+    fn from(path: Path<State, Action>) -> Self {
+        path.into_vec()
+    }
+}
+
 impl<State, Action: Debug> Display for Path<State, Action> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "Path[{}]:", self.steps.len() - 1)?;

@@ -16,48 +16,43 @@ pub enum HasDiscoveries {
     AnyOf(BTreeSet<&'static str>),
 }
 
+/// A set of property names or the map of discovery paths in a report.
+pub trait DiscoveryNames {
+    fn discovery_count(&self) -> usize;
+    fn has_discovery(&self, name: &str) -> bool;
+}
+
+impl DiscoveryNames for BTreeSet<&'static str> {
+    fn discovery_count(&self) -> usize {
+        self.len()
+    }
+
+    fn has_discovery(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+}
+
+impl<D> DiscoveryNames for BTreeMap<&'static str, D> {
+    fn discovery_count(&self) -> usize {
+        self.len()
+    }
+
+    fn has_discovery(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+}
+
 impl HasDiscoveries {
     /// A model with no property matches `All` at once.
-    pub fn matches<M: Model, D>(
-        &self,
-        found: &BTreeMap<&'static str, D>,
-        properties: &[Property<M>],
-    ) -> bool {
+    pub fn matches<M: Model>(&self, found: &impl DiscoveryNames, properties: &[Property<M>]) -> bool {
+        let mut failures = properties.iter().filter(|p| p.expectation.discovery_is_failure());
         match self {
-            HasDiscoveries::All => found.len() == properties.len(),
-            HasDiscoveries::Any => !found.is_empty(),
-            HasDiscoveries::AnyFailures => failures(found, properties).0 > 0,
-            HasDiscoveries::AllFailures => failures(found, properties).1 == 0,
-            HasDiscoveries::AllOf(names) => hits(found, names) == names.len(),
-            HasDiscoveries::AnyOf(names) => hits(found, names) > 0,
+            HasDiscoveries::All => found.discovery_count() == properties.len(),
+            HasDiscoveries::Any => found.discovery_count() > 0,
+            HasDiscoveries::AnyFailures => failures.any(|p| found.has_discovery(p.name)),
+            HasDiscoveries::AllFailures => failures.all(|p| found.has_discovery(p.name)),
+            HasDiscoveries::AllOf(names) => names.iter().all(|name| found.has_discovery(name)),
+            HasDiscoveries::AnyOf(names) => names.iter().any(|name| found.has_discovery(name)),
         }
     }
-}
-
-/// How many properties that can fail have a discovery, and how many have none.
-fn failures<M: Model, D>(
-    found: &BTreeMap<&'static str, D>,
-    properties: &[Property<M>],
-) -> (usize, usize) {
-    let (mut with, mut without) = (0, 0);
-    for p in properties {
-        if p.expectation.discovery_is_failure() {
-            if found.contains_key(p.name) {
-                with += 1;
-            } else {
-                without += 1;
-            }
-        }
-    }
-    (with, without)
-}
-
-fn hits<D>(found: &BTreeMap<&'static str, D>, names: &BTreeSet<&'static str>) -> usize {
-    let mut n = 0;
-    for name in names {
-        if found.contains_key(*name) {
-            n += 1;
-        }
-    }
-    n
 }

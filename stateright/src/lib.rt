@@ -56,8 +56,27 @@ pub trait Model: Sized {
     }
 }
 
+/// The one-state self-loop used by Stateright-TL's library examples.
+#[doc(hidden)]
+impl Model for () {
+    type State = ();
+    type Action = ();
+
+    fn init_states(&self) -> Vec<()> {
+        vec![()]
+    }
+
+    fn actions(&self, _: &(), actions: &mut Vec<()>) {
+        actions.push(());
+    }
+
+    fn next_state(&self, _: &(), _: ()) -> Option<()> {
+        Some(())
+    }
+}
+
 /// How a property is evaluated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Expectation {
     /// The condition holds in every reachable state.
     Always,

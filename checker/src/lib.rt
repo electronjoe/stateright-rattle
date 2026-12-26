@@ -40,7 +40,7 @@ mod visitor;
 pub use builder::{Check, CheckerBuilder};
 pub use checker::{Checker, Status, StopReason, Verdict};
 pub use fingerprint::{Fingerprint, StableHasher, fingerprint};
-pub use has_discoveries::HasDiscoveries;
+pub use has_discoveries::{DiscoveryNames, HasDiscoveries};
 pub use path::Path;
 pub use progress::{ProgressReporter, ProgressWaker, Report};
 pub use report::DiscoveryClassification;
@@ -49,4 +49,6 @@ pub use rewrite::{Rewrite, RewritePlan};
 pub use scoped::{BfsChecker, DfsChecker, Simulator};
 pub use simulation::{Chooser, Random, UniformChooser};
 pub use specification::Specification;
+/// Model-specific specification. In Rattle, `Specification` already takes the model type.
+pub type SpecificationFor<M> = Specification<M>;
 pub use visitor::{CheckerVisitor, PathRecorder, StateRecorder};
