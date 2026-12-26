@@ -19,11 +19,15 @@ fn two_phase(args: &mut Args) -> Result<(), String> {
         "check" => {
             let rms = args.next_or(2)?;
             println!("Checking two phase commit with {} resource managers.", rms);
-            TwoPhaseSys { rms }
-                .checker()
-                .threads(example_cli::threads())
-                .spawn_dfs()
-                .report(&mut WriteReporter::new(&mut std::io::stdout()));
+            let model = TwoPhaseSys { rms };
+            let threads = example_cli::threads();
+            let mut out = std::io::stdout();
+            let mut reporter = WriteReporter::new(&mut out);
+            if let Some(compact) = model.compact() {
+                compact.checker().threads(threads).spawn_dfs().report(&mut reporter);
+            } else {
+                model.checker().threads(threads).spawn_dfs().report(&mut reporter);
+            }
         }
         "check-sym" => {
             let rms = args.next_or(2)?;

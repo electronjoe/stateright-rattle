@@ -55,49 +55,116 @@ pub enum Action {
 }
 
 /// Each action changes at most one scalar and adds at most one message.
-enum Previous {
+/// Both state representations apply the same changes.
+enum Change {
     Prepared(usize, bool),
     Manager(TmState),
     Resource(usize, RmState),
 }
 
+impl Action {
+    fn effect(self) -> (Change, Option<Message>) {
+        match self {
+            Action::TmRcvPrepared(i) => (Change::Prepared(i, true), None),
+            Action::TmCommit => (Change::Manager(TmState::Committed), Some(Message::Commit)),
+            Action::TmAbort => (Change::Manager(TmState::Aborted), Some(Message::Abort)),
+            Action::RmPrepare(i) => (Change::Resource(i, RmState::Prepared), Some(Message::Prepared { rm: i })),
+            Action::RmChooseToAbort(i) | Action::RmRcvAbortMsg(i) => (Change::Resource(i, RmState::Aborted), None),
+            Action::RmRcvCommitMsg(i) => (Change::Resource(i, RmState::Committed), None),
+        }
+    }
+}
+
 impl TwoPhaseState {
-    fn apply(&mut self, action: Action) -> (Previous, Option<Message>) {
-        let (before, message) = match action {
-            Action::TmRcvPrepared(rm) => (
-                Previous::Prepared(rm, replace(&mut self.tm_prepared[rm], true)), None,
-            ),
-            Action::TmCommit => (
-                Previous::Manager(replace(&mut self.tm_state, TmState::Committed)), Some(Message::Commit),
-            ),
-            Action::TmAbort => (
-                Previous::Manager(replace(&mut self.tm_state, TmState::Aborted)), Some(Message::Abort),
-            ),
-            Action::RmPrepare(rm) => (
-                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Prepared)),
-                Some(Message::Prepared { rm }),
-            ),
-            Action::RmChooseToAbort(rm) | Action::RmRcvAbortMsg(rm) => (
-                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Aborted)), None,
-            ),
-            Action::RmRcvCommitMsg(rm) => (
-                Previous::Resource(rm, replace(&mut self.rm_state[rm], RmState::Committed)), None,
-            ),
-        };
-        // Repeating a send must leave the existing message in place on rollback.
-        (before, message.filter(|m| self.msgs.insert(*m)))
+    fn swap(&mut self, change: Change) -> Change {
+        match change {
+            Change::Prepared(i, value) => Change::Prepared(i, replace(&mut self.tm_prepared[i], value)),
+            Change::Manager(value) => Change::Manager(replace(&mut self.tm_state, value)),
+            Change::Resource(i, value) => Change::Resource(i, replace(&mut self.rm_state[i], value)),
+        }
     }
 
-    fn restore(&mut self, change: (Previous, Option<Message>)) {
+    fn apply(&mut self, action: Action) -> (Change, Option<Message>) {
+        let (change, message) = action.effect();
+        // Repeating a send must leave the existing message in place on rollback.
+        (self.swap(change), message.filter(|m| self.msgs.insert(*m)))
+    }
+
+    fn restore(&mut self, change: (Change, Option<Message>)) {
         if let Some(msg) = change.1 {
             self.msgs.remove(&msg);
         }
-        match change.0 {
-            Previous::Prepared(rm, old) => self.tm_prepared[rm] = old,
-            Previous::Manager(old) => self.tm_state = old,
-            Previous::Resource(rm, old) => self.rm_state[rm] = old,
+        self.swap(change.0);
+    }
+}
+
+trait Snapshot {
+    fn manager(&self) -> TmState;
+    fn resource(&self, rm: usize) -> RmState;
+    fn received(&self, rm: usize) -> bool;
+    fn sent(&self, msg: Message) -> bool;
+
+    // Packed snapshots obtain their length from the model. Public snapshots
+    // also support inspecting manually constructed vectors of other lengths.
+    fn resources(&self, rms: usize) -> std::ops::Range<usize> { 0..rms }
+    fn all_prepared(&self, rms: usize) -> bool { (0..rms).all(|i| self.received(i)) }
+
+    // Preserve the order of the original action indices for replay.
+    fn enumerate(&self, rms: usize, actions: &mut Vec<Action>) {
+        let undecided = self.manager() == TmState::Init;
+        if undecided {
+            if self.all_prepared(rms) {
+                actions.push(Action::TmCommit);
+            }
+            actions.push(Action::TmAbort);
+        }
+        let commit = self.sent(Message::Commit);
+        let abort = self.sent(Message::Abort);
+        for rm in 0..rms {
+            if undecided && self.sent(Message::Prepared { rm }) {
+                actions.push(Action::TmRcvPrepared(rm));
+            }
+            if self.resource(rm) == RmState::Working {
+                actions.push(Action::RmPrepare(rm));
+                actions.push(Action::RmChooseToAbort(rm));
+            }
+            if commit { actions.push(Action::RmRcvCommitMsg(rm)); }
+            if abort { actions.push(Action::RmRcvAbortMsg(rm)); }
         }
     }
+
+    fn repeats(&self, action: Action) -> bool {
+        match action {
+            Action::TmRcvPrepared(i) => self.received(i),
+            Action::RmRcvCommitMsg(i) => self.resource(i) == RmState::Committed,
+            Action::RmRcvAbortMsg(i) => self.resource(i) == RmState::Aborted,
+            _ => false,
+        }
+    }
+}
+
+impl Snapshot for TwoPhaseState {
+    fn manager(&self) -> TmState { self.tm_state }
+    fn resource(&self, i: usize) -> RmState { self.rm_state[i] }
+    fn received(&self, i: usize) -> bool { self.tm_prepared[i] }
+    fn sent(&self, msg: Message) -> bool { self.msgs.contains(&msg) }
+    fn resources(&self, _: usize) -> std::ops::Range<usize> { 0..self.rm_state.len() }
+    fn all_prepared(&self, _: usize) -> bool { self.tm_prepared.iter().all(|p| *p) }
+}
+
+fn agreements<M: Model<State: Snapshot>>(rms: usize) -> Vec<Property<M>> {
+    vec![
+        Property::sometimes("abort agreement", move |_, s: &M::State| {
+            s.resources(rms).all(|i| s.resource(i) == RmState::Aborted)
+        }),
+        Property::sometimes("commit agreement", move |_, s: &M::State| {
+            s.resources(rms).all(|i| s.resource(i) == RmState::Committed)
+        }),
+        Property::always("consistent", move |_, s: &M::State| {
+            !(s.resources(rms).any(|i| s.resource(i) == RmState::Aborted)
+                && s.resources(rms).any(|i| s.resource(i) == RmState::Committed))
+        }),
+    ]
 }
 
 impl Model for TwoPhaseSys {
@@ -114,30 +181,7 @@ impl Model for TwoPhaseSys {
     }
 
     fn actions(&self, state: &TwoPhaseState, actions: &mut Vec<Action>) {
-        let undecided = state.tm_state == TmState::Init;
-        if undecided && state.tm_prepared.iter().all(|p| *p) {
-            actions.push(Action::TmCommit);
-        }
-        if undecided {
-            actions.push(Action::TmAbort);
-        }
-        let commit = state.msgs.contains(&Message::Commit);
-        let abort = state.msgs.contains(&Message::Abort);
-        for rm in 0..self.rms {
-            if undecided && state.msgs.contains(&Message::Prepared { rm }) {
-                actions.push(Action::TmRcvPrepared(rm));
-            }
-            if state.rm_state[rm] == RmState::Working {
-                actions.push(Action::RmPrepare(rm));
-                actions.push(Action::RmChooseToAbort(rm));
-            }
-            if commit {
-                actions.push(Action::RmRcvCommitMsg(rm));
-            }
-            if abort {
-                actions.push(Action::RmRcvAbortMsg(rm));
-            }
-        }
+        state.enumerate(self.rms, actions);
     }
 
     fn next_state(&self, last_state: &TwoPhaseState, action: Action) -> Option<TwoPhaseState> {
@@ -147,12 +191,7 @@ impl Model for TwoPhaseSys {
     }
 
     fn is_self_loop(&self, state: &TwoPhaseState, action: &Action) -> bool {
-        match *action {
-            Action::TmRcvPrepared(i) => state.tm_prepared[i],
-            Action::RmRcvCommitMsg(i) => state.rm_state[i] == RmState::Committed,
-            Action::RmRcvAbortMsg(i) => state.rm_state[i] == RmState::Aborted,
-            _ => false,
-        }
+        state.repeats(*action)
     }
 
     fn next_state_if(
@@ -168,18 +207,98 @@ impl Model for TwoPhaseSys {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
-            Property::sometimes("abort agreement", |_, state| {
-                state.rm_state.iter().all(|s| *s == RmState::Aborted)
-            }),
-            Property::sometimes("commit agreement", |_, state| {
-                state.rm_state.iter().all(|s| *s == RmState::Committed)
-            }),
-            Property::always("consistent", |_, state| {
-                !(state.rm_state.contains(&RmState::Aborted)
-                    && state.rm_state.contains(&RmState::Committed))
-            }),
-        ]
+        agreements::<Self>(self.rms)
+    }
+}
+
+/// A lossless representation for small systems, selected by the check command.
+pub struct Compact {
+    rms: usize,
+}
+
+impl TwoPhaseSys {
+    pub fn compact(&self) -> Option<Compact> {
+        if self.rms <= 15 { Some(Compact { rms: self.rms }) } else { None }
+    }
+}
+
+/// Four bits per RM contain its status, its Prepared message and the TM's
+/// receipt of that message. The top four contain the TM status and both
+/// broadcasts. In particular, aborting an RM does not erase its Prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Packed(u64);
+
+impl Message {
+    fn bit(self) -> u64 {
+        match self {
+            Message::Prepared { rm } => 4 << (4 * rm),
+            Message::Commit => 1 << 62,
+            Message::Abort => 1 << 63,
+        }
+    }
+}
+
+impl Snapshot for Packed {
+    fn manager(&self) -> TmState {
+        [TmState::Init, TmState::Committed, TmState::Aborted][(self.0 >> 60 & 3) as usize]
+    }
+    fn resource(&self, i: usize) -> RmState {
+        [RmState::Working, RmState::Prepared, RmState::Committed, RmState::Aborted]
+            [(self.0 >> (4 * i) & 3) as usize]
+    }
+    fn received(&self, i: usize) -> bool { self.0 & (8 << (4 * i)) != 0 }
+    fn sent(&self, msg: Message) -> bool { self.0 & msg.bit() != 0 }
+}
+
+impl Compact {
+    /// Decode a snapshot for inspecting a trace with the original model.
+    pub fn unpack(&self, state: Packed) -> TwoPhaseState {
+        let mut msgs = BTreeSet::new();
+        for rm in 0..self.rms {
+            let msg = Message::Prepared { rm };
+            if state.sent(msg) { msgs.insert(msg); }
+        }
+        for msg in [Message::Commit, Message::Abort] {
+            if state.sent(msg) { msgs.insert(msg); }
+        }
+        TwoPhaseState {
+            rm_state: (0..self.rms).map(|i| state.resource(i)).collect(),
+            tm_state: state.manager(),
+            tm_prepared: (0..self.rms).map(|i| state.received(i)).collect(),
+            msgs,
+        }
+    }
+}
+
+impl Model for Compact {
+    type State = Packed;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<Packed> { vec![Packed(0)] }
+
+    fn actions(&self, state: &Packed, actions: &mut Vec<Action>) {
+        state.enumerate(self.rms, actions);
+    }
+
+    fn next_state(&self, state: &Packed, action: Action) -> Option<Packed> {
+        let (change, message) = action.effect();
+        let (offset, mask, value) = match change {
+            Change::Manager(tm) => (60, 3, tm as u64),
+            Change::Resource(i, rm) if i < self.rms => (4 * i, 3, rm as u64),
+            Change::Prepared(i, value) if i < self.rms => (4 * i + 3, 1, value as u64),
+            _ => return None,
+        };
+        let mut next = (state.0 & !(mask << offset)) | (value << offset);
+        if let Some(msg) = message { next |= msg.bit(); }
+        Some(Packed(next))
+    }
+
+    fn is_self_loop(&self, state: &Packed, action: &Action) -> bool {
+        state.repeats(*action)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        agreements::<Self>(self.rms)
     }
 }
 

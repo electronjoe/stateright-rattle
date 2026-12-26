@@ -54,12 +54,77 @@ fn two_phase() {
         // transition. The count must include repeats that search discarded.
         assert_eq!(generated, g.initial().len() + g.stats().edges);
         assert_safety(&g, &model);
-        if rms == 3 {
-            for source in g.states() {
-                two_phase_successors(&model, source);
+        let compact = model.compact().unwrap();
+        let packed = graph(&compact);
+        let properties = model.properties();
+        let checks = compact.properties();
+        assert_eq!(packed.states().len(), g.states().len());
+        assert_eq!(properties.len(), checks.len());
+        for i in 0..g.states().len() {
+            let source = &g.states()[i];
+            let word = packed.states()[i];
+            assert_eq!(&compact.unpack(word), source);
+            assert_eq!(packed.edges(i).len(), g.edges(i).len());
+            for k in 0..g.edges(i).len() {
+                let (a, b) = (&g.edges(i)[k], &packed.edges(i)[k]);
+                assert_eq!((a.index, a.action, a.to), (b.index, b.action, b.to));
+                assert_eq!(compact.is_self_loop(&word, &b.action.unwrap()), b.to == i);
+            }
+            for (p, q) in properties.iter().zip(checks.iter()) {
+                assert_eq!(p.name, q.name);
+                assert_eq!(p.expectation, q.expectation);
+                assert_eq!((p.condition)(&model, source), (q.condition)(&compact, &word));
+            }
+            if rms == 3 { two_phase_successors(&model, source); }
+        }
+        let done = compact.checker().spawn_dfs().join();
+        assert_eq!(counts(&done), (generated, states));
+        done.assert_properties();
+    }
+    compact_boundaries();
+}
+
+fn compact_boundaries() {
+    use two_phase_model::{Action::*, RmState, TwoPhaseSys};
+    // The original public state can be constructed independently. Its
+    // agreement predicates and prepared test inspect the full vectors.
+    let model = TwoPhaseSys { rms: 1 };
+    let mut manual = model.init_states().pop().unwrap();
+    manual.rm_state = vec![RmState::Committed, RmState::Aborted];
+    manual.tm_prepared = vec![true, false];
+    let mut enabled = Vec::new();
+    model.actions(&manual, &mut enabled);
+    assert!(!enabled.contains(&TmCommit));
+    for p in model.properties() { assert!(!(p.condition)(&model, &manual)); }
+
+    // Fill the highest RM slot and both TM decision codes without a full
+    // 15-manager search. Check the zero-manager case and the fallback too.
+    for rms in [0, 15] {
+        let model = TwoPhaseSys { rms };
+        let compact = model.compact().unwrap();
+        for commit in [false, true] {
+            let mut actions = Vec::new();
+            for i in 0..rms {
+                actions.push(RmPrepare(i));
+                actions.push(TmRcvPrepared(i));
+            }
+            actions.push(if commit { TmCommit } else { TmAbort });
+            for i in 0..rms {
+                actions.push(if commit { RmRcvCommitMsg(i) } else { RmRcvAbortMsg(i) });
+            }
+            let mut state = model.init_states().pop().unwrap();
+            let mut word = compact.init_states().pop().unwrap();
+            for action in actions {
+                let mut enabled = Vec::new();
+                compact.actions(&word, &mut enabled);
+                assert!(enabled.contains(&action));
+                state = model.next_state(&state, action).unwrap();
+                word = compact.next_state(&word, action).unwrap();
+                assert_eq!(compact.unpack(word), state);
             }
         }
     }
+    assert!(TwoPhaseSys { rms: 16 }.compact().is_none());
 }
 
 fn two_phase_successors(
