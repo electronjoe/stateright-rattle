@@ -21,9 +21,21 @@ pub struct ActorModelState<A: Actor, H = ()> {
 }
 
 /// Decisions waiting for a reaction, keyed by the name passed to Out::choose_random.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RandomChoices<R> {
     pub map: HashableHashMap<String, Vec<R>>,
+}
+
+impl<R: Clone> Clone for RandomChoices<R> {
+    fn clone(&self) -> Self {
+        // Most actors never issue ChooseRandom. Recreate a pristine map
+        // without traversing a hash table for every actor in every step.
+        if self.map.capacity() == 0 {
+            Self::default()
+        } else {
+            RandomChoices { map: self.map.clone() }
+        }
+    }
 }
 
 impl<R> Default for RandomChoices<R> {

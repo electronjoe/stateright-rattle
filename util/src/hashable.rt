@@ -106,7 +106,12 @@ impl<'a, V, S> IntoIterator for &'a HashableHashSet<V, S> {
 
 impl<V: Hash, S> Hash for HashableHashSet<V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        with_sorted(self.0.len(), self.0.iter().map(|v| hash_of(v)), |sorted| sorted.hash(state));
+        if self.0.is_empty() {
+            let empty: &[u64] = &[];
+            empty.hash(state);
+        } else {
+            with_sorted(self.0.len(), self.0.iter().map(|v| hash_of(v)), |sorted| sorted.hash(state));
+        }
     }
 }
 
@@ -194,7 +199,12 @@ impl<'a, K, V, S> IntoIterator for &'a HashableHashMap<K, V, S> {
 
 impl<K: Hash, V: Hash, S> Hash for HashableHashMap<K, V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        with_sorted(self.0.len(), self.0.iter().map(|entry| hash_of(&entry)), |sorted| sorted.hash(state));
+        if self.0.is_empty() {
+            let empty: &[u64] = &[];
+            empty.hash(state);
+        } else {
+            with_sorted(self.0.len(), self.0.iter().map(|entry| hash_of(&entry)), |sorted| sorted.hash(state));
+        }
     }
 }
 
