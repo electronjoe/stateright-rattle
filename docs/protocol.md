@@ -23,4 +23,6 @@ Differences:
 - Input that no client sends, and that the original accepts by accident, is refused with status 1: records
   written as arrays, `mode` written as `{"Tlc":null}`, and in an unknown field a lone surrogate or 128 nested
   containers.
-- `complete` has one more statistic, `certified`: how many verdicts the [proved kernel](proofs.md) confirmed.
+- The extra `complete` statistic `certified` counts decisive verdicts confirmed by the
+  [kernel](proofs.md), including CTL\*. Inconclusive verdicts and products over budget contribute
+  zero. A rejected certificate produces an error.

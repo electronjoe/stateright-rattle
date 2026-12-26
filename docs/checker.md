@@ -2,8 +2,8 @@
 
 The `sr_checker` crate offers breadth-first search, depth-first search and simulation.
 It identifies states by 64-bit fingerprints. Collisions can hide a violation. Use
-`stateright::temporal` for exact graphs. Search results from these library checkers
-have no kernel certificate.
+`stateright::temporal` for exact graphs. A finished classic report also supports a
+separate [kernel check](proofs.md#other-entry-points) on a bounded concrete graph.
 
 ## Check a borrowed model
 
@@ -25,6 +25,8 @@ let report = clock.check(&spec).unwrap();
 report.assert_properties();
 report.assert_exhaustive();
 assert_eq!(report.unique_state_count(), 2);
+let certified = report.certify_all(2).unwrap();
+assert_eq!(certified.len(), 2);
 
 let dfs = DfsChecker::default().threads(2);
 let mut writer = WriteReporter::stdout();
@@ -52,6 +54,20 @@ for both lists from the model.
 The blocking calls return `Err` for duplicate property names, zero workers and
 `always_reachable` in simulation. They check the specification before visiting a
 state or invoking a reporter.
+
+## Certify a report
+
+Use `report.certify("binary", 2)` for one verdict or `report.certify_all(2)` for the
+whole specification. The second argument limits distinct in-bound states, including
+the roots. All properties in a batch use one reconstructed graph. Rebuilding it calls
+the model again, so callbacks must give consistent results. The check uses full state
+equality even if the original search used fingerprints or symmetry.
+
+Both `Satisfied` and `Violated` can pass. Inspect the returned verdict to see
+which one the certificate supports. An unsupported property, unknown answer, unfinished
+search, invalid discovery or state limit returns an error. A batch fails as a whole.
+Eventuality and leads-to checks currently require an empty fairness list. See the
+[tests with altered reports and colliding states](../tests/checker_basics/src/certify.rt).
 
 ## Read the report
 

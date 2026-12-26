@@ -42,7 +42,9 @@ status 1 for the nine cases above.
 | Comparison | Result |
 |---|---|
 | Temporal engine against the pinned Rust library | 2,000 cases agreed, including 800 product-edge and 800 product-node limit checks |
+| [Engine certification](proofs.md#reproducing-verdict-coverage) | 19,713 of 19,713 decisive verdicts confirmed, with 2,287 inconclusives tracked separately |
 | Separate upstream engine and history controls | 2,000 upstream cases and 5,000 histories agreed |
+| Additional inputs | 8,000 temporal cases starting at seed 2,000 and 20,000 histories with seed 271828 agreed |
 | Frontend integration | All ten suites passed, including 50,000 decisive oracle verdicts and 4,000 CTL* verdicts |
 | Finite graphs | 2,024 queries agreed across Rust and Rattle's serial, parallel and disk modes |
 | Subset oracle | 6,912 exhaustive and 10,000 generated queries agreed, including a rerun with disk and four parallel workers |
@@ -120,7 +122,7 @@ inventory cannot establish equivalence of the predicates or assertions.
 | [Temporal checks](semantics.md) | Complete and partial graphs, fair LTL, CTL, fair CTL*, audited labels, evidence and grouped violations | Search order can select a different valid witness. Generated Rattle tests use local seeded generators. Paired comparisons supply identical inputs. |
 | [Disk](disk.md) | Restartable BFS, exact collision resolution, invariant, eventuality and fair LTL queries | Native checkpoint log and state codecs. Rust SQLite checkpoints cannot be resumed in Rattle. |
 | [Lasso](lasso.md) | Lean-only or consensus checks, replay and disagreement bundles | The optional Python launcher starts the pinned Lean executable. |
-| [Proofs](proofs.md) | Existing Rattle certificate kernels, independent CTL validation and Lean instance export | Upstream proofs about the Rust serial kernel do not extend to the port. |
+| [Proofs](proofs.md) | Graph, word, fairness, LTL and session kernels. CTL\* evidence, independent CTL validation, classic and disk checks and Lean instance export. | Certification is bounded. Model extraction and translation remain trusted. Upstream proofs about the Rust serial kernel do not extend to the port. |
 
 The inventory covers the root Cargo package with all features, its examples,
 documentation and the custom fault binary. It does not measure replication of

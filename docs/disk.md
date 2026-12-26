@@ -49,6 +49,25 @@ failed attempt can lose. Errors, cancellation, and limits never expose a
 partial graph. The byte limit counts encoded payload plus 40 bytes per
 state and 32 per edge, independently of physical storage.
 
+## Validate a verdict
+
+Use the [kernel](proofs.md#other-entry-points) to check an invariant or an eventuality
+without fairness. On a completed graph, a conclusive claim can be checked as follows.
+
+```rust
+let claim = g.eventually(|s| *s == 1);
+let budget = g.validation_bytes()?;
+assert!(g.validate_eventually(|s| *s == 1, &claim, budget)?);
+```
+
+For an invariant, pass the predicate and its invariant verdict to `validate_invariant`. A true result
+confirms the supplied verdict, including a supported violation. A false result rejects it.
+A storage failure, interruption or insufficient budget returns an error. The check audits
+the checkpoint, builds an in-memory table for the kernel and audits again before success.
+The memory estimate covers that table, ranks and traversal stack. Reserve additional
+space for one row, callbacks, codecs and allocator overhead. Ordinary disk queries
+do not allocate this table.
+
 ## Query costs
 
 `":memory:"` requests an ephemeral, unlinked file. Work files also use

@@ -79,6 +79,12 @@ share graph and fairness machinery. `ctl_star_certificate` and `validate_ctl_sta
 recheck positive paths and search unresolved states. CTL uses a [separate certificate
 checker](temporal-examples.md) over supplied edges, atom tables, labels and ranks.
 
+The `stateright/1` protocol supports CTL\* over state atoms without fairness.
+For these queries the engines and `frontend/` separately check the verdict against
+the recorded transition rows. [Proofs](proofs.md#which-verdicts-are-certified)
+describes the lasso checks, all-path certificates and resource limits. The direct
+library search methods above have their own evidence interfaces.
+
 ## Counterexamples
 
 A `Trace` has a start, a prefix and a cycle that repeats forever. Each hop is a state and the position of

@@ -8,9 +8,11 @@ This is a port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) and 
 of [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0`. The Go, C, C++, Java,
 Python and JavaScript clients of the latter work with these engines unchanged.
 
-**What the port adds is proof.** The search is ordinary code and isn't trusted. Before one of the engines or `frontend/` reports
-a verdict of a supported kind, a small [proved kernel](kernel/) checks it against the client's own transitions, and
-refuses it if it doesn't hold. [Proofs](docs/proofs.md) says exactly which verdicts that covers, and what you still trust.
+**How much does the kernel check?** On the 2,000-case regression workload it confirms all 19,713
+decisive engine verdicts, including 5,301 CTL\* verdicts. The other 2,287 are inconclusive. A
+certificate that exceeds its budget leaves the verdict out of the `certified` count. A rejected
+certificate is an error. [Proofs](docs/proofs.md) explains the limits, the checks for history reports,
+the optional checks for classic reports and disk graphs, and which code remains trusted.
 
 ## Start
 
@@ -89,7 +91,9 @@ tests/temporal_examples.py
 tests/reference.sh    # Build the reference engines and frontend clients
 tests/clients.py
 tests/differential.py --reference .reference/frontends/engine/target/release/stateright-engine --count 2000
-tools/prove.sh        # Check the proof kernels separately, see docs/toolchain.md
+tests/differential.py --certification-only    # Coverage by query kind without a Rust build
+tools/proof_inventory.py                     # Declared contracts by kernel at HEAD
+tools/prove.sh                               # Machine-check the proofs, see docs/toolchain.md
 ```
 
 ## Speed and memory
