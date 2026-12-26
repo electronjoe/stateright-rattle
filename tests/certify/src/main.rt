@@ -2,6 +2,8 @@
 //! The kernel has to confirm the direct verdicts of both backends on random graphs, and to refuse each
 //! of them when the verdict is flipped or its trace is damaged.
 
+mod ctl_star;
+
 use sr_json::Value;
 use sr_protocol::{Action, Assumption, Budget, Kind, Node, Op, Peer, Query, Request, Row};
 
@@ -260,11 +262,14 @@ fn nested(r: &mut Random) {
             }
             q.queries.push(Query { kind: Kind::Ltl, root: q.nodes.len() - back, fair });
         }
+        let plain = sr_engine::run(&q, table.clone()).unwrap();
         let report = sr_certify::run(&q, table.clone(), |q, p| sr_engine::run(q, p)).unwrap();
+        assert_eq!(plain.get("results"), report.get("results"));
+        assert!(forged(&q, &table, &plain, 0, result(&plain, 0)), "an honest LTL report is refused");
         let certified = report.get("complete").unwrap().get("certified").unwrap().as_usize().unwrap();
         assert_eq!(certified, q.queries.len(), "a verdict isn't certified");
         for i in 0..q.queries.len() {
-            let good = verdict(&result(&report, i)) == "Verified";
+            let good = verdict(&result(&plain, i)) == "Verified";
             let lie = if good {
                 verified += 1;
                 vec![("verdict", Value::text("Violated")), ("trace", lasso(r, &table, q.tlc))]
@@ -272,7 +277,7 @@ fn nested(r: &mut Random) {
                 violated += 1;
                 vec![("verdict", Value::text("Verified"))]
             };
-            assert!(!forged(&q, &table, &report, i, Value::object(lie)), "a lie passes");
+            assert!(!forged(&q, &table, &plain, i, Value::object(lie)), "a lie passes");
         }
     }
     println!("nested formulas: {} verified, {} violated", verified, violated);
@@ -280,6 +285,7 @@ fn nested(r: &mut Random) {
 }
 
 fn main() {
+    ctl_star::test();
     hostile();
     let mut r = Random(20261222);
     nested(&mut r);

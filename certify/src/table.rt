@@ -10,8 +10,8 @@ use std::collections::HashMap;
 /// more slot at the end. States are numbered in the order in which their rows arrived. That is the order
 /// of the client's IDs if they are dense, as the protocol asks, but the TL engine takes any.
 pub struct Table {
-    out: Vec<Vec<usize>>,
-    roots: Vec<usize>,
+    pub(super) out: Vec<Vec<usize>>,
+    pub(super) roots: Vec<usize>,
     truth: Vec<Vec<usize>>,
     /// The step atoms that hold, as pairs of a slot and an atom, with where each state's pairs end.
     marks: Vec<(usize, usize)>,
@@ -113,7 +113,7 @@ impl Table {
     }
 
     /// Whether every root and target has a row of its own.
-    fn whole(&self) -> bool {
+    pub fn whole(&self) -> bool {
         sr_kernel::complete(&self.out, &self.roots)
     }
 

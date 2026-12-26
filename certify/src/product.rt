@@ -6,7 +6,7 @@
 use crate::fair;
 use sr_kernel_ltl::{Certificate, Problem, Round, verified};
 use sr_kernel_word::Op;
-use stateright::temporal::streett::Streett;
+use stateright::temporal::streett::{Lasso, Step, Streett};
 use stateright::temporal::{Limits, Rows};
 
 /// Evaluations of a row that a single pass over the product may take. Beyond it a verdict isn't certified.
@@ -19,6 +19,20 @@ const SMALL_PRODUCT: usize = 262_144;
 /// Whether the kernel confirms the claim, or `None` if the product is too large to ask. All roots and
 /// targets have to be states.
 pub fn confirm(p: &Problem) -> Option<bool> {
+    let search = bounded(p, 1)?;
+    let (graph, inside) = search.product();
+    let found = match graph.certificate(&Limits::none()) {
+        Ok(Some(found)) => found,
+        _ => return Some(false),
+    };
+    if search.cost.saturating_mul(found.rounds.len() + 1) > 4 * BUDGET {
+        return None;
+    }
+    Some(verified(p, &search.certificate(&found, inside)))
+}
+
+/// Each extra search for a branching witness counts against the same work budget.
+fn bounded(p: &Problem, passes: usize) -> Option<Search<'_>> {
     let (aims, place) = aims(&p.table);
     if aims.len() > MOST_AIMS {
         return None;
@@ -33,19 +47,47 @@ pub fn confirm(p: &Problem) -> Option<bool> {
         return None;
     }
     let cost = product_edges.saturating_mul(p.table.len());
-    if cost > BUDGET || p.out.len().saturating_mul(codes) >= u32::MAX as usize {
+    if cost.saturating_mul(passes) > BUDGET || p.out.len().saturating_mul(codes) >= u32::MAX as usize {
         return None;
     }
-    let search = Search::new(p, aims, place, codes);
-    let (graph, inside) = search.product();
-    let found = match graph.certificate(&Limits::none()) {
-        Ok(Some(found)) => found,
-        _ => return Some(false),
-    };
-    if cost.saturating_mul(found.rounds.len() + 1) > 4 * BUDGET {
-        return None;
+    Some(Search::new(p, aims, place, codes, cost))
+}
+
+/// A CTL* quantifier over a path formula. The problem asks for f at A f and !f at E f.
+/// A counterexample therefore refutes A f, or witnesses E f, respectively. Absence of
+/// a counterexample is always checked by a joint all-path certificate for those roots.
+pub fn quantify(mut p: Problem, universal: bool) -> Result<Option<Vec<bool>>, String> {
+    let n = p.out.len();
+    let Some(plan) = bounded(&p, n + 1) else { return Ok(None); };
+    let mut witnessed = vec![false; n];
+    let mut labels = vec![universal; n];
+    let mut remaining = Vec::new();
+    let bad = "the proved checker refused a CTL* path";
+    for s in 0..n {
+        let (graph, _) = plan.product_from(&[s]);
+        match graph.find(&Limits::none()).map_err(|_| bad.to_string())? {
+            Some(lasso) => {
+                if !plan.witness(&graph, s, &lasso) {
+                    return Err(bad.to_string());
+                }
+                witnessed[s] = true;
+                labels[s] = !universal;
+            }
+            None => remaining.push(s),
+        }
     }
-    Some(verified(p, &search.certificate(&found, inside)))
+    if !sr_kernel::quantified(n, &labels, universal, &witnessed, &remaining) {
+        return Err("the proved checker refused the CTL* labels".to_string());
+    }
+    if !remaining.is_empty() {
+        p.roots = remaining;
+        match confirm(&p) {
+            Some(true) => (),
+            Some(false) => return Err("the proved checker refused a CTL* all-path claim".to_string()),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(labels))
 }
 
 /// The rows whose truth at the next position matters, and by row which of them it needs.
@@ -76,13 +118,14 @@ struct Search<'a> {
     aims: Vec<usize>,
     place: Vec<usize>,
     codes: usize,
+    cost: usize,
     /// The untils and releases, which act as weak classes behind the problem's own.
     waits: Vec<usize>,
     words: usize,
 }
 
 impl<'a> Search<'a> {
-    fn new(p: &'a Problem, aims: Vec<usize>, place: Vec<usize>, codes: usize) -> Search<'a> {
+    fn new(p: &'a Problem, aims: Vec<usize>, place: Vec<usize>, codes: usize, cost: usize) -> Search<'a> {
         let mut waits = Vec::new();
         for r in 0..p.table.len() {
             if matches!(p.table[r], Op::Until(_, _) | Op::Release(_, _)) {
@@ -90,7 +133,7 @@ impl<'a> Search<'a> {
             }
         }
         let words = (p.classes.len() + waits.len()) / 64 + 1;
-        Search { p, aims, place, codes, waits, words }
+        Search { p, aims, place, codes, cost, waits, words }
     }
 
     /// The bit of row `r`'s aim in the code of a guess. The first aim's bit is in front.
@@ -141,10 +184,14 @@ impl<'a> Search<'a> {
     /// The product, and by state and guess the nodes that a run can visit after its first step if it
     /// violates the formula.
     fn product(&self) -> (Streett, Vec<Vec<bool>>) {
+        self.product_from(&self.p.roots)
+    }
+
+    fn product_from(&self, starts: &[usize]) -> (Streett, Vec<Vec<bool>>) {
         let (p, codes) = (self.p, self.codes);
         let nodes = p.out.len() * codes;
         let mut is_root = vec![false; p.out.len()];
-        for &s in &p.roots {
+        for &s in starts {
             is_root[s] = true;
         }
         let mut seen = vec![false; nodes];
@@ -206,6 +253,44 @@ impl<'a> Search<'a> {
         strong.resize(p.classes.len() + self.waits.len(), false);
         let graph = Streett { roots, rows, strong, words: self.words, enabled, taken, hidden };
         (graph, by_state(&seen, codes))
+    }
+
+    /// Project a product edge back to the client graph. CTL* has no step atoms or
+    /// fairness classes, so parallel slots with the same target are interchangeable.
+    fn project(&self, graph: &Streett, steps: &[Step], out: &mut Vec<(usize, usize)>) -> bool {
+        for &(v, e) in steps {
+            let s = v as usize / self.codes;
+            let to = graph.rows.target[e] as usize / self.codes;
+            let Some(k) = self.p.out[s].iter().position(|&t| t == to) else { return false; };
+            out.push((s, k));
+        }
+        true
+    }
+
+    /// The product starts just after the first step. Recover a possible first slot.
+    /// Neither the projection nor the guessed truth values are trusted.
+    fn witness(&self, graph: &Streett, s: usize, lasso: &Lasso) -> bool {
+        let Some(&(first, _)) = lasso.prefix.first().or(lasso.cycle.first()) else { return false; };
+        let to = first as usize / self.codes;
+        let Some(k) = self.p.out[s].iter().position(|&t| t == to) else { return false; };
+        let mut prefix = vec![(s, k)];
+        let mut cycle = Vec::new();
+        if !self.project(graph, &lasso.prefix, &mut prefix) || !self.project(graph, &lasso.cycle, &mut cycle)
+            || !sr_kernel::lasso(&self.p.out, &[s], s, &prefix, &cycle)
+        {
+            return false;
+        }
+        let knot = prefix.len();
+        prefix.append(&mut cycle);
+        let mut columns = Vec::with_capacity(self.p.atoms.len());
+        for atom in &self.p.atoms {
+            let mut column = Vec::with_capacity(prefix.len());
+            for &(v, slot) in &prefix {
+                column.push(atom[v][slot]);
+            }
+            columns.push(column);
+        }
+        sr_kernel_word::satisfies(&self.p.table, self.p.root, &columns, prefix.len(), knot) == Some(false)
     }
 
     /// Appends the classes that are enabled in a state.

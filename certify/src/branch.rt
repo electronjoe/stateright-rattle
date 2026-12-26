@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+//! Independent CTL* evidence over the recorded graph. The protocol has state atoms
+//! and no fairness inside CTL*. Each nested quantifier becomes one certified column.
+
+use crate::{linear, product};
+use crate::table::Table;
+use sr_kernel_ltl::Problem;
+use sr_kernel_word::{Op as Row, satisfies};
+use sr_protocol::{Node, Op};
+
+/// Bound the memory for state columns and the work spent walking shared formula tables.
+const CELLS: usize = 4_000_000;
+
+pub fn confirm(
+    nodes: &[Node], root: usize, table: &Table, refutation: Option<usize>,
+) -> Result<Option<bool>, String> {
+    if !table.whole() {
+        return Ok(Some(false));
+    }
+    let needed = linear::needed(nodes, root, false);
+    let mut count = 0usize;
+    let mut work = root + 1;
+    let mut edges = 0usize;
+    for targets in &table.out { edges = edges.saturating_add(targets.len()); }
+    for i in 0..=root {
+        if !needed[i] { continue; }
+        match nodes[i].op {
+            Op::State => count += 1,
+            Op::Exists | Op::Forall => {
+                count += 1;
+                work = work.saturating_add(i);
+            }
+            _ => (),
+        }
+    }
+    if work > CELLS || count.saturating_mul(table.size()) > CELLS {
+        return Ok(None);
+    }
+
+    // A node's operands always precede it. Shared quantifiers are checked once per query.
+    let mut labels: Vec<Vec<bool>> = vec![Vec::new(); root + 1];
+    for i in 0..=root {
+        if !needed[i] { continue; }
+        let node = &nodes[i];
+        if node.op == Op::State {
+            labels[i] = table.set(i, true);
+            continue;
+        }
+        if !matches!(node.op, Op::Exists | Op::Forall) { continue; }
+        let universal = node.op == Op::Forall;
+        let (mut rows, mut top, names) = linear::path(nodes, node.left);
+        if !universal {
+            rows.push(Row::Not(top));
+            top = rows.len() - 1;
+        }
+        if names.len().saturating_mul(edges) > CELLS {
+            return Ok(None);
+        }
+        let mut atoms = Vec::with_capacity(names.len());
+        for a in names {
+            let mut column = Vec::with_capacity(table.size());
+            for s in 0..table.size() {
+                column.push(vec![labels[a][s]; table.out[s].len()]);
+            }
+            atoms.push(column);
+        }
+        let p = Problem {
+            table: rows, root: top, atoms, out: table.out.clone(),
+            roots: Vec::new(), classes: Vec::new(),
+        };
+        let Some(column) = product::quantify(p, universal)? else { return Ok(None); };
+        labels[i] = column;
+    }
+
+    // The remaining formula is propositional. Evaluate it on one-letter words, then
+    // check every initial state or the exact initial state named by the counterexample.
+    let (rows, top, names) = linear::path(nodes, root);
+    if rows.len().saturating_mul(table.size()) > CELLS {
+        return Ok(None);
+    }
+    let mut truth = Vec::with_capacity(table.size());
+    let mut columns = vec![vec![false]; names.len()];
+    for s in 0..table.size() {
+        for i in 0..names.len() {
+            columns[i][0] = labels[names[i]][s];
+        }
+        let Some(holds) = satisfies(&rows, top, &columns, 1, 0) else { return Ok(Some(false)); };
+        truth.push(holds);
+    }
+    Ok(Some(match refutation {
+        Some(s) => sr_kernel::false_root(&table.roots, &truth, s),
+        None => sr_kernel::all_roots(&table.roots, &truth),
+    }))
+}

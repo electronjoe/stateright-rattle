@@ -36,27 +36,15 @@ impl Translation {
         self.row(Row::Or(not, b))
     }
 
-    /// The formula of node `root`. A step atom and a state atom are both columns, by the number of their
-    /// node. Quantifiers don't occur in a linear query.
+    /// One path formula. A nested quantifier is an atom whose column has already been
+    /// certified. No quantifier can occur in a validated linear query.
     fn new(nodes: &[Node], root: usize) -> Translation {
-        let mut part = vec![false; nodes.len()];
-        part[root] = true;
-        for i in (0..=root).rev() {
-            if part[i] {
-                let arity = nodes[i].op.operands();
-                if arity > 0 {
-                    part[nodes[i].left] = true;
-                }
-                if arity > 1 {
-                    part[nodes[i].right] = true;
-                }
-            }
-        }
+        let part = needed(nodes, root, true);
         let mut t = Translation { rows: Vec::new(), of: Vec::new(), atoms: Vec::new() };
         for i in 0..=root {
             let n = &nodes[i];
             t.atoms.push(match n.op {
-                Op::State if part[i] => Some(false),
+                Op::State | Op::Exists | Op::Forall if part[i] => Some(false),
                 Op::Step if part[i] => Some(true),
                 _ => None,
             });
@@ -68,8 +56,7 @@ impl Translation {
             let a = if arity > 0 { t.of[n.left] } else { 0 };
             let b = if arity > 1 { t.of[n.right] } else { 0 };
             let row = match n.op {
-                Op::State | Op::Step => t.row(Row::Atom(i)),
-                Op::Exists | Op::Forall => t.row(Row::Const(false)),
+                Op::State | Op::Step | Op::Exists | Op::Forall => t.row(Row::Atom(i)),
                 Op::Not => t.row(Row::Not(a)),
                 Op::Next => t.row(Row::Next(a)),
                 Op::And => t.row(Row::And(a, b)),
@@ -93,6 +80,35 @@ impl Translation {
         }
         t
     }
+}
+
+/// Nodes reachable from a query, optionally stopping at nested quantifiers.
+pub fn needed(nodes: &[Node], root: usize, stop: bool) -> Vec<bool> {
+    let mut part = vec![false; root + 1];
+    part[root] = true;
+    for i in (0..=root).rev() {
+        let n = &nodes[i];
+        if !part[i] || stop && matches!(n.op, Op::Exists | Op::Forall) {
+            continue;
+        }
+        if n.op.operands() > 0 { part[n.left] = true; }
+        if n.op.operands() > 1 { part[n.right] = true; }
+    }
+    part
+}
+
+/// Use dense column numbers within one CTL* path formula. The word checker requires
+/// exactly one value at each position even for columns that a formula never reads.
+pub fn path(nodes: &[Node], root: usize) -> (Vec<Row>, usize, Vec<usize>) {
+    let mut t = Translation::new(nodes, root);
+    let mut names = Vec::new();
+    for r in 0..t.rows.len() {
+        if let Row::Atom(i) = t.rows[r] {
+            t.rows[r] = Row::Atom(names.len());
+            names.push(i);
+        }
+    }
+    (t.rows, t.of[root], names)
 }
 
 /// Whether the trace is an infinite fair run on which the query's formula is false.

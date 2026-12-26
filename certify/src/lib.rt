@@ -5,6 +5,7 @@
 //! to be right for a certified verdict to be. Certificates are computed here, and a wrong one can only
 //! make the kernel refuse. `docs/proofs.md` lists what is still trusted.
 
+mod branch;
 mod fair;
 mod linear;
 mod product;
@@ -36,6 +37,7 @@ pub fn run<P: Peer>(
     peer: P,
     backend: impl FnOnce(&Request, Recorded<P>) -> Result<Value, String>,
 ) -> Result<Value, String> {
+    request.validate()?;
     let mut table = Table::new(request);
     let report = backend(request, Recorded(Recorder { peer, table: &mut table }))?;
     table.finish();
@@ -51,9 +53,27 @@ impl<'a, P: Peer> Peer for Recorded<'a, P> {
     }
 }
 
+/// A report must mean the same thing to a reader keeping the first or last occurrence.
+fn unambiguous(object: &Value, names: &[&str]) -> Result<(), String> {
+    let Value::Object(fields) = object else { return Err("expected a report object".to_string()); };
+    for &name in names {
+        let mut seen = false;
+        for (key, _) in fields {
+            if key.as_str() == name {
+                if seen { return Err(format!("repeated field {} in report", name)); }
+                seen = true;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn certify(request: &Request, table: &Table, mut report: Value) -> Result<Value, String> {
-    if report.get("complete").is_none() {
-        return Ok(report);
+    unambiguous(&report, &["complete", "results"])?;
+    if let Some(stats) = report.get("complete") {
+        if !matches!(stats, Value::Object(_)) || stats.get("certified").is_some() {
+            return Err("invalid or pre-certified backend statistics".to_string());
+        }
     }
     let mut certified = 0;
     {
@@ -62,7 +82,25 @@ fn certify(request: &Request, table: &Table, mut report: Value) -> Result<Value,
             return Err("the backend returned the wrong number of results".to_string());
         }
         for i in 0..results.len() {
-            match confirm(request, table, i, &results[i])? {
+            let result = &results[i];
+            unambiguous(result, &["verdict", "trace", "reason"])?;
+            if let Some(trace) = result.get("trace") {
+                unambiguous(trace, &["start", "prefix", "cycle"])?;
+            }
+            let verdict = result.get("verdict").and_then(|v| v.as_str()).ok_or("missing verdict")?;
+            if verdict == "Inconclusive" {
+                if result.get("reason").and_then(|v| v.as_str()).is_none() || result.get("trace").is_some() {
+                    return Err("malformed inconclusive verdict".to_string());
+                }
+                continue;
+            }
+            if report.get("complete").is_none() {
+                return Err("decisive verdict without a complete graph".to_string());
+            }
+            if matches!(verdict, "Verified" | "Unreachable") && result.get("trace").is_some() {
+                return Err("unexpected trace for a positive proof".to_string());
+            }
+            match confirm(request, table, i, result, verdict)? {
                 Some(true) => certified += 1,
                 Some(false) => {
                     return Err(format!("the proved checker refused the verdict of query {}", i));
@@ -84,12 +122,10 @@ fn certify(request: &Request, table: &Table, mut report: Value) -> Result<Value,
 }
 
 /// Whether the kernel confirms the verdict of query `i`, or `None` if it has no check for it.
-fn confirm(request: &Request, table: &Table, i: usize, result: &Value) -> Result<Option<bool>, String> {
+fn confirm(
+    request: &Request, table: &Table, i: usize, result: &Value, verdict: &str,
+) -> Result<Option<bool>, String> {
     let q = &request.queries[i];
-    let verdict = result.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-    if verdict == "Inconclusive" {
-        return Ok(None);
-    }
     Ok(match (q.kind, verdict) {
         (Kind::Invariant, "Verified") => Some(table.invariant(&table.set(q.root, true))),
         (Kind::Reach, "Unreachable") => Some(table.invariant(&table.set(q.root, false))),
@@ -105,6 +141,14 @@ fn confirm(request: &Request, table: &Table, i: usize, result: &Value) -> Result
         (Kind::Recover, "Violated") => Some(table.trapped(&table.set(q.root, true), &table.path(result)?)),
         (Kind::Ltl, "Violated") => Some(linear::violated(request, table, q, &table.path(result)?)),
         (Kind::Ltl, "Verified") => linear::verified(request, table, q),
-        _ => None,
+        (Kind::CtlStar, "Verified") => branch::confirm(&request.nodes, q.root, table, None)?,
+        (Kind::CtlStar, "Violated") => {
+            let path = table.path(result)?;
+            if !path.hops.is_empty() || !path.cycle.is_empty() || !table.reaches(&path) {
+                return Ok(Some(false));
+            }
+            branch::confirm(&request.nodes, q.root, table, Some(path.start))?
+        }
+        _ => return Err(format!("invalid verdict for query {}", i)),
     })
 }

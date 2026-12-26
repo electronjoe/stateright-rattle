@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+//! Exercise the certification boundary with the real TL backend and with fabricated reports.
+//! A CTL* counterexample names a failing initial state. It need not describe a single bad run.
+
+use super::{Table, forged, node, query, request, result, set, stay, verdict};
+use sr_json::Value as V;
+use sr_protocol::{Action, Kind, Node, Op, Peer, Request, Row, hop, inconclusive};
+
+pub fn test() {
+    budgets();
+    initial_states();
+    malformed_reports();
+    split_futures();
+    nested_liveness();
+    every_two_state_relation();
+    mixed_results();
+}
+
+fn row(truth: &[usize], targets: &[usize]) -> Row {
+    let actions = targets.iter().map(|&to| Action {
+        name: "step".into(), to, truth: Vec::new(),
+    }).collect();
+    Row { truth: truth.to_vec(), actions }
+}
+
+fn unary(op: Op, left: usize) -> Node {
+    Node { op, left, ..node(op) }
+}
+
+fn binary(op: Op, left: usize, right: usize) -> Node {
+    Node { op, left, right, ..node(op) }
+}
+
+fn ask(tlc: bool, initial: &[usize], nodes: Vec<Node>, roots: &[usize]) -> Request {
+    let mut q = request(tlc);
+    q.initial = initial.to_vec();
+    q.nodes = nodes;
+    q.queries = roots.iter().map(|&i| query(Kind::CtlStar, i)).collect();
+    q.validate().unwrap();
+    q
+}
+
+fn count(report: &V) -> usize {
+    report.get("complete").unwrap().get("certified").unwrap().as_usize().unwrap()
+}
+
+fn verified() -> V {
+    V::object(vec![("verdict", V::text("Verified"))])
+}
+
+fn violated(trace: V) -> V {
+    V::object(vec![("verdict", V::text("Violated")), ("trace", trace)])
+}
+
+/// The backend may fetch rows in any order, repeat a row, or omit rows altogether.
+fn recorded(q: &Request, t: &Table, ids: &[usize], report: V) -> Result<V, String> {
+    sr_certify::run(q, t.clone(), |_, mut peer| {
+        for &id in ids {
+            peer.row(id)?;
+        }
+        Ok(report)
+    })
+}
+
+/// Check every decisive claim and reject its opposite. On a single-root graph the
+/// only candidate counterexample is an empty path at that root.
+fn decisive(q: &Request, t: &Table, expected: &[bool]) {
+    assert_eq!(expected.len(), q.queries.len());
+    let plain = sr_engine::run(q, t.clone()).unwrap();
+    let certified = sr_certify::run(q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+    assert_eq!(plain.get("results"), certified.get("results"));
+    assert_eq!(count(&certified), expected.len(), "{q:?}");
+    assert!(forged(q, t, &plain, 0, result(&plain, 0)), "an honest CTL* report is refused");
+    for (i, &holds) in expected.iter().enumerate() {
+        let (truth, lie) = if holds {
+            (verified(), violated(stay(0)))
+        } else {
+            (violated(stay(0)), verified())
+        };
+        assert_eq!(result(&plain, i), truth, "query {i} in {q:?}");
+        assert!(!forged(q, t, &plain, i, lie), "accepted flipped CTL* result {i} in {q:?}");
+    }
+}
+
+fn initial_states() {
+    // Only 0 satisfies p. State 2 is reachable and fails p, but only state 1 is
+    // a counterexample for these roots, even if rows arrive in a different order.
+    let t = Table { rows: vec![row(&[0], &[2]), row(&[], &[]), row(&[], &[2])] };
+    let mut q = ask(false, &[0, 1, 0], vec![node(Op::State)], &[0]);
+    let plain = sr_engine::run(&q, t.clone()).unwrap();
+    assert_eq!(result(&plain, 0), violated(stay(1)));
+    let correct = recorded(&q, &t, &[2, 1, 2, 0], plain.clone()).unwrap();
+    assert_eq!(count(&correct), 1);
+    assert!(recorded(&q, &t, &[1, 2], plain.clone()).is_err());
+    assert!(!forged(&q, &t, &plain, 0, verified()));
+    for id in [0, 2, 3, usize::MAX] {
+        assert!(!forged(&q, &t, &plain, 0, violated(stay(id))), "accepted state {id}");
+    }
+    // Both EF p and its negation fail when every initial state is checked,
+    // but their counterexamples name different roots and cannot be swapped.
+    let pair = ask(false, &[0, 1], vec![
+        node(Op::State), unary(Op::Eventually, 0), unary(Op::Exists, 1), unary(Op::Not, 2),
+    ], &[2, 3]);
+    let both = sr_engine::run(&pair, t.clone()).unwrap();
+    assert_eq!(result(&both, 0), violated(stay(1)));
+    assert_eq!(result(&both, 1), violated(stay(0)));
+    assert_eq!(count(&recorded(&pair, &t, &[2, 0, 1], both.clone()).unwrap()), 2);
+    for i in 0..2 {
+        assert!(!forged(&pair, &t, &both, i, result(&both, 1 - i)));
+    }
+    let mut to_bad = stay(0);
+    set(&mut to_bad, "prefix", V::List(vec![hop(0, "step", 2)]));
+    assert!(!forged(&q, &t, &plain, 0, violated(to_bad)));
+    // There can be several valid failing roots. A backend may report any one.
+    q.initial.push(2);
+    q.validate().unwrap();
+    let plain = sr_engine::run(&q, t.clone()).unwrap();
+    assert!(forged(&q, &t, &plain, 0, violated(stay(2))));
+    // Now all the roots satisfy p. This is a state formula, not an invariant.
+    q.initial = vec![0];
+    let plain = sr_engine::run(&q, t.clone()).unwrap();
+    assert_eq!(result(&plain, 0), verified());
+    assert_eq!(count(&recorded(&q, &t, &[2, 0], plain.clone()).unwrap()), 1);
+    let mut bad = plain.clone();
+    set(&mut bad, "results", V::List(vec![violated(stay(2))]));
+    assert!(recorded(&q, &t, &[2, 0], bad).is_err());
+    for ids in [vec![], vec![0], vec![2]] {
+        assert!(recorded(&q, &t, &ids, plain.clone()).is_err(), "accepted incomplete graph {ids:?}");
+    }
+}
+
+fn without(mut value: V, name: &str) -> V {
+    if let V::Object(fields) = &mut value {
+        fields.retain(|(key, _)| key != name);
+    }
+    value
+}
+
+/// Even identical duplicate fields are ambiguous on the wire. Preserve the
+/// honest value in both positions to distinguish this check from a flipped claim.
+fn repeated(mut value: V, name: &str) -> V {
+    let original = value.get(name).unwrap().clone();
+    if let V::Object(fields) = &mut value {
+        fields.push((name.into(), original));
+    }
+    value
+}
+
+fn malformed_reports() {
+    let t = Table { rows: vec![row(&[], &[0])] };
+    let q = ask(true, &[0], vec![node(Op::State), unary(Op::Not, 0)], &[0, 1]);
+    let plain = sr_engine::run(&q, t.clone()).unwrap();
+    assert_eq!(result(&plain, 0), violated(stay(0)));
+    assert_eq!(result(&plain, 1), verified());
+    for bad in [
+        V::Null, V::object(vec![]), V::object(vec![("verdict", V::number(1))]),
+        V::object(vec![("verdict", V::text("Verified?"))]),
+        V::object(vec![("verdict", V::text("Unreachable"))]),
+        V::object(vec![("verdict", V::text("Witness")), ("trace", stay(0))]),
+        V::object(vec![("verdict", V::text("Violated"))]),
+        V::object(vec![("verdict", V::text("Inconclusive"))]),
+        V::object(vec![("verdict", V::text("Inconclusive")), ("reason", V::Bool(true))]),
+        V::object(vec![
+            ("verdict", V::text("Inconclusive")), ("reason", V::text("Product")), ("trace", stay(0)),
+        ]),
+        violated(V::Null), violated(V::List(Vec::new())),
+    ] {
+        assert!(!forged(&q, &t, &plain, 0, bad.clone()), "accepted {bad:?}");
+    }
+    for field in ["verdict", "trace"] {
+        let bad = repeated(result(&plain, 0), field);
+        assert!(!forged(&q, &t, &plain, 0, bad), "repeated {field}");
+    }
+    let repeated_reason = repeated(inconclusive("Product"), "reason");
+    assert!(!forged(&q, &t, &plain, 0, repeated_reason));
+    for field in ["start", "prefix", "cycle"] {
+        let repeated = violated(repeated(stay(0), field));
+        assert!(!forged(&q, &t, &plain, 0, repeated), "repeated {field}");
+        let missing = without(stay(0), field);
+        assert!(!forged(&q, &t, &plain, 0, violated(missing)), "missing {field}");
+        for value in [V::Null, V::Bool(false), V::text("0"), V::signed(-1), V::Other("0.0".into())] {
+            let mut trace = stay(0);
+            set(&mut trace, field, value);
+            assert!(!forged(&q, &t, &plain, 0, violated(trace)), "malformed {field}");
+        }
+    }
+    // A perfectly valid walk or lasso is still the wrong shape for a CTL* verdict.
+    for field in ["prefix", "cycle"] {
+        for step in [hop(0, "step", 0), hop(-1, "", 0), hop(3, "step", 0)] {
+            let mut trace = stay(0);
+            set(&mut trace, field, V::List(vec![step]));
+            assert!(!forged(&q, &t, &plain, 0, violated(trace)), "nonempty {field}");
+        }
+    }
+    let extra = V::object(vec![("verdict", V::text("Verified")), ("trace", stay(0))]);
+    assert!(!forged(&q, &t, &plain, 1, extra));
+    for field in ["results", "complete"] {
+        assert!(recorded(&q, &t, &[0], repeated(plain.clone(), field)).is_err());
+        let mut bad = plain.clone();
+        set(&mut bad, field, V::Null);
+        assert!(recorded(&q, &t, &[0], bad).is_err());
+        assert!(recorded(&q, &t, &[0], without(plain.clone(), field)).is_err());
+    }
+    // A backend cannot grant itself credit, even for otherwise honest answers.
+    let mut bad = plain.clone();
+    let mut complete = plain.get("complete").unwrap().clone();
+    if let V::Object(fields) = &mut complete {
+        fields.push(("certified".into(), V::number(99)));
+    }
+    set(&mut bad, "complete", complete);
+    assert!(recorded(&q, &t, &[0], bad).is_err());
+    for results in [vec![verified()], vec![violated(stay(0)), verified(), verified()]] {
+        let mut bad = plain.clone();
+        set(&mut bad, "results", V::List(results));
+        assert!(recorded(&q, &t, &[0], bad).is_err());
+    }
+}
+
+fn split_futures() {
+    use Op::*;
+    // 1 is a deadlock, 2 a real self-loop. The initial state can reach
+    // either, but never both on the same path. Atoms share a name.
+    let t = Table { rows: vec![row(&[], &[1, 1, 2]), row(&[0], &[]), row(&[1], &[2])] };
+    for tlc in [false, true] {
+        let nodes = vec![
+            node(State), node(State), unary(Eventually, 0), unary(Eventually, 1),
+            unary(Exists, 2), unary(Exists, 3), binary(And, 4, 5), // 6 EF p and EF q
+            binary(And, 2, 3), unary(Exists, 7),                    // 8 E(F p and F q)
+            binary(Or, 2, 3), unary(Forall, 9),                    // 10 A(F p or F q)
+            unary(Not, 9), unary(Exists, 11), unary(Not, 12),     // 13 !E !(F p or F q)
+            unary(Not, 6), unary(Eventually, 14), unary(Forall, 15), // 16 AF !(EF p and EF q)
+            unary(Always, 0), unary(Forall, 17), unary(Eventually, 18), unary(Exists, 19), // 20 EF AG p
+            binary(Implies, 6, 8),                                 // 21 split implies same
+        ];
+        let q = ask(tlc, &[0], nodes, &[6, 8, 10, 13, 16, 20, 21]);
+        decisive(&q, &t, &[true, false, !tlc, !tlc, !tlc, true, false]);
+    }
+}
+
+fn nested_liveness() {
+    use Op::*;
+    // Visit both 1 and 2 infinitely often, keeping the option of leaving for 3.
+    let t = Table { rows: vec![
+        row(&[], &[1, 2, 3]), row(&[0], &[0]), row(&[1], &[0]), row(&[2], &[]),
+    ] };
+    for tlc in [false, true] {
+        let q = ask(tlc, &[0], vec![
+            node(State), node(State), node(State),
+            unary(Eventually, 0), unary(Eventually, 1), unary(Eventually, 2),
+            unary(Always, 3), unary(Always, 4), binary(And, 6, 7),
+            unary(Exists, 5), unary(Always, 9), binary(And, 8, 10),
+            unary(Exists, 11), unary(Forall, 11),                  // 12, 13
+            binary(LeadsTo, 0, 1), unary(Forall, 14),              // 15 A(p leads to q)
+            binary(Until, 9, 2), unary(Forall, 16),                // 17 A(EF exit U exit)
+            binary(WeakUntil, 9, 2), unary(Forall, 18),            // 19 A(EF exit W exit)
+            binary(Release, 2, 9), unary(Forall, 20),              // 21 A(exit R EF exit)
+        ], &[12, 13, 15, 17, 19, 21]);
+        decisive(&q, &t, &[true, false, false, false, true, true]);
+    }
+}
+
+/// Directly evaluate EX, AX and nested path quantifiers by enumerating
+/// successors, independently of both the backend and the certifier.
+fn every_two_state_relation() {
+    use Op::*;
+    for tlc in [false, true] {
+        let q = ask(tlc, &[0], vec![
+            node(State), unary(Next, 0), unary(Exists, 1), unary(Forall, 1),
+            unary(Next, 2), unary(Forall, 4), // 5 AX EX p
+            unary(Next, 3), unary(Exists, 6), // 7 EX AX p
+            unary(Not, 2), unary(Next, 8), unary(Exists, 9), unary(Not, 10), // 11 !EX !EX p
+        ], &[2, 3, 5, 7, 11]);
+        for bits in 0..16 {
+            for mask in 0..4 {
+                let p = |state: usize| mask & (1 << state) != 0;
+                let mut rows = Vec::new();
+                let mut successors = Vec::new();
+                for from in 0..2 {
+                    let mut out: Vec<usize> =
+                        (0..2).filter(|to| bits & (1 << (2 * from + to)) != 0).collect();
+                    let truth = if p(from) { vec![0] } else { vec![] };
+                    rows.push(row(&truth, &out));
+                    if tlc || out.is_empty() { out.push(from); }
+                    successors.push(out);
+                }
+                if !successors[0].contains(&1) { rows.truncate(1); }
+                let ex = |s: usize| successors[s].iter().any(|&i| p(i));
+                let ax = |s: usize| successors[s].iter().all(|&i| p(i));
+                let ax_ex = successors[0].iter().all(|&i| ex(i));
+                let ex_ax = successors[0].iter().any(|&i| ax(i));
+                decisive(&q, &Table { rows }, &[ex(0), ax(0), ax_ex, ex_ax, ax_ex]);
+            }
+        }
+    }
+}
+
+fn mixed_results() {
+    let t = Table { rows: vec![row(&[], &[1]), row(&[0], &[])] };
+    // Unused operand fields and an unrelated step atom must stay out of
+    // the CTL* state formula.
+    let mut q = ask(false, &[0], vec![
+        Node { left: usize::MAX, right: usize::MAX, ..node(Op::State) },
+        node(Op::Step), unary(Op::Eventually, 0), unary(Op::Forall, 2),
+    ], &[0, 3]);
+    q.queries.extend([query(Kind::Reach, 0), query(Kind::Ltl, 2), query(Kind::Invariant, 0)]);
+    q.validate().unwrap();
+    let mut plain = sr_engine::run(&q, t.clone()).unwrap();
+    let report = sr_certify::run(&q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+    assert_eq!(count(&report), 5);
+    let mut results: Vec<_> = plain.get("results").unwrap().as_list().unwrap().to_vec();
+    results[0] = inconclusive("Product");
+    set(&mut plain, "results", V::List(results));
+    let checked = recorded(&q, &t, &[1, 0], plain.clone()).unwrap();
+    assert_eq!(count(&checked), 4);
+    assert_eq!(result(&checked, 0), inconclusive("Product"));
+    assert!(!forged(&q, &t, &plain, 1, violated(stay(0))));
+}
+
+fn budgets() {
+    let t = Table { rows: vec![row(&[0], &[0])] };
+    let mut q = ask(false, &[0], vec![
+        node(Op::State), unary(Op::Eventually, 0), unary(Op::Exists, 1),
+    ], &[2]);
+    q.limits.product_edges = Some(0);
+    let report = sr_certify::run(&q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+    assert_eq!(verdict(&result(&report, 0)), "Inconclusive");
+    assert_eq!(count(&report), 0);
+    q.limits.product_edges = None;
+    q.limits.states = Some(0);
+    let report = sr_certify::run(&q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+    assert_eq!(verdict(&result(&report, 0)), "Inconclusive");
+    assert!(report.get("complete").is_none());
+
+    // Each additional X adds a distinct next-state obligation. The small
+    // product permits 13 or 14 aims. The backend also establishes X^15 p,
+    // which exceeds the certification budget and must stay uncredited.
+    let mut q = ask(false, &[0], vec![node(Op::State)], &[0]);
+    for i in 0..15 { q.nodes.push(unary(Op::Next, i)); }
+    for depth in [13, 14, 15] {
+        q.queries = vec![query(Kind::Ltl, depth)];
+        q.validate().unwrap();
+        let report = sr_certify::run(&q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+        assert_eq!(result(&report, 0), verified());
+        assert_eq!(count(&report), usize::from(depth <= 14), "X^{depth} p");
+    }
+    q.nodes.push(unary(Op::Forall, 15));
+    q.queries = vec![query(Kind::CtlStar, 16)];
+    q.validate().unwrap();
+    // A skipped certificate does not excuse a malformed verdict.
+    for t in [t, Table { rows: vec![row(&[], &[0])] }] {
+        let plain = sr_engine::run(&q, t.clone()).unwrap();
+        let report = sr_certify::run(&q, t.clone(), |q, peer| sr_engine::run(q, peer)).unwrap();
+        let expected = if t.rows[0].truth.is_empty() { violated(stay(0)) } else { verified() };
+        assert_eq!(result(&report, 0), expected);
+        assert_eq!(count(&report), 0);
+        assert!(!forged(&q, &t, &plain, 0, violated(without(stay(0), "cycle"))));
+        assert!(!forged(&q, &t, &plain, 0, violated(stay(1))));
+    }
+}
