@@ -41,8 +41,15 @@ polls the socket. Expired timers take priority over queued datagrams.
 
 Timer ranges are half open. A fixed or reversed range uses its start. Setting the
 same timer replaces its deadline, and cancellation removes it. Choices use a uniform
-delay below ten seconds. Pending choices are replaced or removed by key as in
-`ActorModel`. Stateright-TL's UDP implementation instead indexes them by chosen value.
+delay below ten seconds. By default, `spawn`, `spawn_until` and `UdpActor::start`
+follow Stateright-TL's UDP scheduling. Each nonempty list schedules a random value.
+Choosing that value again resets its deadline, even under a different key. Two
+different values under one key can both fire. An empty list leaves pending values
+alone.
+
+Use `UdpActor::start_with_choices(socket, actor, codecs, directory, UdpChoices::ByKey)`
+or `spawn_until_with_choices(codecs, actors, stop, UdpChoices::ByKey)` to apply the
+model's replacement and cancellation rules to a running actor.
 
 `Out::save` encodes a snapshot, writes and syncs a new file, then renames it to
 `<ip>:<port>.storage`. The next startup on this address loads it. The threaded
@@ -53,6 +60,19 @@ process crash. It gives no guarantee about power loss or unsaved volatile state.
 An invalid received datagram produces `UdpEvent::Discarded`. Errors in local
 encoding, sending, saving or restoring stop the worker with an error. The Rust
 examples can ignore some of those failures. Panics in Rattle abort the process.
+
+## Inspecting a model snapshot
+
+Each actor's [`Timers`](../actors/src/timers.rt) set exposes `set`, `cancel`,
+`cancel_all` and `iter`. A set contains at most one pending timer per name.
+[`RandomChoices`](../actors/src/state.rt) stores a map from a decision's string
+key to its vector of candidates. A new command replaces the candidates for its
+key. An empty list removes the decision. A crash clears both collections.
+
+Only model checking requires ordered messages and timers. The model sorts
+pending timeouts by actor and timer, and decisions by actor, key and value
+so replay uses stable action indices. Symmetry reduction moves each actor's
+timer set intact and renames IDs inside the random choices.
 
 ## Validation
 

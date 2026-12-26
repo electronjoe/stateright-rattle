@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! Stateright-TL's actor/spawn tests plus loopback transport, deadlines and failure paths.
 
-use sr_actors::{Actor, Id, Out, UdpActor, UdpCodecs, UdpEvent, spawn, spawn_until};
+use sr_actors::{Actor, Id, Out, UdpActor, UdpChoices, UdpCodecs, UdpEvent, spawn, spawn_until};
 use std::borrow::Cow;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -85,6 +85,8 @@ impl Actor for Node {
             Node::Choose => {
                 o.choose_random("drop", vec![99]);
                 o.remove_random("drop");
+                o.choose_random("other", vec![99]);
+                o.remove_random("other");
                 o.choose_random("pick", vec![100]);
                 o.choose_random("pick", vec![1, 2, 3]);
             }
@@ -158,10 +160,26 @@ fn datagrams(dir: &str) {
 }
 
 fn choices(dir: &str) {
-    let mut worker = UdpActor::start(socket(), Node::Choose, codecs(), dir).unwrap();
-    assert!(worker.step(Duration::from_secs(12)).unwrap() == UdpEvent::Random);
-    assert!((1..=3).contains(&worker.state().0));
-    assert!(worker.step(Duration::ZERO).unwrap() == UdpEvent::Idle);
+    // Start both clocks at once. A single wait covers the random delays on both.
+    let mut original = UdpActor::start(socket(), Node::Choose, codecs(), dir).unwrap();
+    let mut keyed = UdpActor::start_with_choices(
+        socket(), Node::Choose, codecs(), dir, UdpChoices::ByKey,
+    ).unwrap();
+    assert_eq!(keyed.step(Duration::from_secs(12)).unwrap(), UdpEvent::Random);
+    assert!((1..=3).contains(&keyed.state().0));
+    assert_eq!(keyed.step(Duration::ZERO).unwrap(), UdpEvent::Idle);
+
+    // In the upstream UDP scheduler both empty choices are ignored. The two
+    // occurrences of 99 share one deadline. Both values under "pick" survive.
+    let mut fired = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(original.step(Duration::from_secs(12)).unwrap(), UdpEvent::Random);
+        fired.push(original.state().0);
+    }
+    fired.sort_unstable();
+    assert!((1..=3).contains(&fired[0]));
+    assert_eq!(&fired[1..], &[99, 100]);
+    assert_eq!(original.step(Duration::ZERO).unwrap(), UdpEvent::Idle);
 }
 
 struct Stop<'a>(&'a AtomicBool);

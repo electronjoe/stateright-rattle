@@ -23,7 +23,9 @@ pub mod write_once_register;
 pub use client::ClientState;
 pub use model::{ActorModel, ActorModelAction, model_peers, model_timeout};
 pub use network::{Envelope, Network};
-pub use spawn::{UdpActor, UdpCodecs, UdpEvent, spawn, spawn_until};
+pub use spawn::{
+    UdpActor, UdpChoices, UdpCodecs, UdpEvent, spawn, spawn_until, spawn_until_with_choices,
+};
 pub use state::{ActorModelState, RandomChoices};
 pub use timers::Timers;
 

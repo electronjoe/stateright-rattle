@@ -51,6 +51,17 @@ pub enum UdpEvent {
     Idle,
 }
 
+/// What identifies an already pending random interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpChoices {
+    /// Stateright-TL's UDP scheduler. Picking the same value resets its deadline.
+    /// Empty lists have no effect and different values under one key may coexist.
+    ByValue,
+    /// The actor model's scheduler. A key has at most one pending choice and
+    /// an empty list cancels it.
+    ByKey,
+}
+
 enum Interrupt<T, R> {
     Timer(T),
     Choice(String, R),
@@ -65,6 +76,7 @@ pub struct UdpActor<A: Actor, E> {
     codecs: UdpCodecs<A, E>,
     path: String,
     state: A::State,
+    choices: UdpChoices,
     pending: Vec<(Instant, Interrupt<A::Timer, A::Random>)>,
     buffer: Vec<u8>,
 }
@@ -77,6 +89,17 @@ impl<A: Actor, E: Debug> UdpActor<A, E> {
         actor: A,
         codecs: UdpCodecs<A, E>,
         directory: &str,
+    ) -> Result<Self, String> {
+        Self::start_with_choices(socket, actor, codecs, directory, UdpChoices::ByValue)
+    }
+
+    /// Like [`start`](Self::start), with explicit random-interrupt scheduling.
+    pub fn start_with_choices(
+        socket: UdpSocket,
+        actor: A,
+        codecs: UdpCodecs<A, E>,
+        directory: &str,
+        choices: UdpChoices,
     ) -> Result<Self, String> {
         let addr = socket.local_addr().map_err(|e| format!("socket address: {}", e))?;
         let SocketAddr::V4(addr) = addr else {
@@ -94,7 +117,7 @@ impl<A: Actor, E: Debug> UdpActor<A, E> {
         let mut out = Out::new();
         let state = actor.on_start(id, &storage, &mut out);
         let mut runtime = UdpActor {
-            actor, id, socket, codecs, path, state,
+            actor, id, socket, codecs, path, state, choices,
             pending: Vec::new(),
             buffer: vec![0; 65535],
         };
@@ -130,13 +153,19 @@ impl<A: Actor, E: Debug> UdpActor<A, E> {
                     self.pending.push((deadline(range)?, Interrupt::Timer(timer)));
                 }
                 Command::ChooseRandom(key, mut choices) => {
-                    // Match the model: choices are replaced and cancelled by key.
-                    self.pending.retain(|(_, i)| !matches!(i, Interrupt::Choice(k, _) if *k == key));
-                    if !choices.is_empty() {
-                        let at = random_below(choices.len() as u128)? as usize;
-                        let when = deadline(Duration::ZERO..Duration::from_secs(10))?;
-                        self.pending.push((when, Interrupt::Choice(key, choices.swap_remove(at))));
+                    if self.choices == UdpChoices::ByKey {
+                        self.pending.retain(|(_, i)| !matches!(i, Interrupt::Choice(k, _) if *k == key));
                     }
+                    if choices.is_empty() {
+                        continue;
+                    }
+                    let at = random_below(choices.len() as u128)? as usize;
+                    let value = choices.swap_remove(at);
+                    if self.choices == UdpChoices::ByValue {
+                        self.pending.retain(|(_, i)| !matches!(i, Interrupt::Choice(_, v) if *v == value));
+                    }
+                    let when = deadline(Duration::ZERO..Duration::from_secs(10))?;
+                    self.pending.push((when, Interrupt::Choice(key, value)));
                 }
             }
         }
@@ -267,6 +296,16 @@ pub fn spawn_until<A: Actor + Send, E: Debug>(
     actors: Vec<(impl Into<Id>, A)>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    spawn_until_with_choices(codecs, actors, stop, UdpChoices::ByValue)
+}
+
+/// Like [`spawn_until`], with explicit random-interrupt scheduling for every worker.
+pub fn spawn_until_with_choices<A: Actor + Send, E: Debug>(
+    codecs: UdpCodecs<A, E>,
+    actors: Vec<(impl Into<Id>, A)>,
+    stop: &AtomicBool,
+    choices: UdpChoices,
+) -> Result<(), String> {
     let mut bound = Vec::new();
     for (id, actor) in actors {
         let addr = SocketAddrV4::from(id.into());
@@ -281,7 +320,7 @@ pub fn spawn_until<A: Actor + Send, E: Debug>(
         for (socket, actor) in bound {
             let codecs = UdpCodecs { encode_msg, decode_msg, encode_storage, decode_storage };
             let job = thread::Builder::new().spawn_scoped(scope, move || {
-                let result = run(socket, actor, codecs, stop, failed);
+                let result = run(socket, actor, codecs, stop, failed, choices);
                 if result.is_err() {
                     failed.store(true, Ordering::Release);
                 }
@@ -311,8 +350,9 @@ fn run<A: Actor, E: Debug>(
     codecs: UdpCodecs<A, E>,
     stop: &AtomicBool,
     failed: &AtomicBool,
+    choices: UdpChoices,
 ) -> Result<(), String> {
-    let mut runtime = UdpActor::start(socket, actor, codecs, ".")?;
+    let mut runtime = UdpActor::start_with_choices(socket, actor, codecs, ".", choices)?;
     while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
         runtime.step(Duration::from_millis(100))?;
     }
