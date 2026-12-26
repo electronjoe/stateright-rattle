@@ -64,7 +64,7 @@ impl<M: Model> CheckerBuilder<M> {
     }
 
     /// When to stop before every state has been seen. The default is once each property has a
-    /// discovery, which is at once if there are no properties.
+    /// discovery. With no properties, BFS and DFS traverse the whole model.
     pub fn finish_when(mut self, has_discoveries: HasDiscoveries) -> Self {
         self.options.finish_when = has_discoveries;
         self

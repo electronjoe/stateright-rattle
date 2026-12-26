@@ -94,6 +94,10 @@ where
             let mut seeds = Random::new(first);
             while !c.over() {
                 run(c, &chooser, seed);
+                if c.properties.is_empty() && c.options.target_state_count.is_none() {
+                    c.skip(crate::StopReason::Simulation);
+                    return;
+                }
                 if c.enough(c.count_states()) {
                     return;
                 }
@@ -126,10 +130,16 @@ where
     let mut seen: Prints<usize> = Prints::default();
     let mut closes = None;
     loop {
+        if c.over() {
+            return;
+        }
         let position = path.len() - 1;
         c.reach_depth(position);
         if let Some(d) = c.options.target_max_depth {
             if position >= d {
+                if c.properties.is_empty() && c.options.target_state_count.is_none() {
+                    c.skip(crate::StopReason::DepthLimit);
+                }
                 // It may go on from here, so this says nothing about what it owes.
                 return;
             }

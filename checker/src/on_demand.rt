@@ -53,7 +53,7 @@ where
             market.close();
         }));
     }
-    Checker::new(shared, handles, false)
+    Checker::new(shared, handles, false).on_demand()
 }
 
 fn work<M>(c: &Shared<M>, market: &Market<(), Job<M::State>>)
@@ -96,6 +96,7 @@ where
         }
         if let Some(target) = c.options.target_state_count {
             if c.count_states() >= target {
+                c.skip(crate::StopReason::StateLimit);
                 return;
             }
         }

@@ -14,12 +14,42 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use stateright::{Expectation, Model, Property};
 
+/// Overall outcome, following Stateright-TL's `Report`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Exhaustive,
+    /// Every property has an answer despite skipped work.
+    Conclusive,
+    Incomplete(StopReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Cancelled,
+    Timeout,
+    StateLimit,
+    DepthLimit,
+    FinishWhen,
+    Simulation,
+    OnDemand,
+}
+
+/// Unlike the legacy assertion helpers, this distinguishes absence from incomplete work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Satisfied,
+    Violated,
+    Unknown,
+}
+
 /// What the `spawn` methods of `CheckerBuilder` return. Dropping it stops the check.
 #[must_use = "checkers run on background threads, so call join or report"]
 pub struct Checker<M: Model> {
     shared: Arc<Shared<M>>,
     handles: Vec<JoinHandle<()>>,
     reachability: bool,
+    on_demand: bool,
 }
 
 impl<M: Model> Drop for Checker<M> {
@@ -30,7 +60,12 @@ impl<M: Model> Drop for Checker<M> {
 
 impl<M: Model> Checker<M> {
     pub(crate) fn new(shared: Arc<Shared<M>>, handles: Vec<JoinHandle<()>>, reachability: bool) -> Self {
-        Checker { shared, handles, reachability }
+        Checker { shared, handles, reachability, on_demand: false }
+    }
+
+    pub(crate) fn on_demand(mut self) -> Self {
+        self.on_demand = true;
+        self
     }
 
     pub fn model(&self) -> &M {
@@ -65,7 +100,83 @@ impl<M: Model> Checker<M> {
     /// reach. False if it stopped at a target depth or count, at a timeout, or because it had found
     /// what it was looking for.
     pub fn is_exhaustive(&self) -> bool {
-        self.reachability && self.shared.has_ended() && !self.shared.limited.load(Ordering::Relaxed)
+        self.status() == Status::Exhaustive
+    }
+
+    /// Request cooperative cancellation. Call `join` to wait for the workers.
+    pub fn cancel(&self) {
+        self.shared.abandon();
+    }
+
+    /// A snapshot of the overall outcome. An individual search can finish before the others.
+    pub fn status(&self) -> Status {
+        if !self.shared.has_ended() {
+            return Status::Running;
+        }
+        let mut reason = self.shared.skipped.get().copied();
+        if reason.is_none() && !self.reachability {
+            reason = Some(if self.on_demand { StopReason::OnDemand } else { StopReason::Simulation });
+        }
+        if reason.is_none() {
+            let temporal = self.shared.temporal.lock().unwrap();
+            for p in &self.shared.properties {
+                if let Some(Some(why)) = temporal.get(p.name) {
+                    reason = Some(*why);
+                    break;
+                }
+            }
+        }
+        let Some(why) = reason else {
+            return Status::Exhaustive;
+        };
+        if self.shared.properties.is_empty() {
+            return Status::Incomplete(why);
+        }
+        for p in &self.shared.properties {
+            if self.assess(p, self.shared.has(p.name), true) == Verdict::Unknown {
+                return Status::Incomplete(why);
+            }
+        }
+        Status::Conclusive
+    }
+
+    pub fn assert_exhaustive(&self) {
+        assert_eq!(self.status(), Status::Exhaustive, "expected exhaustive exploration");
+    }
+
+    /// Returns the outcome of a named property. A limit does not invalidate a discovery.
+    pub fn verdict(&self, name: &str) -> Result<Verdict, String> {
+        let Some(p) = self.property(name) else {
+            return Err(format!("Unknown property \"{}\"", name));
+        };
+        let ended = self.shared.has_ended();
+        Ok(self.assess(p, self.shared.has(p.name), ended))
+    }
+
+    pub(crate) fn assess(&self, p: &Property<M>, found: bool, ended: bool) -> Verdict {
+        if !found {
+            let absent = match p.expectation {
+                Expectation::Always | Expectation::Sometimes => {
+                    ended && self.reachability && self.shared.skipped.get().is_none()
+                }
+                Expectation::Eventually | Expectation::Reachable => {
+                    self.shared.temporal.lock().unwrap().get(p.name) == Some(&None)
+                }
+            };
+            if !absent {
+                return Verdict::Unknown;
+            }
+        }
+        if found == p.expectation.discovery_is_failure() { Verdict::Violated } else { Verdict::Satisfied }
+    }
+
+    pub fn properties(&self) -> &[Property<M>] {
+        self.shared.properties.as_slice()
+    }
+
+    /// Keep the original indices even when two actions compare equal.
+    pub(crate) fn indices(&self) -> BTreeMap<&'static str, crate::shared::Discovery> {
+        self.shared.discoveries()
     }
 
     /// Whether this is a kind of check that decides `always_reachable` properties.

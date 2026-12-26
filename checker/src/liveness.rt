@@ -4,6 +4,7 @@
 //! has a thread of its own.
 
 use crate::bits::Bits;
+use crate::StopReason;
 use crate::fingerprint::{Prints, fingerprint};
 use crate::shared::{Discovery, Shared};
 use crate::table::{Place, Step, trail};
@@ -23,23 +24,46 @@ where
 {
     let fairness = c.model.fairness();
     for p in &c.properties {
+        let mut outcome = Outcome { turns, skipped: None };
         let found = match p.expectation {
-            Expectation::Eventually => counterexample(c, turns, p, &fairness),
-            Expectation::Reachable => trap(c, turns, p),
-            _ => None,
+            Expectation::Eventually => counterexample(c, &mut outcome, p, &fairness),
+            Expectation::Reachable => trap(c, &mut outcome, p),
+            _ => continue,
         };
         if let Some(discovery) = found {
             c.replace(p.name, discovery);
+        } else {
+            c.temporal.lock().unwrap().insert(p.name, outcome.skipped);
         }
     }
 }
 
-fn stop<M: Model>(c: &Shared<M>, turns: &Turns, count: usize) -> bool {
-    if count % BLOCK != 0 {
-        return false;
+/// Only an uninterrupted search can conclude that a counterexample is absent.
+struct Outcome<'a> {
+    turns: &'a Turns,
+    skipped: Option<StopReason>,
+}
+
+impl Outcome<'_> {
+    fn stop<M: Model>(&mut self, c: &Shared<M>, count: usize) -> bool {
+        if count % BLOCK != 0 {
+            return false;
+        }
+        self.turns.pass(Side::Liveness);
+        if let Some(reason) = c.reason(count) {
+            self.skipped = Some(reason);
+            return true;
+        }
+        false
     }
-    turns.pass(Side::Liveness);
-    c.enough(count)
+
+    fn cutoff<M: Model>(&mut self, c: &Shared<M>, depth: usize) -> bool {
+        if c.at_depth_limit(depth) {
+            self.skipped = Some(StopReason::DepthLimit);
+            return true;
+        }
+        false
+    }
 }
 
 // ---- AG EF
@@ -55,7 +79,7 @@ struct Visit {
 
 /// A shortest path to a state from which no path reaches the condition. It searches breadth first,
 /// and then back from the states that satisfy it. A state past the target depth counts as one.
-fn trap<M>(c: &Shared<M>, turns: &Turns, p: &Property<M>) -> Option<Discovery>
+fn trap<M>(c: &Shared<M>, outcome: &mut Outcome<'_>, p: &Property<M>) -> Option<Discovery>
 where
     M: Model,
     M::State: Hash,
@@ -75,10 +99,10 @@ where
     }
     let mut actions = Vec::new();
     while let Some((state, id, depth)) = pending.pop_front() {
-        if stop(c, turns, id + 1) {
+        if outcome.stop(c, id) {
             return None;
         }
-        if c.too_deep(depth) {
+        if outcome.cutoff(c, depth) {
             nodes[id].reaches = true;
             continue;
         }
@@ -172,8 +196,15 @@ impl<State: Hash> Roots<State> {
         }
     }
 
-    fn expand<M: Model<State = State>>(&mut self, c: &Shared<M>, state: &State, place: Place, depth: usize) {
-        if c.too_deep(depth) {
+    fn expand<M: Model<State = State>>(
+        &mut self,
+        c: &Shared<M>,
+        outcome: &mut Outcome<'_>,
+        state: &State,
+        place: Place,
+        depth: usize,
+    ) {
+        if outcome.cutoff(c, depth) {
             return;
         }
         let mut actions = Vec::new();
@@ -196,7 +227,7 @@ impl<State: Hash> Roots<State> {
 /// doesn't hold. Nodes are numbered as they are visited, so a node's ID is also its Tarjan index.
 fn counterexample<M>(
     c: &Shared<M>,
-    turns: &Turns,
+    outcome: &mut Outcome<'_>,
     p: &Property<M>,
     fairness: &[Fairness<M>],
 ) -> Option<Discovery>
@@ -220,10 +251,10 @@ where
     while let Some((state, place, depth)) = roots.pending.pop_front() {
         if let Some(trigger) = p.trigger {
             count += 1;
-            if stop(c, turns, count) {
+            if outcome.stop(c, count) {
                 return None;
             }
-            roots.expand(c, &state, place, depth);
+            roots.expand(c, outcome, &state, place, depth);
             if !trigger(model, &state) {
                 continue;
             }
@@ -239,14 +270,14 @@ where
         loop {
             if let Some((print, state)) = next.take() {
                 count += 1;
-                if stop(c, turns, count) {
+                if outcome.stop(c, count) {
                     return None;
                 }
                 let id = nodes.len();
                 ids.insert(print, id);
                 let mut node =
                     Node { low: id, on_stack: true, enabled: Bits::new(), edges: Vec::new(), todo: Vec::new() };
-                if !c.too_deep(path.len()) && !successors(c, p, fairness, &state, &mut node) {
+                if !outcome.cutoff(c, path.len()) && !successors(c, p, fairness, &state, &mut node) {
                     return Some((path, None));
                 }
                 nodes.push(node);

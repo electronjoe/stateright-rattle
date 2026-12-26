@@ -107,7 +107,13 @@ where
                 return;
             }
         }
+        if c.over() {
+            return;
+        }
         check_block(c, &mut trail, &mut pending, order);
+        if pending.is_empty() {
+            continue;
+        }
         if c.enough(c.count_states()) {
             return;
         }
@@ -142,11 +148,12 @@ where
             deepest = depth;
             c.reach_depth(depth);
         }
-        if c.too_deep(depth) {
+        if c.at_depth_limit(depth) {
+            c.skip(crate::StopReason::DepthLimit);
             continue;
         }
         c.visit(|| trail.path(&c.tables));
-        let mut awaiting = false;
+        let mut awaiting = c.properties.is_empty();
         for p in &c.properties {
             awaiting |= match p.expectation {
                 Expectation::Always | Expectation::Sometimes => {
@@ -157,7 +164,7 @@ where
             };
         }
         if !awaiting {
-            c.limit();
+            c.skip(crate::StopReason::FinishWhen);
             return;
         }
         model.actions(&state, &mut actions);

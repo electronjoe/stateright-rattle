@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+//! Status and per-property regressions from Stateright-TL's checker.rs.
+
+use checker_models::DGraph;
+use sr_checker::{Check, StateRecorder, Status, StopReason, UniformChooser, Verdict};
+use std::time::Duration;
+use stateright::{Model, Property};
+
+pub fn run() {
+    traversal_without_properties_continues_past_the_first_batch();
+    depth_limit_does_not_cause_an_eventuality_violation();
+    independent_outcomes_survive_a_cutoff();
+    simulation_timeout_does_not_cause_an_eventuality_violation();
+    cancellation_stops_workers();
+    conclusions();
+}
+
+struct Chain(usize);
+
+impl Model for Chain {
+    type State = usize;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, s: &usize, out: &mut Vec<()>) {
+        if *s < self.0 {
+            out.push(());
+        }
+    }
+
+    fn next_state(&self, s: &usize, _: ()) -> Option<usize> {
+        Some(*s + 1)
+    }
+}
+
+fn traversal_without_properties_continues_past_the_first_batch() {
+    for threads in [1, 4] {
+        let builder = || Chain(2000).checker().threads(threads);
+        for done in [builder().spawn_bfs().join(), builder().spawn_dfs().join()] {
+            done.assert_exhaustive();
+            assert_eq!(done.unique_state_count(), 2001);
+        }
+    }
+    let done = Chain(3).checker().target_state_count(4).spawn_bfs().join();
+    done.assert_exhaustive();
+    let done = Chain(4000).checker().target_state_count(100).spawn_bfs().join();
+    assert_eq!(done.status(), Status::Incomplete(StopReason::StateLimit));
+    let done = Chain(4).checker().spawn_simulation(0, UniformChooser).join();
+    assert_eq!(done.state_count(), 5);
+    assert_eq!(done.status(), Status::Incomplete(StopReason::Simulation));
+}
+
+fn depth_limit_does_not_cause_an_eventuality_violation() {
+    for bfs in [true, false] {
+        let visited = StateRecorder::new();
+        let builder = DGraph::with_property(Property::eventually("reach 3", |_, s| *s == 3))
+            .with_path(vec![0, 1, 2, 3])
+            .checker()
+            .target_max_depth(3)
+            .visitor(visited.clone());
+        let done = if bfs { builder.spawn_bfs() } else { builder.spawn_dfs() }.join();
+        assert_eq!(done.max_depth(), 3);
+        assert_eq!(done.verdict("reach 3"), Ok(Verdict::Unknown));
+        assert_eq!(done.status(), Status::Incomplete(StopReason::DepthLimit));
+        assert!(done.discovery("reach 3").is_none());
+        assert_eq!(visited.states(), vec![0, 1]);
+    }
+}
+
+fn independent_outcomes_survive_a_cutoff() {
+    let done = DGraph::with_properties(vec![
+        Property::always("safe", |_, _| true),
+        Property::always_reachable("end", |_, s| *s == 3),
+        Property::eventually("start", |_, s| *s == 0),
+        Property::sometimes("one", |_, s| *s == 1),
+    ]).with_path(vec![0, 1, 2, 3]).checker().target_max_depth(3).spawn_bfs().join();
+    assert_eq!(done.verdict("safe"), Ok(Verdict::Unknown));
+    assert_eq!(done.verdict("end"), Ok(Verdict::Unknown));
+    assert_eq!(done.verdict("start"), Ok(Verdict::Satisfied));
+    assert_eq!(done.verdict("one"), Ok(Verdict::Satisfied));
+    assert!(done.verdict("missing").is_err());
+    let done = DGraph::with_property(Property::eventually("start", |_, s| *s == 0))
+        .with_path(vec![0, 1, 2]).checker().target_max_depth(2).spawn_dfs().join();
+    assert_eq!(done.status(), Status::Conclusive);
+}
+
+fn simulation_timeout_does_not_cause_an_eventuality_violation() {
+    let done = DGraph::with_property(Property::eventually("one", |_, s| *s == 1))
+        .with_path(vec![0, 1]).checker().timeout(Duration::from_millis(0))
+        .spawn_simulation(0, UniformChooser).join();
+    assert_eq!(done.status(), Status::Incomplete(StopReason::Timeout));
+    assert_eq!(done.verdict("one"), Ok(Verdict::Unknown));
+    assert!(done.discovery("one").is_none());
+}
+
+fn cancellation_stops_workers() {
+    let checker = Chain(usize::MAX).checker().threads(2).spawn_bfs();
+    assert_eq!(checker.status(), Status::Running);
+    checker.cancel();
+    assert_eq!(checker.join().status(), Status::Incomplete(StopReason::Cancelled));
+}
+
+fn conclusions() {
+    let done = DGraph::with_properties(vec![
+        Property::always("zero", |_, s| *s == 0),
+        Property::sometimes("two", |_, s| *s == 2),
+    ]).with_path(vec![0, 1]).check();
+    done.assert_exhaustive();
+    assert_eq!(done.verdict("zero"), Ok(Verdict::Violated));
+    assert_eq!(done.verdict("two"), Ok(Verdict::Violated));
+    let done = DGraph::with_property(Property::sometimes("one", |_, s| *s == 1))
+        .with_path(vec![0, 1, 2]).check();
+    assert_eq!(done.status(), Status::Conclusive);
+    assert_eq!(done.verdict("one"), Ok(Verdict::Satisfied));
+}

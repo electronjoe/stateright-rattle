@@ -5,6 +5,7 @@
 mod counts;
 mod symmetry;
 mod text;
+mod verdicts;
 
 use checker_models::{DGraph, Guess, LinearEquation, TwoPhaseSys};
 use sr_checker::{Check, Checker, Path, StateRecorder, fingerprint};
@@ -24,6 +25,7 @@ fn main() {
     counts::run();
     symmetry::run();
     text::run();
+    verdicts::run();
 }
 
 fn solvable() -> LinearEquation {

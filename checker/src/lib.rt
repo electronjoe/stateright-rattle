@@ -33,7 +33,7 @@ mod turns;
 mod visitor;
 
 pub use builder::{Check, CheckerBuilder};
-pub use checker::Checker;
+pub use checker::{Checker, Status, StopReason, Verdict};
 pub use fingerprint::{Fingerprint, StableHasher, fingerprint};
 pub use has_discoveries::HasDiscoveries;
 pub use path::Path;
