@@ -10,6 +10,7 @@ mod graphs;
 mod inclusion;
 mod linear;
 mod net;
+mod partial;
 mod progress;
 mod refinement;
 mod star;
@@ -27,6 +28,7 @@ fn main() {
     graphs::exhaustive_three_state_eventuality();
     graphs::partial_graph_does_not_justify_a_pass();
     graphs::ranking();
+    partial::run();
     linear::fairness();
     linear::ltl();
     linear::state_atoms_are_evaluated_once_per_state();

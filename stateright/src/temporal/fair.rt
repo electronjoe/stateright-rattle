@@ -41,11 +41,25 @@ impl<S, A> Fairness<S, A> {
 impl<'a, M: Model> Graph<'a, M> {
     /// This graph with one class for each assumption.
     pub(super) fn classes(&self, fs: &[Fairness<M::State, M::Action>]) -> Result<Streett, Reason> {
+        self.classes_avoiding(fs, &[])
+    }
+
+    // An extra strong class, never taken, prevents recurring at an open state
+    // without forbidding a finite prefix that crosses one.
+    pub(super) fn classes_avoiding(
+        &self, fs: &[Fairness<M::State, M::Action>], open: &[bool],
+    ) -> Result<Streett, Reason> {
         let mut strong = Vec::new();
         for f in fs {
             strong.push(f.strong);
         }
-        let mut g = self.streett(strong, |j, s, e| fs[j].takes(&self.states[s], e, &self.states[e.to]))?;
+        if !open.is_empty() { strong.push(true); }
+        let mut g = self.streett(strong, |j, s, e| {
+            j < fs.len() && fs[j].takes(&self.states[s], e, &self.states[e.to])
+        })?;
+        for s in 0..open.len() {
+            put(&mut g.enabled[s * g.words..], fs.len(), open[s]);
+        }
         for j in 0..fs.len() {
             if let Some(enabled) = &fs[j].enabled {
                 for s in 0..self.states.len() {

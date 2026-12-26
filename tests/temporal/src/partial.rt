@@ -1,0 +1,344 @@
+#![dialect(Rust)]
+//! Stateright-TL partial graph regression suite.
+use stateright::Model;
+use stateright::temporal::{Graph, Partial, Reason, Mode, Limits, Fairness, Formula, Verdict};
+use crate::net::Random;
+use std::time::{Duration, Instant};
+
+/// Labelled edges (source, action, target), with a boundary.
+#[derive(Clone)]
+struct Labelled {
+    init: Vec<u8>,
+    edges: Vec<(u8, char, u8)>,
+    below: u8,
+}
+impl Model for Labelled {
+    type State = u8;
+    type Action = (char, u8);
+    fn init_states(&self) -> Vec<u8> {
+        self.init.clone()
+    }
+    fn actions(&self, s: &u8, out: &mut Vec<Self::Action>) {
+        for &(from, a, to) in &self.edges { if from == *s { out.push((a, to)); } }
+    }
+    fn next_state(&self, _: &u8, a: Self::Action) -> Option<u8> {
+        Some(a.1)
+    }
+    fn within_boundary(&self, s: &u8) -> bool {
+        *s < self.below
+    }
+}
+type F = Fairness<u8, (char, u8)>;
+type P = Formula<u8, (char, u8)>;
+fn model(init: &[u8], edges: &[(u8, char, u8)]) -> Labelled {
+    Labelled {
+        init: init.to_vec(),
+        edges: edges.to_vec(),
+        below: u8::MAX,
+    }
+}
+fn act(strong: bool, name: char) -> F {
+    let taken = move |_: &u8, a: &(char, u8), _: &u8| a.0 == name;
+    if strong {
+        Fairness::strong("act", taken)
+    } else {
+        Fairness::weak("act", taken)
+    }
+}
+fn at(s: u8) -> P {
+    Formula::state("at", move |x| *x == s)
+}
+fn states(n: usize) -> Limits {
+    Limits {
+        states: Some(n),
+        ..Limits::none()
+    }
+}
+fn cut(r: Reason) -> Verdict {
+    Verdict::Inconclusive(r)
+}
+
+fn finds_a_bug_before_the_limit() {
+    let m = model(&[0], &[(0, 'a', 1), (1, 'a', 2), (2, 'a', 3), (1, 'b', 9)]);
+    assert!(Graph::explore(&m, Mode::Terminal, states(3)).is_err());
+    let p = Partial::explore(&m, Mode::Terminal, states(3)).unwrap();
+    assert_eq!(
+        (p.states(), p.missing()),
+        (&[0, 1, 2][..], Some(&Reason::States))
+    );
+    assert_eq!((p.open(0), p.open(1), p.open(2)), (false, true, true));
+    let Verdict::Violated(t) = p.invariant(|s| *s != 2) else {
+        panic!()
+    };
+    assert_eq!(t.prefix, vec![(0, 0), (1, 0)]);
+    assert!(p.replay(&t) && p.display(&t).is_some());
+    assert!(matches!(p.reach(|s| *s == 1), Verdict::Witness(_)));
+    assert_eq!(p.invariant(|s| *s != 3), cut(Reason::States));
+    assert_eq!(p.reach(|s| *s == 3), cut(Reason::States));
+    assert_eq!(p.step_invariant(|_, a, _| a.0 != 'b'), cut(Reason::States));
+    // States 1 and 2 have no steps, or not all, only because of the limit.
+    assert_eq!(p.deadlocks(|_| false), cut(Reason::States));
+}
+
+/// A state whose steps are missing does not look like one that stays put.
+fn an_open_state_is_no_deadlock_and_no_loop() {
+    let m = model(&[0], &[(0, 'a', 1), (1, 'a', 2)]);
+    for mode in [Mode::Terminal, Mode::Tlc] {
+        let p = Partial::explore(&m, mode, states(2)).unwrap();
+        assert!(p.open(1) && p.edges(1).is_empty());
+        assert_eq!(p.deadlocks(|_| false), cut(Reason::States));
+        let only_bad_at_the_edge = at(1).eventually().implies(at(2).eventually());
+        assert_eq!(p.check(&only_bad_at_the_edge, &[]), cut(Reason::States));
+    }
+}
+
+/// The step that would make the class enabled is beyond the limit.
+fn fairness_is_not_read_off_missing_steps() {
+    // Weakly fair 'w' leaves the loop, so the goal is reached.
+    let m = model(&[0], &[(0, 's', 1), (1, 's', 0), (0, 'w', 7), (1, 'w', 7)]);
+    let goal = at(7).eventually();
+    let whole = Graph::explore(&m, Mode::Terminal, Limits::none()).unwrap();
+    assert_eq!(whole.check(&goal, &[act(false, 'w')]), Verdict::Verified);
+    let p = Partial::explore(&m, Mode::Terminal, states(2)).unwrap();
+    assert!(p.states() == &[0, 1]);
+    // In the part, no 'w' is to be seen, and the loop would look fair.
+    assert_eq!(p.check(&goal, &[act(false, 'w')]), cut(Reason::States));
+    // Without assumptions the loop is a genuine violation.
+    let Verdict::Violated(t) = p.check(&goal, &[]) else {
+        panic!()
+    };
+    assert!(p.replay(&t) && !p.fair(&t, &[act(false, 'w')]) && p.fair(&t, &[]));
+    // Declared enabledness needs no steps.
+    let declared = |on: bool| [act(false, 'w').enabled(move |_| on)];
+    assert_eq!(p.check(&goal, &declared(true)), cut(Reason::States));
+    assert!(matches!(
+        p.check(&goal, &declared(false)),
+        Verdict::Violated(_)
+    ));
+}
+
+/// The way to a loop may lead through open states.
+fn open_states_may_lead_to_a_loop() {
+    let m = model(&[0], &[(0, 'a', 1), (0, 'b', 9), (1, 'l', 1)]);
+    let p = Partial::explore(&m, Mode::Terminal, states(2)).unwrap();
+    assert!(p.open(0) && !p.open(1));
+    let Verdict::Violated(t) = p.check(&at(9).eventually(), &[act(true, 'b')]) else {
+        panic!()
+    };
+    assert_eq!((t.prefix, t.cycle), (vec![(0, 0)], vec![(1, 0)]));
+}
+
+fn every_kind_of_cut() {
+    let mut chain = Vec::new();
+    for i in 0..50u8 { chain.push((i, 'a', i + 1)); }
+    let mut m = model(&[0], &chain);
+    let whole = || Limits::none();
+    let bytes = 700usize;
+    for (limits, reason) in [
+        (states(9), Reason::States),
+        (
+            Limits {
+                depth: Some(9),
+                ..Limits::none()
+            },
+            Reason::Depth,
+        ),
+        (
+            Limits {
+                edges: Some(9),
+                ..Limits::none()
+            },
+            Reason::Edges,
+        ),
+        (
+            Limits {
+                bytes: Some(bytes),
+                ..Limits::none()
+            },
+            Reason::Memory,
+        ),
+    ] {
+        let p = Partial::explore(&m, Mode::Terminal, limits).unwrap();
+        assert_eq!(p.missing(), Some(&reason));
+        assert_eq!(p.invariant(|s| *s < 60), cut(reason.clone()));
+        assert!(matches!(p.invariant(|s| *s != 3), Verdict::Violated(_)));
+        assert!(p.complete().is_err());
+    }
+    m.below = 20;
+    let p = Partial::explore(&m, Mode::Terminal, whole()).unwrap();
+    assert_eq!(
+        (p.stats().states, p.missing()),
+        (20, Some(&Reason::Boundary))
+    );
+    m.init = vec![30, 0];
+    let p = Partial::explore(&m, Mode::Terminal, whole()).unwrap();
+    assert_eq!((p.states()[0], p.initial()), (0, &[0][..]));
+    m.init = vec![30];
+    let none = Partial::explore(&m, Mode::Terminal, whole());
+    assert_eq!(none.err(), Some(Reason::Boundary));
+    m.init = vec![];
+    let none = Partial::explore(&m, Mode::Terminal, whole());
+    assert!(matches!(none.err(), Some(Reason::Invalid(_))));
+}
+
+/// Never ends by itself.
+struct Endless;
+impl Model for Endless {
+    type State = u64;
+    type Action = ();
+    fn init_states(&self) -> Vec<u64> {
+        vec![0]
+    }
+    fn actions(&self, _: &u64, out: &mut Vec<()>) {
+        out.push(())
+    }
+    fn next_state(&self, s: &u64, _: ()) -> Option<u64> {
+        Some(s + 1)
+    }
+}
+fn a_deadline_keeps_what_was_found() {
+    let soon = Limits {
+        deadline: Some(Instant::now() + Duration::from_millis(50)),
+        ..Limits::none()
+    };
+    let p = Partial::explore(&Endless, Mode::Terminal, soon).unwrap();
+    assert_eq!(p.missing(), Some(&Reason::Timeout));
+    // The deadline has passed for checks as well.
+    assert_eq!(p.invariant(|s| *s < 10), cut(Reason::Timeout));
+    let p = p.with_limits(Limits::none());
+    assert!(matches!(p.invariant(|s| *s < 10), Verdict::Violated(_)));
+    assert_eq!(p.invariant(|_| true), cut(Reason::Timeout));
+}
+
+fn a_complete_part_is_a_graph() {
+    let m = model(&[0], &[(0, 'a', 1), (1, 'a', 0)]);
+    let p = Partial::explore(&m, Mode::Tlc, Limits::none()).unwrap();
+    // Even now it does not verify.
+    assert!(matches!(
+        p.invariant(|_| true),
+        Verdict::Inconclusive(Reason::Unsupported(_))
+    ));
+    let Ok(g) = p.complete() else { panic!() };
+    let same = Graph::explore(&m, Mode::Tlc, Limits::none()).unwrap();
+    assert_eq!((g.states(), g.stats()), (same.states(), same.stats()));
+    assert_eq!(g.invariant(|_| true), Verdict::Verified);
+}
+
+fn random_formula(r: &mut Random, depth: usize) -> P {
+    if depth == 0 || r.below(5) == 0 {
+        let n = r.below(4) as u8;
+        if r.below(2) == 0 {
+            return Formula::state("s", move |s: &u8| *s % 4 == n);
+        }
+        return Formula::step("a", move |_, a: Option<&(char, u8)>, _| match a {
+            Some(label) => label.0 as u8 % 3 == n % 3,
+            None => false,
+        });
+    }
+    let a = random_formula(r, depth - 1);
+    let b = random_formula(r, depth - 1);
+    match r.below(6) {
+        0 => !a, 1 => a.and(b), 2 => a.next(), 3 => a.until(b), 4 => a.release(b), _ => a.or(b),
+    }
+}
+
+fn findings_carry_over_to_the_whole_model() {
+    let mut r = Random(4);
+    let mut found = [0usize; 4];
+    let mut missed = 0;
+    for _ in 0..20000 {
+        let n = r.below(7) + 1;
+        let mut m = model(&[], &[]);
+        for _ in 0..r.below(16) {
+            let name = ['a', 'b', 'c'][r.below(3) as usize];
+            m.edges.push((r.below(n) as u8, name, r.below(n) as u8));
+        }
+        for _ in 0..1 + r.below(2) { m.init.push(r.below(n) as u8); }
+        let mode = if r.below(2) == 0 { Mode::Terminal } else { Mode::Tlc };
+        let mut inner = m.clone();
+        let whole = Graph::explore(&m, mode, Limits::none()).unwrap();
+        let k = 1 + r.below(7) as usize;
+        let limits = match r.below(4) {
+            0 => states(k),
+            1 => Limits { depth: Some(k / 2), ..Limits::none() },
+            2 => Limits { edges: Some(k), ..Limits::none() },
+            _ => { inner.below = k as u8; Limits::none() }
+        };
+        let Ok(part) = Partial::explore(&inner, mode, limits) else { continue; };
+        let mut ids = Vec::new();
+        let mut slots = Vec::new();
+        let mut closed = true;
+        for i in 0..part.states().len() {
+            let mut j = 0;
+            while whole.states()[j] != part.states()[i] { j += 1; }
+            ids.push(j);
+            let mut row = Vec::new();
+            for e in part.edges(i) {
+                let mut a = 0;
+                while whole.edges(j)[a].index != e.index { a += 1; }
+                let actual = &whole.edges(j)[a];
+                assert_eq!(e.action, actual.action);
+                assert_eq!(part.states()[e.to], whole.states()[actual.to]);
+                row.push(a);
+            }
+            assert_eq!(part.open(i), row.len() != whole.edges(j).len());
+            closed = closed && !part.open(i);
+            slots.push(row);
+        }
+        assert_eq!(part.missing().is_none(), closed && ids.len() == whole.states().len()
+            && part.initial().len() == whole.initial().len());
+        let p = random_formula(&mut r, 3);
+        let mut fs = Vec::new();
+        for _ in 0..r.below(3) {
+            let f = act(r.below(2) == 0, ['a', 'b', 'c'][r.below(3) as usize]);
+            let on = r.below(4) as u8;
+            fs.push(if r.below(10) < 3 { f.enabled(move |s| *s % 4 == on) } else { f });
+        }
+        let bad = r.below(8) as u8;
+        let gone = ['a', 'b', 'c'][r.below(3) as usize];
+        let answers = [
+            (part.check(&p, &fs), whole.check(&p, &fs)),
+            (part.invariant(|s| *s != bad), whole.invariant(|s| *s != bad)),
+            (part.step_invariant(|_, a, _| a.0 != gone), whole.step_invariant(|_, a, _| a.0 != gone)),
+            (part.deadlocks(|_| false), whole.deadlocks(|_| false)),
+        ];
+        for kind in 0..4 {
+            let (partial, truth) = &answers[kind];
+            match partial {
+                Verdict::Violated(t) => {
+                    assert!(matches!(truth, Verdict::Violated(_)) && part.replay(t));
+                    let mut full = t.clone();
+                    full.start = ids[t.start];
+                    for h in &mut full.prefix { *h = (ids[h.0], slots[h.0][h.1]); }
+                    for h in &mut full.cycle { *h = (ids[h.0], slots[h.0][h.1]); }
+                    assert!(whole.replay(&full));
+                    if kind == 0 {
+                        assert!(whole.fair(&full, &fs));
+                        assert_eq!(whole.holds(&full, &p), Some(false));
+                    }
+                    found[kind] += 1;
+                }
+                Verdict::Inconclusive(_) => {
+                    if matches!(truth, Verdict::Violated(_)) {
+                        assert!(part.missing().is_some());
+                        missed += 1;
+                    }
+                }
+                _ => panic!("partial graph claimed completeness"),
+            }
+        }
+    }
+    for n in found { assert!(n > 200); }
+    assert!(missed > 200);
+}
+
+pub fn run() {
+    finds_a_bug_before_the_limit();
+    an_open_state_is_no_deadlock_and_no_loop();
+    fairness_is_not_read_off_missing_steps();
+    open_states_may_lead_to_a_loop();
+    every_kind_of_cut();
+    a_deadline_keeps_what_was_found();
+    a_complete_part_is_a_graph();
+    findings_carry_over_to_the_whole_model();
+}

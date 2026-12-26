@@ -12,6 +12,7 @@ mod fair;
 mod inclusion;
 mod ltl;
 mod parallel;
+mod partial;
 mod product;
 mod ranking;
 mod refinement;
@@ -37,6 +38,7 @@ pub use disk::{DiskGraph, DiskState};
 pub use fair::Fairness;
 pub use inclusion::{Inclusion, TraceLanguage};
 pub use ltl::Formula;
+pub use partial::Partial;
 pub use product::Assuming;
 pub use rows::Rows;
 pub use symmetry::Symmetry;
@@ -152,6 +154,14 @@ pub struct Graph<'a, M: Model> {
 }
 
 impl<'a, M: Model> Graph<'a, M> {
+    fn empty(model: &'a M, mode: Mode, limits: Limits) -> Self {
+        Graph {
+            model, mode, limits, states: Vec::new(), roots: Vec::new(),
+            out: Vec::new(), parent: Vec::new(),
+            stats: Stats { states: 0, edges: 0, depth: 0, logical_bytes: 0 },
+        }
+    }
+
     pub fn states(&self) -> &[M::State] {
         self.states.as_slice()
     }
@@ -183,13 +193,16 @@ impl<'a, M: Model> Graph<'a, M> {
     }
 
     fn charge(&mut self, n: usize) -> Result<(), Reason> {
-        self.stats.logical_bytes = match self.stats.logical_bytes.checked_add(n) {
+        let total = match self.stats.logical_bytes.checked_add(n) {
             Some(b) => b,
             None => return Err(Reason::Memory),
         };
         match self.limits.bytes {
-            Some(b) if self.stats.logical_bytes > b => Err(Reason::Memory),
-            _ => Ok(()),
+            Some(b) if total > b => Err(Reason::Memory),
+            _ => {
+                self.stats.logical_bytes = total;
+                Ok(())
+            }
         }
     }
 
@@ -246,16 +259,7 @@ where
         batch: usize,
         expand: impl Fn(&[M::State], &Limits) -> Result<Vec<Row<M>>, Reason>,
     ) -> Result<Self, Reason> {
-        let mut g = Graph {
-            model,
-            mode,
-            limits,
-            states: Vec::new(),
-            roots: Vec::new(),
-            out: Vec::new(),
-            parent: Vec::new(),
-            stats: Stats { states: 0, edges: 0, depth: 0, logical_bytes: 0 },
-        };
+        let mut g = Graph::empty(model, mode, limits);
         let mut ids: HashMap<M::State, usize> = HashMap::new();
         g.limits.poll()?;
         for s in model.init_states() {
