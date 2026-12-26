@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+//! Stateright-TL examples/scale.rs. Check the same binary tree and leaf
+//! self-loops with dense regeneration, a RAM graph or a persistent graph.
+
+use stateright::Model;
+use stateright::temporal::{DiskGraph, Fairness, Formula, Graph, Limits, Mode, Verdict, dense_eventually};
+use std::time::Instant;
+
+struct Tree(usize);
+
+impl Model for Tree {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> { vec![0] }
+
+    fn actions(&self, s: &usize, out: &mut Vec<usize>) {
+        for child in [2 * *s + 1, 2 * *s + 2] {
+            out.push(if child < self.0 { child } else { *s });
+        }
+    }
+
+    fn next_state(&self, _: &usize, a: usize) -> Option<usize> { Some(a) }
+}
+
+fn number(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(n) if n > 0 && n < usize::MAX / 2 => Ok(n),
+        _ => Err(format!("invalid positive integer: {text}")),
+    }
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = || "Usage: scale N dense | scale N ram BUILD_THREADS [QUERY_THREADS [ltl]] | scale N FILE [ltl]".to_string();
+    if args.len() < 3 {
+        return Err(usage());
+    }
+    let n = number(&args[1])?;
+    let model = Tree(n);
+    let p = |s: &usize| 2 * *s + 2 >= n;
+    let goal = Formula::state("leaf", move |s: &usize| 2 * *s + 2 >= n).always().eventually();
+    let service = [Fairness::strong("descend", |s: &usize, _: &usize, t: &usize| s != t)];
+    let start = Instant::now();
+    let (stats, v) = match args[2].as_str() {
+        "dense" => {
+            if args.len() != 3 { return Err(usage()); }
+            dense_eventually(&model, n, Mode::Terminal, &Limits::none(), |s| p(&s)).map_err(|r| format!("{r:?}"))?
+        }
+        "ram" => {
+            if args.len() < 4 || args.len() > 6 || (args.len() == 6 && args[5] != "ltl") {
+                return Err(usage());
+            }
+            let graph = Graph::parallel(&model, Mode::Terminal, Limits::none(), number(&args[3])?)
+                .map_err(|r| format!("{r:?}"))?;
+            let verdict = match args.get(4) {
+                Some(w) if args.len() == 6 => graph.check_parallel(&goal, &service, number(w)?),
+                Some(w) => graph.parallel_eventually(number(w)?, p),
+                None => graph.eventually(p),
+            };
+            (graph.stats(), verdict)
+        }
+        path => {
+            if args.len() > 4 || (args.len() == 4 && args[3] != "ltl") { return Err(usage()); }
+            let graph = DiskGraph::explore(&model, Mode::Terminal, Limits::none(), path, &format!("tree-v1-{n}"), 4096)
+                .map_err(|r| format!("{r:?}"))?;
+            let verdict = if args.len() == 4 { graph.check(&goal, &service) } else { graph.eventually(p) };
+            (graph.stats(), verdict)
+        }
+    };
+    if (stats.states, stats.edges) != (n, 2 * n) || v != Verdict::Verified {
+        return Err(format!("unexpected scale result {stats:?} {v:?}"));
+    }
+    println!(r#"{{"verdict":"Verified","states":{n},"edges":{},"ms":{}}}"#, 2 * n, start.elapsed().as_millis());
+    Ok(())
+}

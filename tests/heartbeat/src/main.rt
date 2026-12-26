@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+//! Stateright-TL examples/heartbeat.rs
+
+fn election_after_reconnection() {
+    heartbeat_model::experiment();
+}
+
+fn main() {
+    election_after_reconnection();
+}
