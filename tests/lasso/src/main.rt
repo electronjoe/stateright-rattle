@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+//! Stateright-TL temporal/lasso unit and integration tests. See tests/lasso/run.py.
+mod faults;
+mod real;
+
+use stateright::temporal::*;
+use stateright::temporal::lasso::combine;
+
+fn only_matching_conclusions_conclude() {
+    let trace = |k| Trace { start: 0, prefix: vec![], cycle: vec![(0, k)] };
+    use Verdict::*;
+    let all = [
+        Verified, Violated(trace(0)), Inconclusive(Reason::NoFairBehavior),
+        Inconclusive(Reason::Timeout), Inconclusive(Reason::Internal("x".into())),
+        Unreachable, Witness(trace(0)),
+    ];
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            let b = if matches!(b, Violated(_)) { Violated(trace(1)) } else { b.clone() };
+            let (v, consensus) = combine(a, &b);
+            if i == j && i < 3 {
+                assert_eq!((&v, consensus), (a, Consensus::Agree));
+            } else {
+                assert!(matches!(&v, Inconclusive(r) if *r != Reason::NoFairBehavior));
+                let expected = if i < 3 && j < 3 { Consensus::Disagree } else { Consensus::Incomplete };
+                assert_eq!(consensus, expected, "{a:?} {b:?}");
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        None => {
+            only_matching_conclusions_conclude();
+            faults::local();
+        }
+        Some("--real") => {
+            real::run();
+            faults::no_rust_search_runs_for_lasso();
+        }
+        Some("--abandon") => real::abandon(),
+        Some("--record") => faults::record(),
+        Some("--mock") => faults::run(&args.next().unwrap()),
+        _ => panic!("expected --real, --abandon, --record or --mock SCENARIO"),
+    }
+}

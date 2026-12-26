@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+//! Stateright-TL's tests/lasso_faults.rs and temporal/lasso unit tests.
+//! run.py supplies one process per scenario, so the launcher only runs the selected file.
+use stateright::{Model, temporal::*};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
+
+/// 0 → 1 → 0 with an exit 0 → 2 and a silent step everywhere.
+struct Flip;
+impl Model for Flip {
+    type State = u8;
+    type Action = u8;
+    fn init_states(&self) -> Vec<u8> { vec![0] }
+    fn actions(&self, s: &u8, out: &mut Vec<u8>) {
+        out.extend([&[1, 2][..], &[0], &[]][*s as usize]);
+    }
+    fn next_state(&self, _: &u8, a: u8) -> Option<u8> { Some(a) }
+}
+type F = Formula<u8, u8>;
+fn goal() -> F { F::state("goal", |s| *s == 2).eventually() }
+fn clock() -> [Fairness<u8, u8>; 1] { [Fairness::weak("clock", |_, _, _| true)] }
+fn explore(limits: Limits) -> Graph<'static, Flip> {
+    Graph::explore(&Flip, Mode::Tlc, limits).unwrap()
+}
+
+fn inconclusive(r: &BackendReport) -> LassoFailure {
+    assert!(matches!(r.verdict, Verdict::Inconclusive(_)), "{r}");
+    let engine = r.lasso.as_ref().unwrap();
+    assert!(matches!(engine.verdict, Verdict::Inconclusive(_)));
+    engine.failure.clone().expect("a reason")
+}
+
+fn options() -> LassoOptions { LassoOptions::default().timeout(Duration::from_secs(10)) }
+
+pub fn local() {
+    assert_eq!(Backend::default(), Backend::Rattle);
+    for (s, b) in [("rattle", Backend::Rattle), ("lasso", Backend::Lasso), ("both", Backend::Both)] {
+        assert_eq!(s.parse::<Backend>(), Ok(b));
+        assert_eq!(b.to_string(), s);
+    }
+    assert_eq!("rust".parse::<Backend>(), Ok(Backend::Rattle));
+    assert!("invalid".parse::<Backend>().is_err());
+    let g = explore(Limits::none());
+    let absent = options().executable("/nonexistent/worker");
+    let r = g.assuming(&[]).with_backend(Backend::Rattle, absent.clone()).replaying().check(&goal());
+    assert!(r.trace().is_some() && r.lasso.is_none() && r.consensus.is_none());
+    assert!(r.rattle.unwrap().replayed);
+    let r = g.assuming(&[]).with_backend(Backend::Both, absent).check(&goal());
+    assert!(matches!(inconclusive(&r), LassoFailure::Missing(_)));
+    assert_eq!(r.consensus, Some(Consensus::Incomplete));
+    for limits in [
+        Limits { product_edges: Some(1000), ..Limits::none() },
+        Limits { product_nodes: Some(1000), ..Limits::none() },
+        Limits { bytes: Some(1 << 20), ..Limits::none() },
+    ] {
+        let r = explore(limits).check_with_backend(&goal(), &[], Backend::Both);
+        assert_eq!(r.consensus, Some(Consensus::Incomplete));
+        assert!(matches!(inconclusive(&r), LassoFailure::Unsupported(_)));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let g = explore(Limits { cancel: Some(cancel.clone()), ..Limits::none() });
+    cancel.store(true, Ordering::Relaxed);
+    let r = g.check_with_backend(&goal(), &[], Backend::Lasso);
+    assert_eq!(r.verdict, Verdict::Inconclusive(Reason::Cancelled));
+}
+
+pub fn run(scenario: &str) {
+    match scenario {
+        "protocol" | "stale" | "other-lasso" | "mute" | "crash-early" | "chatty"
+        | "immediate" | "other-graph" | "noisy" | "bad-utf8" => handshake(scenario),
+        "missing" | "not-a-program" | "honest" => discovery(scenario),
+        "violates" | "verifies" | "prefix" => table(scenario),
+        "feasible" | "infeasible" | "unfair-run" => feasibility(scenario),
+        "hang" | "deaf" | "silent" => interruption(scenario),
+        "once" | "one-shot" | "chatter" | "twice" => recovery(scenario),
+        "record-ok" | "record-false" | "record-satisfying" | "record-blocked" => records(scenario),
+        "shared" => shared_subformulas_are_sent_once_and_bounded(),
+        "columns" => old_columns_are_dropped(),
+        _ => faults(scenario),
+    }
+}
+
+fn faults(scenario: &str) {
+    use LassoFailure::*;
+    let g = explore(Limits::none());
+    for p in [goal(), F::constant(true)] {
+        for backend in [Backend::Lasso, Backend::Both] {
+            let assumptions = clock();
+            let fs = if scenario == "unfair" { &assumptions[..] } else { &[] };
+            let r = g.assuming(fs).with_backend(backend, options()).check(&p);
+            let f = inconclusive(&r);
+            let expected = match scenario {
+                "exit" | "truncated" | "truncated-header" | "long-claim" => matches!(f, Exited(_)),
+                "crash" => matches!(&f, Exited(s) if s.contains("out of memory")),
+                "error" => matches!(&f, Rejected(s) if s == "no thanks"),
+                "no-cycle" | "bad-state" | "bad-slot" | "bad-start" | "bad-link" | "open-cycle" =>
+                    matches!(f, InvalidTrace(_)),
+                "satisfying" => matches!(&f, InvalidTrace(s) if s.contains("satisfies")),
+                "unfair" => matches!(&f, InvalidTrace(s) if s.contains("fairness")),
+                _ => matches!(f, Protocol(_)),
+            };
+            assert!(expected, "{scenario} gave {f:?}");
+            if backend == Backend::Both {
+                assert_eq!(r.consensus, Some(Consensus::Incomplete));
+                assert!(matches!(r.rattle.unwrap().verdict, Verdict::Verified | Verdict::Violated(_)));
+            }
+        }
+    }
+}
+
+fn handshake(scenario: &str) {
+    use LassoFailure::*;
+    let g = explore(Limits::none());
+    let r = g.assuming(&[]).with_backend(Backend::Lasso, options()).check(&F::constant(true));
+    if scenario == "noisy" {
+        assert!(r.is_verified(), "{r}");
+        return;
+    }
+    let f = inconclusive(&r);
+    let expected = match scenario {
+        "protocol" | "stale" | "other-lasso" => matches!(&f, Incompatible(s) if s.contains("setup.sh")),
+        "crash-early" => matches!(&f, Exited(s) if s.contains("127") && s.contains("libmock.so")),
+        "mute" => matches!(f, Exited(_)),
+        _ => matches!(f, Protocol(_)),
+    };
+    assert!(expected, "{scenario} gave {f:?}");
+}
+
+fn discovery(scenario: &str) {
+    use LassoFailure::*;
+    let g = explore(Limits::none());
+    let run = |opts| g.assuming(&[]).with_backend(Backend::Lasso, opts).check(&F::constant(true));
+    let r = run(options());
+    match scenario {
+        "honest" => {
+            assert!(r.is_verified(), "{r}");
+            let path = std::env::var("STATERIGHT_LASSO").unwrap();
+            assert!(run(options().executable(path)).is_verified());
+            for path in ["sh", "does not exist"] {
+                let f = inconclusive(&run(options().executable(path)));
+                assert!(matches!(&f, Missing(s) if s.contains(path) && s.contains("not a file")));
+            }
+        }
+        "not-a-program" => assert!(matches!(inconclusive(&r), Start(_))),
+        _ => {
+            let expected = std::env::var("EXPECTED_PATH").unwrap();
+            let f = inconclusive(&r);
+            assert!(matches!(&f, Missing(s) if s.contains(&expected) && s.contains("setup.sh")), "{f}");
+        }
+    }
+}
+
+fn table(scenario: &str) {
+    let g = explore(Limits::none());
+    let mut session = g.assuming(&[]).with_backend(Backend::Both, options());
+    if scenario == "verifies" {
+        let r = session.check(&F::constant(true));
+        assert!(r.is_verified() && r.consensus == Some(Consensus::Agree));
+        let r = session.check(&goal());
+        assert_eq!(r.consensus, Some(Consensus::Disagree));
+        assert!(matches!(&r.verdict, Verdict::Inconclusive(Reason::Internal(s)) if s.contains("disagree")));
+        assert_eq!(r.lasso.unwrap().verdict, Verdict::Verified);
+        assert!(matches!(r.rattle.unwrap().verdict, Verdict::Violated(_)));
+    } else {
+        let r = session.check(&goal());
+        assert!(g.replay(r.trace().unwrap()) && r.consensus == Some(Consensus::Agree));
+        let r = session.check_with(&goal(), Backend::Lasso);
+        let t = r.trace().unwrap();
+        if scenario == "prefix" {
+            assert_eq!(t.prefix, [(0, 0)]);
+            assert_eq!(t.cycle, [(1, 0), (0, 0)]);
+        } else {
+            assert_eq!(t.cycle, [(0, 0), (1, 0)]);
+        }
+    }
+}
+
+fn feasibility(scenario: &str) {
+    let g = explore(Limits::none());
+    let fs = clock();
+    let check = |b| g.assuming(&fs).with_backend(b, options()).check(&F::constant(true));
+    match scenario {
+        "feasible" => {
+            let r = check(Backend::Both);
+            assert!(r.is_verified());
+            assert!(g.fair(&r.lasso.unwrap().fair_run.unwrap(), &fs));
+        }
+        "infeasible" => {
+            assert_eq!(check(Backend::Lasso).verdict, Verdict::Inconclusive(Reason::NoFairBehavior));
+            let r = check(Backend::Both);
+            assert_eq!(r.consensus, Some(Consensus::Disagree));
+            assert!(matches!(r.verdict, Verdict::Inconclusive(Reason::Internal(_))));
+        }
+        _ => assert!(matches!(inconclusive(&check(Backend::Lasso)), LassoFailure::InvalidTrace(_))),
+    }
+}
+
+fn interruption(scenario: &str) {
+    let g = explore(Limits::none());
+    let start = Instant::now();
+    let quick = options().timeout(Duration::from_millis(200));
+    let r = g.assuming(&[]).with_backend(Backend::Lasso, quick).check(&goal());
+    assert_eq!(r.verdict, Verdict::Inconclusive(Reason::Timeout));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    if scenario != "hang" { return; }
+    let g = explore(Limits {
+        deadline: Some(Instant::now() + Duration::from_millis(300)), ..Limits::none()
+    });
+    let r = g.check_with_backend(&goal(), &[], Backend::Lasso);
+    assert_eq!(r.verdict, Verdict::Inconclusive(Reason::Timeout));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let g = explore(Limits { cancel: Some(cancel.clone()), ..Limits::none() });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let r = g.check_with_backend(&goal(), &[], Backend::Lasso);
+        assert_eq!(r.verdict, Verdict::Inconclusive(Reason::Cancelled));
+    });
+}
+
+fn recovery(scenario: &str) {
+    let g = explore(Limits::none());
+    let yes = F::constant(true);
+    let mut s = g.assuming(&[]).with_backend(Backend::Lasso, options());
+    match scenario {
+        "once" => {
+            assert!(s.check(&yes).is_verified());
+            assert!(matches!(inconclusive(&s.check(&yes)), LassoFailure::Exited(_)));
+            let r = s.check(&yes);
+            assert!(r.is_verified() && !r.lasso.unwrap().times.startup.is_zero());
+        }
+        "one-shot" => {
+            for _ in 0..3 {
+                assert!(s.check(&yes).is_verified());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            assert!(s.warm_up().is_ok());
+        }
+        _ => {
+            assert!(s.check(&yes).is_verified());
+            let f = inconclusive(&s.check(&goal()));
+            assert!(matches!(f, LassoFailure::Protocol(_)), "{f}");
+        }
+    }
+}
+
+fn records(scenario: &str) {
+    let g = explore(Limits::none());
+    let dir = std::env::var("RECORDS").unwrap();
+    let fs = clock();
+    let mut session = g.assuming(&fs).with_backend(Backend::Both, options().bundles(dir));
+    let yes = scenario == "record-ok";
+    let r = session.check(&if yes { F::constant(true) } else { goal() });
+    if yes {
+        assert!(r.is_verified() && r.bundle.is_none());
+    } else if scenario == "record-blocked" {
+        assert!(r.bundle.is_none() && r.bundle_error.is_some());
+        assert_eq!(r.consensus, Some(Consensus::Disagree));
+    } else {
+        assert!(r.bundle.is_some() && r.bundle_error.is_none(), "{r:?}");
+    }
+}
+
+pub fn record() {
+    let g = explore(Limits::none());
+    let r = g.check_with_backend(&goal(), &clock(), Backend::Lasso);
+    assert!(r.trace().is_some());
+    println!("{}", r.to_json().render());
+}
+
+fn shared_subformulas_are_sent_once_and_bounded() {
+    let g = explore(Limits::none());
+    let mut s = g.assuming(&[]).with_backend(Backend::Lasso, options());
+    let p = F::state("p", |s| *s == 0);
+    // The test worker checks the exact tables for these four accepted formulas.
+    let q = F::state("p", |s| *s != 0);
+    assert!(s.check(&p.clone().or(!p.clone())).is_verified());
+    assert!(s.check(&p.clone().and(q)).is_verified());
+    let double = |n| (0..n).fold(p.clone(), |f, _| f.clone().until(f));
+    assert!(s.check(&double(10)).is_verified());
+    let r = s.check(&double(60));
+    assert!(matches!(inconclusive(&r), LassoFailure::Unsupported(m) if m.contains("16384")));
+    let deep = |n| (0..n).fold(p.clone(), |f, _| f.next());
+    assert!(s.check(&deep(256)).is_verified());
+    let low = deep(200);
+    let both = low.clone().and((0..100).fold(low, |f, _| f.next()));
+    for f in [deep(257), both] {
+        assert!(matches!(inconclusive(&s.check(&f)), LassoFailure::Unsupported(m) if m.contains("depth")));
+    }
+}
+
+fn old_columns_are_dropped() {
+    let g = explore(Limits::none());
+    let fs = clock();
+    let mut session = g.assuming(&fs).with_backend(Backend::Lasso, options());
+    // run.py checks both bit values, indices, total columns and KEEP count on the wire.
+    for i in 0..5000 {
+        let f = F::state("p", move |s| (*s == 0) == (i % 2 == 0));
+        assert!(session.check(&f).is_verified(), "{i}");
+    }
+}
+
+pub fn no_rust_search_runs_for_lasso() {
+    // Count evaluations of a state predicate over the complete graph. Both must pay for
+    // native evaluation, while the stand-alone worker evaluates it just once per state.
+    let g = explore(Limits::none());
+    let calls = Rc::new(Cell::new(0usize));
+    let counter = calls.clone();
+    let p = F::state("all", move |_| {
+        counter.set(counter.get() + 1);
+        true
+    }).always();
+    let fs = clock();
+    let mut session = g.assuming(&fs).with_backend(Backend::Lasso, options());
+    for _ in 0..2 {
+        let r = session.check(&p);
+        assert!(r.is_verified() && r.rattle.is_none() && r.lasso.unwrap().fair_run.is_some());
+        assert_eq!(calls.get(), g.states().len());
+    }
+    assert!(session.check_with(&p, Backend::Both).is_verified());
+    assert!(calls.get() > g.states().len());
+    let never = [Fairness::weak("never", |_: &u8, _: &u8, _: &u8| false).enabled(|_| true)];
+    assert_eq!(g.check_with_backend(&p, &never, Backend::Lasso).verdict,
+               Verdict::Inconclusive(Reason::NoFairBehavior));
+    let r = g.check_with_backend(&goal(), &fs, Backend::Lasso);
+    assert!(r.trace().is_some() && r.rattle.is_none());
+}
