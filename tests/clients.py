@@ -44,7 +44,7 @@ def suites(args):
     return {
         "conformance": [py, "-c", CONFORMANCE],
         "labs": [py, "-c", LABS % (args.graphs, min(args.jobs, 2))],
-        "oracle": [py, "tests/oracle.py", "--count", str(args.oracle)],
+        "oracle": [py, "tests/oracle.py", "--count", str(args.oracle), "--jobs", str(args.jobs)],
         "ctlstar": [py, "tests/ctlstar.py"],
         "faults": [py, "tests/faults.py"],
         "histories": [py, "tests/test_histories.py"],
