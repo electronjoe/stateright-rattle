@@ -255,9 +255,13 @@ where
         }
         model.actions(&state, &mut actions);
         let mut state = state;
-        let mut index = 0;
         let mut generated = 0;
-        for action in actions.drain(..) {
+        for (index, action) in actions.drain(..).enumerate() {
+            // A queued parent is within the boundary and already visited.
+            if model.is_self_loop(&state, &action) {
+                generated += 1;
+                continue;
+            }
             let mut link = None;
             let next = model.next_state_if(&mut state, action, |candidate| {
                 if !model.within_boundary(candidate) {
@@ -280,7 +284,6 @@ where
                 (None, None) => (),
                 _ => panic!("Model::next_state_if returned a result inconsistent with keep"),
             }
-            index += 1;
         }
         if single {
             count = count.wrapping_add(generated);

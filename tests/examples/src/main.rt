@@ -71,6 +71,7 @@ fn two_phase_successors(
     let mut scratch = source.clone();
     for action in actions {
         let expected = model.next_state(source, action).unwrap();
+        assert_eq!(model.is_self_loop(source, &action), source == &expected);
         for keep in [false, true] {
             let mut called = false;
             let result = model.next_state_if(&mut scratch, action, |candidate| {

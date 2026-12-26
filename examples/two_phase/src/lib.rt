@@ -146,6 +146,15 @@ impl Model for TwoPhaseSys {
         Some(state)
     }
 
+    fn is_self_loop(&self, state: &TwoPhaseState, action: &Action) -> bool {
+        match *action {
+            Action::TmRcvPrepared(i) => state.tm_prepared[i],
+            Action::RmRcvCommitMsg(i) => state.rm_state[i] == RmState::Committed,
+            Action::RmRcvAbortMsg(i) => state.rm_state[i] == RmState::Aborted,
+            _ => false,
+        }
+    }
+
     fn next_state_if(
         &self,
         state: &mut TwoPhaseState,
