@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+//! Stateright-TL examples/leader.rs
+
+fn only_fair_branching_time_separates_the_designs() {
+    leader_model::experiment();
+}
+
+fn main() {
+    only_fair_branching_time_separates_the_designs();
+}

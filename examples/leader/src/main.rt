@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+fn main() {
+    leader_model::experiment();
+}
