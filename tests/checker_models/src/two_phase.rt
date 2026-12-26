@@ -78,6 +78,8 @@ impl Model for TwoPhaseSys {
         if undecided {
             actions.push(Action::TmAbort);
         }
+        let commit = state.msgs.contains(&Message::Commit);
+        let abort = state.msgs.contains(&Message::Abort);
         for rm in 0..self.0 {
             if undecided && state.msgs.contains(&Message::Prepared(rm)) {
                 actions.push(Action::TmRcvPrepared(rm));
@@ -86,10 +88,10 @@ impl Model for TwoPhaseSys {
                 actions.push(Action::RmPrepare(rm));
                 actions.push(Action::RmChooseToAbort(rm));
             }
-            if state.msgs.contains(&Message::Commit) {
+            if commit {
                 actions.push(Action::RmRcvCommitMsg(rm));
             }
-            if state.msgs.contains(&Message::Abort) {
+            if abort {
                 actions.push(Action::RmRcvAbortMsg(rm));
             }
         }
@@ -116,6 +118,15 @@ impl Model for TwoPhaseSys {
             Action::RmRcvAbortMsg(rm) => state.rm_state[rm] = RmState::Aborted,
         }
         Some(state)
+    }
+
+    fn is_self_loop(&self, state: &TwoPhaseState, action: &Action) -> bool {
+        match *action {
+            Action::TmRcvPrepared(i) => state.tm_prepared[i],
+            Action::RmRcvCommitMsg(i) => state.rm_state[i] == RmState::Committed,
+            Action::RmRcvAbortMsg(i) => state.rm_state[i] == RmState::Aborted,
+            _ => false,
+        }
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
