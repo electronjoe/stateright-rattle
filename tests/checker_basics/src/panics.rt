@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+//! Child-process equivalents of Stateright-TL's worker and callback panic tests.
+//! Rattle aborts on panic. The harness checks the failing process and its original
+//! message. Rust's typed payload recovery and destructor unwinding have no equivalent.
+
+use crate::verdicts::Chain;
+use sr_checker::{Check, Path, ProgressReporter, ProgressWaker, Report, Specification, UniformChooser};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use stateright::{Model, Property};
+
+pub fn run(name: &str) {
+    match name {
+        "bfs" => { let _ = Panicker.checker().threads(2).spawn_bfs().join(); }
+        "dfs" => { let _ = Panicker.checker().threads(2).spawn_dfs().join(); }
+        "liveness" => liveness_panic_stops_parallel_search(),
+        "reporter" => reporter_panic_stops_workers(),
+        "unknown-verdict" => assert_properties_panics_on_unknown_verdicts_during_progress(),
+        "unknown-name" => assert_no_discovery_rejects_unknown_property_names(),
+        "busy-sibling" => concurrent_failure(false),
+        "simultaneous" => concurrent_failure(true),
+        "cleanup" => caller_panic_while_worker_is_active(),
+        "startup" => startup_failure_after_starting_threads(),
+        _ => panic!("unexpected test argument"),
+    }
+}
+
+/// Stateright-TL's test_util::panicker.
+struct Panicker;
+
+impl Model for Panicker {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, _: &usize, actions: &mut Vec<usize>) {
+        actions.push(1);
+    }
+
+    fn next_state(&self, s: &usize, action: usize) -> Option<usize> {
+        if *s == 5 {
+            panic!("reached panic state");
+        }
+        Some(*s + action)
+    }
+}
+
+fn liveness_panic_stops_parallel_search() {
+    let spec = Specification::new(&[Property::eventually("finish", |_, _| panic!("liveness failed 17"))]);
+    let _ = Chain(usize::MAX).checker().threads(4).with_specification(&spec).unwrap()
+        .timeout(Duration::from_secs(5)).spawn_bfs().join();
+}
+
+fn reporter_panic_stops_workers() {
+    let ready = Arc::new(Barrier::new(2));
+    let worker = Arc::clone(&ready);
+    let _ = Chain(usize::MAX).checker().threads(4).visitor(move |path: Path<usize, ()>| {
+        if *path.last_state() == 0 {
+            worker.wait();
+        }
+    }).spawn_bfs().check_with_reporter(&mut |_: &Report<'_, Chain>| {
+        ready.wait();
+        panic!("reporter failed 29")
+    });
+}
+
+fn assert_properties_panics_on_unknown_verdicts_during_progress() {
+    let spec = Specification::new(&[Property::always("safe", |_, _| true)]);
+    let _ = Chain(usize::MAX).checker().with_specification(&spec).unwrap()
+        .timeout(Duration::from_secs(5)).spawn_dfs().check_with_reporter(&mut |r: &Report<'_, Chain>| {
+            r.assert_properties();
+            ControlFlow::Break(())
+        });
+}
+
+fn assert_no_discovery_rejects_unknown_property_names() {
+    let spec = Specification::new(&[Property::always("safe", |_, _| true)]);
+    let done = Chain(1).checker().with_specification(&spec).unwrap().spawn_bfs().join();
+    done.snapshot().assert_no_discovery("saef");
+}
+
+fn concurrent_failure(simultaneous: bool) {
+    let ready = Arc::new(Barrier::new(2));
+    let ids = Arc::new(AtomicUsize::new(0));
+    let _ = Chain(usize::MAX).checker().threads(2).visitor(move |path: Path<usize, ()>| {
+        if *path.last_state() == 0 {
+            let id = ids.fetch_add(1, Ordering::SeqCst);
+            ready.wait();
+            if simultaneous {
+                panic!("worker failed {}", id);
+            } else if id == 1 {
+                panic!("worker failed 42");
+            }
+        }
+    }).timeout(Duration::from_secs(5)).spawn_simulation(42, UniformChooser).join();
+}
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("secondary payload");
+    }
+}
+
+fn caller_panic_while_worker_is_active() {
+    let ready = Arc::new(Barrier::new(2));
+    let worker = Arc::clone(&ready);
+    let secondary = PanicOnDrop;
+    let _ = Chain(usize::MAX).checker().visitor(move |path: Path<usize, ()>| {
+        let _guard = &secondary;
+        if *path.last_state() == 0 {
+            worker.wait();
+        }
+    }).spawn_bfs().check_with_reporter(&mut |_: &Report<'_, Chain>| {
+        ready.wait();
+        panic!("caller failed")
+    });
+}
+
+struct FailOnStart(Arc<Barrier>);
+
+impl ProgressReporter<Chain> for FailOnStart {
+    fn set_waker(&mut self, _: ProgressWaker) {
+        self.0.wait();
+        panic!("startup failed");
+    }
+
+    fn progress(&mut self, _: &Report<'_, Chain>) -> ControlFlow<()> {
+        panic!("unexpected progress")
+    }
+}
+
+fn startup_failure_after_starting_threads() {
+    let ready = Arc::new(Barrier::new(2));
+    let worker = Arc::clone(&ready);
+    let _ = Chain(usize::MAX).checker().visitor(move |path: Path<usize, ()>| {
+        if *path.last_state() == 0 {
+            worker.wait();
+        }
+    }).spawn_bfs().check_with_reporter(&mut FailOnStart(ready));
+}

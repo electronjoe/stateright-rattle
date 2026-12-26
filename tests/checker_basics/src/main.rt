@@ -4,6 +4,7 @@
 
 mod boundary;
 mod counts;
+mod panics;
 mod progress;
 mod specification;
 mod symmetry;
@@ -16,6 +17,9 @@ use std::time::Duration;
 use stateright::Property;
 
 fn main() {
+    if let Some(name) = std::env::args().nth(1) {
+        return panics::run(&name);
+    }
     path_from_indices();
     exhaustive();
     bfs_order();

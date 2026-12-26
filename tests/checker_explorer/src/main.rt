@@ -11,6 +11,9 @@ use sr_json::Value;
 use stateright::{Model, Property};
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("startup") {
+        return http::a_panic_during_check_startup_propagates_to_the_caller();
+    }
     clock();
     local_verdicts();
     detour();

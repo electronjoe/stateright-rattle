@@ -7,6 +7,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use stateright::Model;
@@ -17,13 +18,14 @@ const MAX_HEADERS: usize = 65536;
 pub struct Server {
     listener: TcpListener,
     stopped: AtomicBool,
+    error: Mutex<Option<io::Error>>,
 }
 
 impl Server {
     pub fn bind(address: impl ToSocketAddrs) -> io::Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        Ok(Server { listener, stopped: AtomicBool::new(false) })
+        Ok(Server { listener, stopped: AtomicBool::new(false), error: Mutex::new(None) })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -35,6 +37,16 @@ impl Server {
         self.stopped.store(true, Ordering::Release);
     }
 
+    /// Propagates a fatal error from a controlling task through the serving call.
+    /// As with listener failures, this also requests cancellation of any attached check.
+    pub fn shutdown_with_error(&self, error: io::Error) {
+        let mut first = self.error.lock().unwrap();
+        if first.is_none() {
+            *first = Some(error);
+        }
+        self.shutdown();
+    }
+
     pub fn serve_with_check<M>(&self, start: impl FnOnce() -> Checker<M>) -> io::Result<()>
     where
         M: Model + Any,
@@ -42,9 +54,21 @@ impl Server {
         M::Action: Clone + Debug,
     {
         let checker = start();
-        let result = self.serve(&View::checking(&checker));
-        checker.cancel();
+        let result = self.serve_check(&checker);
         let _ = checker.join();
+        result
+    }
+
+    /// Attach a running checker. Shutdown or a listener error requests cancellation.
+    /// The caller can then join the workers and inspect the final report.
+    pub fn serve_check<M>(&self, checker: &Checker<M>) -> io::Result<()>
+    where
+        M: Model + Any,
+        M::State: Clone + Debug,
+        M::Action: Clone + Debug,
+    {
+        let result = self.serve(&View::checking(checker));
+        checker.cancel();
         result
     }
 
@@ -80,7 +104,10 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        match self.error.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 

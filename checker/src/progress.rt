@@ -154,11 +154,11 @@ impl<'a, M: Model> Report<'a, M> {
     }
 
     pub fn assert_properties(&self) {
-        self.verify_properties().unwrap();
+        self.verify_properties().unwrap_or_else(|why| panic!("{}", why));
     }
 
     pub fn assert_no_discovery(&self, name: &str) {
-        self.verify_no_discovery(name).unwrap();
+        self.verify_no_discovery(name).unwrap_or_else(|why| panic!("{}", why));
     }
 }
 
@@ -259,6 +259,6 @@ where
     }
 
     pub fn assert_discovery(&self, name: &str, actions: &[M::Action]) {
-        self.verify_discovery(name, actions).unwrap();
+        self.verify_discovery(name, actions).unwrap_or_else(|why| panic!("{}", why));
     }
 }

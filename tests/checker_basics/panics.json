@@ -1,0 +1,12 @@
+{
+  "bfs": "reached panic state",
+  "dfs": "reached panic state",
+  "liveness": "liveness failed 17",
+  "reporter": "reporter failed 29",
+  "unknown-verdict": "Unknown verdict for \"safe\" (Running)",
+  "unknown-name": "Unknown property \"saef\"",
+  "busy-sibling": "worker failed 42",
+  "simultaneous": "worker failed",
+  "cleanup": "caller failed",
+  "startup": "startup failed"
+}
