@@ -9,6 +9,7 @@ use stateright::{Fairness, Model, Property};
 
 fn main() {
     ignored_action();
+    visitor_and_discovery_replay_after_two_ignored_actions();
     loops();
     loop_after_a_trigger();
     symmetric_cycles();
@@ -211,4 +212,34 @@ fn without_a_start() {
     assert_eq!(done.state_count(), 0);
     let net = checker_models::Net(vec![1], vec![], Some(1));
     assert_eq!(net.checker().spawn_simulation(0, UniformChooser).join().state_count(), 0);
+}
+
+/// Stateright-TL regression where two swap-removes change the remaining action indices.
+fn visitor_and_discovery_replay_after_two_ignored_actions() {
+    struct IgnoreTwo;
+
+    impl Model for IgnoreTwo {
+        type State = u8;
+        type Action = u8;
+        fn init_states(&self) -> Vec<u8> {
+            vec![0]
+        }
+        fn actions(&self, _: &u8, out: &mut Vec<u8>) {
+            out.extend([0, 1, 2, 3]);
+        }
+        fn next_state(&self, _: &u8, a: u8) -> Option<u8> {
+            if a == 0 || a == 3 { None } else { Some(a) }
+        }
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![Property::sometimes("done", |_, s| *s == 2)]
+        }
+    }
+
+    let visitor = sr_checker::PathRecorder::new();
+    let report = IgnoreTwo.checker().visitor(visitor.clone()).spawn_simulation(0, First).join();
+    let path = report.discovery("done").unwrap();
+    assert!(visitor.paths().contains(&path));
+    assert_eq!(*path.last_state(), 2);
+    assert_eq!(path.encode(&IgnoreTwo).unwrap(), "0/0/3/2");
+    assert_eq!(path.into_actions(), vec![0, 3, 2]);
 }

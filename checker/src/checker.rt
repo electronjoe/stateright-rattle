@@ -170,6 +170,13 @@ impl<M: Model> Checker<M> {
         if found == p.expectation.discovery_is_failure() { Verdict::Violated } else { Verdict::Satisfied }
     }
 
+    pub fn specification(&self) -> crate::Specification<M> {
+        crate::Specification {
+            properties: self.shared.properties.clone(),
+            assuming: self.shared.fairness.clone(),
+        }
+    }
+
     pub fn properties(&self) -> &[Property<M>] {
         self.shared.properties.as_slice()
     }
@@ -338,7 +345,7 @@ where
                     Expectation::Eventually => {
                         info = " (incorrect counterexample satisfies eventually property, or \
                                 neither ends nor ends in a fair cycle)";
-                        falsifies(model, p, path.steps())
+                        falsifies(model, &self.shared.fairness, p, path.steps())
                     }
                     Expectation::Reachable => {
                         info = " (a path from its last state satisfies the property)";

@@ -31,7 +31,7 @@ struct Job<State, Link> {
     depth: usize,
 }
 
-pub(crate) fn spawn<M>(model: M, mut options: Options<M>, order: Order) -> Checker<M>
+pub(crate) fn spawn<M>(model: Arc<M>, mut options: Options<M>, order: Order) -> Checker<M>
 where
     M: Model + Send + Sync + 'static,
     M::State: Hash + Clone + Send + 'static,
@@ -46,7 +46,7 @@ where
     }
 }
 
-fn launch<M, T>(model: M, options: Options<M>, order: Order) -> Checker<M>
+fn launch<M, T>(model: Arc<M>, options: Options<M>, order: Order) -> Checker<M>
 where
     M: Model + Send + Sync + 'static,
     M::State: Hash + Clone + Send + 'static,
@@ -136,7 +136,7 @@ where
     M::State: Hash + Clone,
     M::Action: Clone,
 {
-    let model = &c.model;
+    let model = &*c.model;
     let mut actions = Vec::new();
     let mut deepest = 0;
     for _ in 0..BLOCK {

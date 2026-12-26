@@ -26,7 +26,7 @@ struct Job<State> {
     owed: Bits,
 }
 
-pub(crate) fn spawn<M>(model: M, mut options: Options<M>) -> Checker<M>
+pub(crate) fn spawn<M>(model: Arc<M>, mut options: Options<M>) -> Checker<M>
 where
     M: Model + Send + Sync + 'static,
     M::State: Hash + Clone + Send + 'static,
@@ -113,7 +113,7 @@ where
     M::State: Hash + Clone,
     M::Action: Clone,
 {
-    let model = &c.model;
+    let model = &*c.model;
     let mut actions = Vec::new();
     let later = pending.split_off(pending.len().min(BLOCK));
     let mut block = std::mem::replace(pending, later);

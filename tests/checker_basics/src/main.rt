@@ -2,7 +2,9 @@
 //! Orders, exact counts, reports and helpers of the checkers. Mostly from the unit tests of
 //! Stateright-TL's `src/checker/{bfs,dfs,on_demand,path,rewrite,rewrite_plan}.rs` and `checker.rs`.
 
+mod boundary;
 mod counts;
+mod specification;
 mod symmetry;
 mod text;
 mod verdicts;
@@ -22,7 +24,9 @@ fn main() {
     leads_to_on_demand();
     asks_for_each_state();
     on_demand_skips_reachability();
+    boundary::run();
     counts::run();
+    specification::run();
     symmetry::run();
     text::run();
     verdicts::run();

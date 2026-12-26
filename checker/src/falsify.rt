@@ -33,14 +33,18 @@ where
 /// Whether a path from an initial state falsifies an `eventually` property. After the start, or
 /// after a state that satisfies the trigger, the condition never holds, and the path ends in a dead
 /// end or in a fair cycle. The condition must not hold anywhere on that cycle, since it repeats.
-pub(crate) fn falsifies<M>(model: &M, p: &Property<M>, path: &[(M::State, Option<M::Action>)]) -> bool
+pub(crate) fn falsifies<M>(
+    model: &M,
+    fairness: &[Fairness<M>],
+    p: &Property<M>,
+    path: &[(M::State, Option<M::Action>)],
+) -> bool
 where
     M: Model,
     M::State: PartialEq,
     M::Action: Clone + PartialEq,
 {
     let last = path.len() - 1;
-    let fairness = model.fairness();
     let mut enabled = Vec::with_capacity(path.len());
     for (s, _) in path {
         let mut actions = Vec::new();
@@ -56,7 +60,7 @@ where
     }
     for j in 0..last {
         if path[j].0 == path[last].0
-            && fair(model, &fairness, &path[j..], &enabled[j..])
+            && fair(model, fairness, &path[j..], &enabled[j..])
             && avoids(model, p, path, j)
         {
             return true;

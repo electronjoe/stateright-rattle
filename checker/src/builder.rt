@@ -2,6 +2,8 @@
 
 use crate::simulation::Chooser;
 use crate::{Checker, CheckerVisitor, HasDiscoveries, Path, Representative, on_demand, search, simulation};
+use crate::Specification;
+use std::sync::Arc;
 use std::hash::Hash;
 use std::time::Duration;
 use stateright::Model;
@@ -9,6 +11,26 @@ use stateright::Model;
 /// Lets you write `model.checker()`.
 pub trait Check: Model {
     fn checker(self) -> CheckerBuilder<Self>;
+
+    /// All transitions that the model does not ignore, in enumeration order.
+    fn next_steps(&self, state: &Self::State) -> Vec<(Self::Action, Self::State)>
+    where
+        Self::Action: Clone,
+    {
+        crate::path::next_steps(self, state)
+    }
+
+    fn next_states(&self, state: &Self::State) -> Vec<Self::State> {
+        let mut actions = Vec::new();
+        self.actions(state, &mut actions);
+        let mut out = Vec::new();
+        for a in actions {
+            if let Some(next) = self.next_state(state, a) {
+                out.push(next);
+            }
+        }
+        out
+    }
 
     /// Serve Explorer on this thread, without starting a search.
     fn explore(&self, address: impl std::net::ToSocketAddrs) -> std::io::Result<()>
@@ -36,16 +58,22 @@ pub(crate) struct Options<M: Model> {
     pub visitor: Option<Box<dyn Fn(&M, Path<M::State, M::Action>) + Send + Sync>>,
     pub finish_when: HasDiscoveries,
     pub timeout: Option<Duration>,
+    pub specification: Option<Specification<M>>,
 }
 
 /// How to check a model. Each `spawn` method starts threads and returns at once.
 pub struct CheckerBuilder<M: Model> {
-    model: M,
+    model: Arc<M>,
     options: Options<M>,
 }
 
 impl<M: Model> CheckerBuilder<M> {
     pub fn new(model: M) -> Self {
+        Self::shared(Arc::new(model))
+    }
+
+    /// Use the same model instance for simultaneous searches and separate specifications.
+    pub fn shared(model: Arc<M>) -> Self {
         let options = Options {
             symmetry: None,
             target_state_count: None,
@@ -54,8 +82,20 @@ impl<M: Model> CheckerBuilder<M> {
             visitor: None,
             finish_when: HasDiscoveries::All,
             timeout: None,
+            specification: None,
         };
         CheckerBuilder { model, options }
+    }
+
+    /// Replace the model's specification for this check only.
+    pub fn with_specification(mut self, spec: &Specification<M>) -> Result<Self, String> {
+        spec.validate()?;
+        self.options.specification = Some(spec.clone());
+        Ok(self)
+    }
+
+    pub fn parallel(self) -> Self {
+        self.threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
     }
 
     /// Treats equivalent states as one. Only `spawn_dfs` and `spawn_simulation` do this. The search
@@ -140,6 +180,18 @@ where
     /// doesn't check `always_reachable`, and only finds `eventually` failures that end in a dead end.
     pub fn spawn_on_demand(self) -> Checker<M> {
         on_demand::spawn(self.model, self.options)
+    }
+
+    /// Validate the full specification before the first visit. A simulation cannot decide
+    /// `always_reachable`; the legacy `spawn_simulation` instead leaves that verdict unknown.
+    pub fn try_spawn_simulation<C: Chooser<M>>(mut self, seed: u64, chooser: C)
+        -> Result<Checker<M>, String>
+    {
+        let spec = self.options.specification.take()
+            .unwrap_or_else(|| Specification::from_model(&*self.model));
+        spec.validate_simulation()?;
+        self.options.specification = Some(spec);
+        Ok(self.spawn_simulation(seed, chooser))
     }
 
     /// Follows random paths until something else stops it, so give a target or a timeout unless

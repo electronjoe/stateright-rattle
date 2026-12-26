@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+//! Stateright-TL's checker.rs test_path cases, including duplicate and excluded roots.
+use sr_checker::{Check, StateRecorder};
+use stateright::{Model, Property};
+
+pub fn run() {
+    paths_start_at_the_right_init_state();
+    paths_stay_within_the_boundary();
+}
+
+#[derive(Clone)]
+struct Bounded {
+    inits: Vec<usize>,
+    next: [usize; 4],
+    inside: usize,
+    roots: bool,
+}
+
+impl Model for Bounded {
+    type State = usize;
+    type Action = usize;
+
+    fn init_states(&self) -> Vec<usize> {
+        self.inits.clone()
+    }
+
+    fn actions(&self, state: &usize, out: &mut Vec<usize>) {
+        out.push(self.next[*state]);
+    }
+
+    fn next_state(&self, _: &usize, action: usize) -> Option<usize> {
+        Some(action)
+    }
+
+    fn within_boundary(&self, state: &usize) -> bool {
+        self.inside >> *state & 1 == 1
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        if self.roots {
+            vec![
+                Property::always("not zero", |_, s| *s != 0),
+                Property::always("not one", |_, s| *s != 1),
+                Property::sometimes("two", |_, s| *s == 2),
+                Property::eventually("three", |_, s| *s == 3),
+            ]
+        } else {
+            vec![
+                Property::sometimes("0", |_, s| *s == 0),
+                Property::sometimes("1", |_, s| *s == 1),
+                Property::sometimes("2", |_, s| *s == 2),
+                Property::sometimes("3", |_, s| *s == 3),
+            ]
+        }
+    }
+}
+
+fn paths_start_at_the_right_init_state() {
+    let m = Bounded { inits: vec![3, 0, 2], next: [1, 1, 2, 3], inside: 7, roots: true };
+    let visited = StateRecorder::new();
+    let bfs = m.clone().checker().visitor(visited.clone()).spawn_bfs().join();
+    for report in [bfs, m.checker().spawn_dfs().join()] {
+        let states = |name: &str| report.discovery(name).unwrap().into_states();
+        assert_eq!(states("not zero"), vec![0]);
+        assert_eq!(states("not one"), vec![0, 1]);
+        assert_eq!(states("two"), vec![2]);
+        assert!([0, 2].contains(&states("three")[0]));
+    }
+    let mut sorted = visited.states();
+    sorted.sort();
+    assert_eq!(sorted, vec![0, 1, 2]);
+}
+
+fn paths_stay_within_the_boundary() {
+    let mut lists: Vec<Vec<usize>> = (0..4).map(|s| vec![s]).collect();
+    for i in 0..20 {
+        for s in 0..4 {
+            let mut roots = lists[i].clone();
+            roots.push(s);
+            lists.push(roots);
+        }
+    }
+    assert_eq!(lists.len(), 84);
+    for inits in &lists {
+        for inside in 0..16 {
+            for next in [[1, 2, 3, 0], [1, 1, 3, 3], [3, 0, 0, 1], [0, 1, 2, 3]] {
+                let m = Bounded { inits: inits.clone(), next, inside, roots: false };
+                let mut reached = [false; 4];
+                for &i in inits {
+                    let mut s = i;
+                    while m.within_boundary(&s) && !reached[s] {
+                        reached[s] = true;
+                        s = next[s];
+                    }
+                }
+                let bfs = m.clone().checker().spawn_bfs().join();
+                let dfs = m.clone().checker().spawn_dfs().join();
+                for report in [bfs, dfs] {
+                    for (s, wanted) in reached.into_iter().enumerate() {
+                        let path = report.discovery(&s.to_string());
+                        assert_eq!(path.is_some(), wanted, "{:?} {:?} {} {}", inits, next, inside, s);
+                        if let Some(path) = path {
+                            let states = path.into_states();
+                            assert!(inits.contains(&states[0]));
+                            assert_eq!(states.last(), Some(&s));
+                            assert!(states.iter().all(|t| m.within_boundary(t)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

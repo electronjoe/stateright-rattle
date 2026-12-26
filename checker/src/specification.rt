@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+//! Independent property and fairness lists, following Stateright-TL's Specification.
+
+use std::collections::BTreeSet;
+use stateright::{Expectation, Fairness, Model, Property};
+
+/// An explicit specification replaces both lists from the model. The checker retains the
+/// chosen lists so discovery validation and progress reports use the same assumptions.
+pub struct Specification<M: Model> {
+    pub properties: Vec<Property<M>>,
+    pub assuming: Vec<Fairness<M>>,
+}
+
+impl<M: Model> Clone for Specification<M> {
+    fn clone(&self) -> Self {
+        Specification { properties: self.properties.clone(), assuming: self.assuming.clone() }
+    }
+}
+
+impl<M: Model> Specification<M> {
+    pub fn new(properties: &[Property<M>]) -> Self {
+        Specification { properties: properties.to_vec(), assuming: Vec::new() }
+    }
+
+    pub fn assuming(mut self, classes: &[Fairness<M>]) -> Self {
+        self.assuming = classes.to_vec();
+        self
+    }
+
+    pub fn from_model(model: &M) -> Self {
+        Specification { properties: model.properties(), assuming: model.fairness() }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut names = BTreeSet::new();
+        for p in &self.properties {
+            if !names.insert(p.name) {
+                return Err(format!("Property with name '{}' already exists", p.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_simulation(&self) -> Result<(), String> {
+        self.validate()?;
+        for p in &self.properties {
+            if p.expectation == Expectation::Reachable {
+                return Err(format!("Cannot verify \"{}\": always_reachable requires BFS or DFS", p.name));
+            }
+        }
+        Ok(())
+    }
+}

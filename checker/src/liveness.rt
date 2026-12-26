@@ -22,11 +22,10 @@ where
     M: Model,
     M::State: Hash,
 {
-    let fairness = c.model.fairness();
     for p in &c.properties {
         let mut outcome = Outcome { turns, skipped: None };
         let found = match p.expectation {
-            Expectation::Eventually => counterexample(c, &mut outcome, p, &fairness),
+            Expectation::Eventually => counterexample(c, &mut outcome, p, &c.fairness),
             Expectation::Reachable => trap(c, &mut outcome, p),
             _ => continue,
         };
@@ -84,7 +83,7 @@ where
     M: Model,
     M::State: Hash,
 {
-    let model = &c.model;
+    let model = &*c.model;
     let mut ids: Prints<usize> = Prints::default();
     let mut nodes: Vec<Visit> = Vec::new();
     let mut pending = VecDeque::new();
@@ -235,7 +234,7 @@ where
     M: Model,
     M::State: Hash,
 {
-    let model = &c.model;
+    let model = &*c.model;
     let mut strong = Bits::new();
     for k in 0..fairness.len() {
         if fairness[k].strong {
@@ -348,7 +347,7 @@ fn successors<M: Model>(
     state: &M::State,
     node: &mut Node<M::State>,
 ) -> bool {
-    let model = &c.model;
+    let model = &*c.model;
     let mut actions = Vec::new();
     model.actions(state, &mut actions);
     let mut any = false;

@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use stateright::{Expectation, Model, Property};
+use stateright::{Expectation, Fairness, Model, Property};
 
 /// The indices of a path, and if it ends in a cycle, the position of the state it returns to.
 pub(crate) type Discovery = (Vec<usize>, Option<usize>);
 
 pub(crate) struct Shared<M: Model> {
-    pub model: M,
+    pub model: Arc<M>,
+    pub fairness: Vec<Fairness<M>>,
     pub options: Options<M>,
     pub properties: Vec<Property<M>>,
     /// Counts generated states with repeats.
@@ -37,14 +38,17 @@ pub(crate) struct Shared<M: Model> {
 }
 
 impl<M: Model> Shared<M> {
-    pub fn new(model: M, options: Options<M>, threads: usize) -> Shared<M> {
+    pub fn new(model: Arc<M>, mut options: Options<M>, threads: usize) -> Shared<M> {
         // A timeout too long for the clock is no timeout.
         let deadline = match options.timeout {
             Some(t) => Instant::now().checked_add(t),
             None => None,
         };
+        let spec = options.specification.take()
+            .unwrap_or_else(|| crate::Specification::from_model(&*model));
         Shared {
-            properties: model.properties(),
+            properties: spec.properties,
+            fairness: spec.assuming,
             tables: Tables::new(options.threads),
             model,
             options,
@@ -254,7 +258,7 @@ where
     M::Action: Clone,
 {
     pub fn path(&self, indices: &[usize]) -> Path<M::State, M::Action> {
-        match Path::from_action_indices(&self.model, indices) {
+        match Path::from_action_indices(&*self.model, indices) {
             Ok(path) => path,
             Err(why) => panic!(
                 "a path that was found can't be rebuilt, since {}. Do `init_states`, `actions` or \

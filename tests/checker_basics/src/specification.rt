@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+//! Independent specifications and validation, following Stateright-TL's checker.rs.
+use checker_models::{DGraph, Net};
+use sr_checker::{Check, CheckerBuilder, Path, Specification, UniformChooser, Verdict};
+use std::sync::Arc;
+use stateright::{Fairness, Property};
+
+pub fn run() {
+    simultaneous_checks_share_the_same_model();
+    one_model_can_be_checked_against_different_properties();
+    rejects_duplicate_property_names();
+    rejects_unsupported_simulation_properties();
+    report_retains_fairness_assumptions();
+    assert_eq!(Net(vec![0], vec![(0, 255), (0, 1)], None).next_states(&0), vec![1]);
+    assert_eq!(Net(vec![0], vec![(0, 255), (0, 1)], None).next_steps(&0), vec![(1, 1)]);
+}
+
+fn simultaneous_checks_share_the_same_model() {
+    let model = Arc::new(DGraph::with_properties(vec![]).with_path((0..9).collect()));
+    let spec = Specification::new(&[Property::sometimes("target", |_, s| *s == 8)]);
+    let builder = || CheckerBuilder::shared(Arc::clone(&model)).with_specification(&spec).unwrap();
+    let bfs = builder().spawn_bfs();
+    let dfs = builder().spawn_dfs();
+    let simulation = builder().try_spawn_simulation(42, UniformChooser).unwrap();
+    for report in [bfs.join(), dfs.join(), simulation.join()] {
+        assert!(std::ptr::eq(report.model(), &*model));
+        report.assert_properties();
+        report.assert_discovery("target", &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+}
+
+fn one_model_can_be_checked_against_different_properties() {
+    let model = Arc::new(DGraph::with_properties(vec![]).with_path(vec![0, 1, 2, 3]));
+    let target = |spec: Specification<DGraph>| {
+        CheckerBuilder::shared(Arc::clone(&model)).with_specification(&spec).unwrap()
+            .spawn_bfs().join().discovery("target")
+    };
+    let found = target(Specification::new(&[Property::sometimes("target", |_, s| *s == 2)]));
+    assert_eq!(found.unwrap().into_states(), vec![0, 1, 2]);
+    assert!(target(Specification::new(&[Property::sometimes("target", |_, s| *s == 4)])).is_none());
+}
+
+fn rejects_duplicate_property_names() {
+    let spec = Specification::new(&[
+        Property::always("target", |_, _| true),
+        Property::sometimes("target", |_, _| false),
+    ]);
+    let model = DGraph::with_properties(vec![]);
+    let result = model.checker().with_specification(&spec);
+    assert_eq!(result.err().unwrap(), "Property with name 'target' already exists");
+}
+
+fn rejects_unsupported_simulation_properties() {
+    for mixed in [false, true] {
+        let mut properties = Vec::new();
+        if mixed {
+            properties.push(Property::sometimes("initial", |_, s| *s == 0));
+        }
+        properties.push(Property::always_reachable("zero", |_, s| *s == 0));
+        let result = DGraph::with_properties(properties).with_path(vec![0, 1]).checker()
+            .visitor(|_: Path<u8, u8>| panic!("unexpected visit"))
+            .try_spawn_simulation(0, UniformChooser);
+        assert_eq!(result.err().unwrap(), "Cannot verify \"zero\": always_reachable requires BFS or DFS");
+    }
+}
+
+fn report_retains_fairness_assumptions() {
+    let model = DGraph::with_properties(vec![]).with_path(vec![0, 0, 1]).with_path(vec![2, 2]);
+    let spec = Specification::new(&[Property::eventually("one", |_, s| *s == 1)])
+        .assuming(&[Fairness::weak(|_, a| *a == 1)]);
+    let report = model.checker().with_specification(&spec).unwrap().spawn_bfs().join();
+    assert_eq!(report.specification().assuming.len(), 1);
+    assert_eq!(report.verdict("one"), Ok(Verdict::Violated));
+    report.assert_discovery("one", &[2]);
+    // An unfair cycle at zero would be a counterexample under the model's defaults.
+    assert!(report.verify_discovery("one", &[0]).is_err());
+}

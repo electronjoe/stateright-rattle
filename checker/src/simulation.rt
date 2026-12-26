@@ -71,7 +71,7 @@ impl Random {
     }
 }
 
-pub(crate) fn spawn<M, C>(model: M, options: Options<M>, seed: u64, chooser: C) -> Checker<M>
+pub(crate) fn spawn<M, C>(model: Arc<M>, options: Options<M>, seed: u64, chooser: C) -> Checker<M>
 where
     M: Model + Send + Sync + 'static,
     M::State: Hash + Clone + PartialEq + Send + 'static,
@@ -116,7 +116,7 @@ where
     M::Action: Clone + PartialEq,
     C: Chooser<M>,
 {
-    let model = &c.model;
+    let model = &*c.model;
     let mut choices = chooser.new_state(seed);
     let mut inits = model.init_states();
     let first = chooser.choose_initial_state(&mut choices, &inits) % inits.len();
@@ -132,6 +132,11 @@ where
     loop {
         if c.over() {
             return;
+        }
+        if let Some(limit) = c.options.target_state_count {
+            if c.count_states() >= limit {
+                return;
+            }
         }
         let position = path.len() - 1;
         c.reach_depth(position);
@@ -219,7 +224,7 @@ where
             whole = Some(steps);
         } else {
             // Symmetry led back to an equivalent state only. Fairness needs the same one.
-            if c.options.symmetry.is_none() || !c.model.fairness().is_empty() {
+            if c.options.symmetry.is_none() || !c.fairness.is_empty() {
                 return;
             }
             // A response that comes before its trigger in the cycle comes again after it.
@@ -239,7 +244,7 @@ where
         let p = &c.properties[i];
         let fails = owed.contains(i)
             && match &whole {
-                Some(steps) => falsifies(&c.model, p, steps.steps()),
+                Some(steps) => falsifies(&*c.model, &c.fairness, p, steps.steps()),
                 None => true,
             };
         if fails {
