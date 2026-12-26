@@ -11,7 +11,10 @@ use stateright::temporal::{Limits, Rows};
 
 /// Evaluations of a row that a single pass over the product may take. Beyond it a verdict isn't certified.
 const BUDGET: usize = 50_000_000;
-const MOST_AIMS: usize = 12;
+// The guess table itself grows exponentially. Admit two more bits on small graphs only,
+// keeping both the edge storage and the original total work limit bounded.
+const MOST_AIMS: usize = 14;
+const SMALL_PRODUCT: usize = 262_144;
 
 /// Whether the kernel confirms the claim, or `None` if the product is too large to ask. All roots and
 /// targets have to be states.
@@ -25,7 +28,11 @@ pub fn confirm(p: &Problem) -> Option<bool> {
     for row in &p.out {
         edges += row.len();
     }
-    let cost = edges.saturating_mul(codes).saturating_mul(p.table.len());
+    let product_edges = edges.saturating_mul(codes);
+    if aims.len() > 12 && product_edges > SMALL_PRODUCT {
+        return None;
+    }
+    let cost = product_edges.saturating_mul(p.table.len());
     if cost > BUDGET || p.out.len().saturating_mul(codes) >= u32::MAX as usize {
         return None;
     }
