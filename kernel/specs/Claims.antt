@@ -77,3 +77,11 @@ state_at prefix cycle i = (hop_at prefix cycle i).0
 
 abbrev pub slot_at : (prefix cycle : List (ℕ × ℕ)) → ℕ → ℕ
 slot_at prefix cycle i = (hop_at prefix cycle i).1
+
+-- One row of CTL* path quantification. For E f, a witness satisfies f. For A f, a witness
+-- violates f. The other states must be among the roots of the all-path certificate.
+abbrev pub Supported : (labels : List Bool) → (universal : Bool) → (witnessed : List Bool)
+    → (remaining : List ℕ) → ℕ → Type 0
+Supported labels universal witnessed remaining s =
+    ((get_or labels s false ≡ universal) → Among remaining s)
+    × ((¬ (get_or labels s false ≡ universal)) → In witnessed s)

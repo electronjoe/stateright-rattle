@@ -2,7 +2,7 @@
 //! Runs the proved checkers on small graphs. The proofs say what `true` means. This checks that good
 //! certificates get a `true`, which no theorem says, and samples bad ones.
 
-use sr_kernel::{complete, escapes, eventually, invariant, lasso, reaches, recovers, trapped};
+use sr_kernel::{all_roots, false_root, quantified, complete, escapes, eventually, invariant, lasso, reaches, recovers, trapped};
 
 /// 0 -> 1 -> 2 -> 1, and 0 -> 3 with a loop. State 4 isn't reachable.
 fn graph() -> Vec<Vec<usize>> {
@@ -13,6 +13,27 @@ fn main() {
     let out = graph();
     let roots = [0];
     let (yes, no) = (true, false);
+
+    // CTL* starts exactly at the roots. The same witness set gives opposite
+    // labels for E f and A !f. Neither side may skip a state.
+    let initials = [0, 2, 0];
+    let labels = [yes, no, yes, no];
+    assert!(all_roots(&initials, &labels));
+    assert!(!all_roots(&[0, 1], &labels));
+    assert!(!all_roots(&[4], &labels));
+    assert!(false_root(&[0, 1], &labels, 1));
+    assert!(!false_root(&initials, &labels, 1));
+    assert!(!false_root(&initials, &labels, 2));
+    assert!(!false_root(&[4], &labels, 4));
+    assert!(quantified(4, &labels, no, &labels, &[1, 3]));
+    assert!(quantified(4, &[no, yes, no, yes], yes, &labels, &[1, 3]));
+    assert!(!quantified(4, &labels, yes, &labels, &[1, 3]));
+    assert!(!quantified(4, &labels, no, &[no; 4], &[1, 3]));
+    assert!(!quantified(4, &labels, no, &labels, &[1, 1]));
+    assert!(!quantified(4, &labels, no, &labels, &[1]));
+    assert!(!quantified(4, &labels, no, &labels, &[1, 3, 0]));
+    assert!(!quantified(4, &labels, no, &[yes; 4], &[1, 3]));
+    assert!(!quantified(5, &labels, no, &labels, &[1, 3]));
 
     // Every reachable state, and what may go wrong with a certificate for it.
     let inside = [yes, yes, yes, yes, no];

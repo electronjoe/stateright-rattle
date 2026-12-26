@@ -9,6 +9,57 @@
 
 ghost { from native.List use get_or };
 
+/// A state formula holds at every initial state. Unlike an invariant, it need not hold later.
+pub fn all_roots(roots: &[usize], labels: &[bool]) -> bool
+    ensures sound { result ≡ true → (s : ℕ) → specs.Among roots.now s → specs.In labels.now s }
+{
+    all_in(labels, roots)
+}
+
+/// A refutation identifies an actual initial state with an explicit false label.
+pub fn false_root(roots: &[usize], labels: &[bool], start: usize) -> bool
+    ensures initial { result ≡ true → specs.Among roots.now start }
+    ensures present { result ≡ true → start < length labels.now }
+    ensures refutes { result ≡ true → ¬ specs.In labels.now start }
+{
+    start < labels.len() && among(roots, start) && !has(labels, start)
+}
+
+/// Join the two kinds of evidence for a CTL* quantifier. For E f the witnesses satisfy f
+/// and the other roots have an all-path proof of !f. For A f those polarities are reversed.
+/// The caller checks the witnesses and the all-path certificate against the same formula.
+pub fn quantified(
+    size: usize,
+    labels: &[bool],
+    universal: bool,
+    witnessed: &[bool],
+    remaining: &[usize],
+) -> bool
+    ensures shape { result ≡ true → length labels.now ≡ size × length witnessed.now ≡ size }
+    ensures sound {
+        result ≡ true → (s : ℕ) → s < size
+        → specs.Supported labels.now universal witnessed.now remaining.now s
+    }
+{
+    if labels.len() != size || witnessed.len() != size {
+        return false;
+    }
+    let mut s = 0;
+    let mut i = 0;
+    while s < size {
+        if has(labels, s) == universal {
+            if has(witnessed, s) || i >= remaining.len() || remaining[i] != s {
+                return false;
+            }
+            i += 1;
+        } else if !has(witnessed, s) {
+            return false;
+        }
+        s += 1;
+    }
+    i == remaining.len()
+}
+
 /// Every reachable state is in `holds`. The certificate is a set that has the roots and that no edge
 /// leaves.
 pub fn invariant(out: &[Vec<usize>], roots: &[usize], inside: &[bool], holds: &[bool]) -> bool

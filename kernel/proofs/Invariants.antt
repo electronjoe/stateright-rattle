@@ -3,9 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.sr_kernel.crate.given use
     all_below-given, all_in-given, all_lower-given, all_ranked-given, among-given, any_lower-given, closed-given,
-    complete-given, disjoint-given, eventually-given, follow-given, none_visits-given, recovers-given, subset-given
+    complete-given, disjoint-given, eventually-given, follow-given, none_visits-given, quantified-given, recovers-given, subset-given
 from Rattle.sr_kernel.specs use
-    Among, Falls_at, Goes_on, In, Lower, NoneVisits, Sinks_at, Step, Walk, below, level, member
+    Among, Falls_at, Goes_on, In, Lower, NoneVisits, Sinks_at, Step, Supported, Walk, below, level, member
 from RattleGenerated.Prelude use false, length, true, ⊤, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌≤◌
 
 -- Loops over a list keep: if the rest is fine, then so is the whole list.
@@ -87,4 +87,11 @@ abbrev pub disjoint {𝓁} : disjoint-given {𝓁, _}
 disjoint = record {
   loop-s = λ now. (k : ℕ) → k < now.s → In now.one.now k → ¬ In now.other.now k;
   loop-s-measure = λ now. length now.one - now.s;
+}
+
+abbrev pub quantified {𝓁} : quantified-given {𝓁, _}
+quantified = record {
+  loop-s = λ now. (k : ℕ) → k < now.s
+      → Supported now.labels.now now.universal now.witnessed.now now.remaining.now k;
+  loop-s-measure = λ now. now.size - now.s;
 }
