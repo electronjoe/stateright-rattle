@@ -3,6 +3,7 @@
 //! Stateright-TL's `src/checker/{bfs,dfs,on_demand,path,rewrite,rewrite_plan}.rs` and `checker.rs`.
 
 mod boundary;
+mod certify;
 mod counts;
 mod panics;
 mod progress;
@@ -30,6 +31,7 @@ fn main() {
     asks_for_each_state();
     on_demand_skips_reachability();
     boundary::run();
+    certify::run();
     counts::run();
     progress::run();
     specification::run();

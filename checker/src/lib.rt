@@ -8,12 +8,14 @@
 //! report.assert_properties();
 //! ```
 //!
-//! Two states with one fingerprint count as one state, so a pass isn't a proof. An exact graph
-//! (`stateright::temporal`) has no such gap. A model that panics ends the whole process, since Rattle
+//! Two states with one fingerprint count as one state, so a pass isn't a proof. To check
+//! a verdict independently against a concrete graph, opt into `Report::certify`. An exact
+//! graph (`stateright::temporal`) also uses full state equality. A model that panics ends the whole process, since Rattle
 //! doesn't unwind, where the original stops its threads and panics in `join`.
 
 mod bits;
 mod builder;
+mod certify;
 mod checker;
 mod control;
 pub mod explorer;

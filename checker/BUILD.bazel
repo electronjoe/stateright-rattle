@@ -4,6 +4,7 @@ rattle_library(
     name = "sr_checker",
     deps = [
         "//json:sr_json",
+        "//kernel:sr_kernel",
         "//stateright",
         "//util:sr_util",
         "@rattle//library/std",

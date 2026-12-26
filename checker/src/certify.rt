@@ -1,0 +1,299 @@
+#![dialect(Rust)]
+//! Opt-in kernel checks for classic reports. Rebuild all in-bound rows with full state
+//! equality. The fingerprint search, symmetry reductions and supplied discovery paths are
+//! untrusted. The kernel's claims concern the rebuilt table, so the model callbacks,
+//! equality, the translation into rows and predicates, and the dispatch below remain trusted.
+
+use crate::{Path, Report, Status, Verdict};
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
+use stateright::{Expectation, Model, Property};
+
+impl<'m, M: Model> Report<'m, M>
+where
+    M::State: Clone + Eq + Hash,
+    M::Action: Clone + PartialEq,
+{
+    /// Independently check one verdict against a bounded reconstruction of the concrete
+    /// graph. The bound counts distinct states, including roots. Exceeding it is an error,
+    /// never a reason to drop a transition. Running and incomplete reports are refused.
+    /// Eventualities with fairness assumptions are outside the basic kernel's scope.
+    pub fn certify(&self, name: &str, max_states: usize) -> Result<Verdict, String> {
+        self.require_finished()?;
+        let spec = self.specification();
+        spec.validate()?;
+        let property = spec.properties.iter().find(|p| p.name == name)
+            .ok_or_else(|| format!("Unknown property {:?}", name))?;
+        supported(property, !spec.assuming.is_empty())?;
+        let graph = Concrete::record(self.model(), max_states)?;
+        graph.check(self, property)
+    }
+
+    /// Check every property against the same concrete table. Returns no partial results if
+    /// a property is unsupported, has no verdict, or fails its certificate check.
+    pub fn certify_all(&self, max_states: usize) -> Result<BTreeMap<&'static str, Verdict>, String> {
+        self.require_finished()?;
+        let spec = self.specification();
+        spec.validate()?;
+        if spec.properties.is_empty() {
+            return Err("no property to certify".to_string());
+        }
+        for p in &spec.properties {
+            supported(p, !spec.assuming.is_empty())?;
+        }
+        let graph = Concrete::record(self.model(), max_states)?;
+        let mut verdicts = BTreeMap::new();
+        for p in &spec.properties {
+            verdicts.insert(p.name, graph.check(self, p)?);
+        }
+        Ok(verdicts)
+    }
+
+    fn require_finished(&self) -> Result<(), String> {
+        match self.status() {
+            Status::Exhaustive | Status::Conclusive => Ok(()),
+            status => Err(format!("cannot certify a {:?} report", status)),
+        }
+    }
+}
+
+fn supported<M: Model>(p: &Property<M>, fair: bool) -> Result<(), String> {
+    if fair && p.expectation == Expectation::Eventually {
+        return Err(format!("cannot certify {:?} with fairness assumptions", p.name));
+    }
+    Ok(())
+}
+
+/// Each slot in out is a genuine in-bound transition, except the self-loop added to
+/// a terminal state. action[s] omits that artificial slot. Ignored attempts can occur
+/// in simulation paths but never become steps of the kernel's transition relation.
+struct Concrete<M: Model> {
+    ids: HashMap<M::State, usize>,
+    states: Vec<M::State>,
+    roots: Vec<usize>,
+    out: Vec<Vec<usize>>,
+    action: Vec<Vec<M::Action>>,
+    ignored: Vec<Vec<M::Action>>,
+}
+
+struct Walk {
+    start: usize,
+    hops: Vec<(usize, usize)>,
+    end: usize,
+    knot: Option<usize>,
+}
+
+impl<M: Model> Concrete<M>
+where
+    M::State: Clone + Eq + Hash,
+    M::Action: Clone + PartialEq,
+{
+    fn intern(&mut self, state: M::State, limit: usize) -> Result<usize, String> {
+        if let Some(id) = self.ids.get(&state) {
+            return Ok(*id);
+        }
+        let id = self.states.len();
+        if id >= limit {
+            return Err(format!("concrete graph exceeds the limit of {} states", limit));
+        }
+        self.ids.insert(state.clone(), id);
+        self.states.push(state);
+        Ok(id)
+    }
+
+    fn record(model: &M, limit: usize) -> Result<Self, String> {
+        if limit == 0 {
+            return Err("the certificate state limit must be positive".to_string());
+        }
+        let mut graph = Concrete {
+            ids: HashMap::new(), states: Vec::new(), roots: Vec::new(),
+            out: Vec::new(), action: Vec::new(), ignored: Vec::new(),
+        };
+        for state in model.init_states() {
+            if model.within_boundary(&state) {
+                let root = graph.intern(state, limit)?;
+                graph.roots.push(root);
+            }
+        }
+        let mut actions = Vec::new();
+        while graph.out.len() < graph.states.len() {
+            let s = graph.out.len();
+            let mut out = Vec::new();
+            let mut taken = Vec::new();
+            let mut ignored = Vec::new();
+            model.actions(&graph.states[s], &mut actions);
+            for action in actions.drain(..) {
+                match model.next_state(&graph.states[s], action.clone()) {
+                    Some(t) if model.within_boundary(&t) => {
+                        out.push(graph.intern(t, limit)?);
+                        taken.push(action);
+                    }
+                    None => ignored.push(action),
+                    _ => {}
+                }
+            }
+            if out.is_empty() {
+                out.push(s);
+            }
+            graph.out.push(out);
+            graph.action.push(taken);
+            graph.ignored.push(ignored);
+        }
+        if !sr_kernel::complete(&graph.out, &graph.roots) {
+            return Err("kernel refused an incomplete concrete graph".to_string());
+        }
+        Ok(graph)
+    }
+
+    /// Translate a discovery using both action equality and the recorded successor.
+    /// A path may have ignored actions, which must leave its concrete state unchanged.
+    fn walk(&self, path: &Path<M::State, M::Action>) -> Option<Walk> {
+        let steps = path.steps();
+        let start = *self.ids.get(&steps.first()?.0)?;
+        let mut at = start;
+        let mut hops = Vec::new();
+        let mut knot = None;
+        for (i, pair) in steps.windows(2).enumerate() {
+            if path.loop_start() == Some(i) {
+                knot = Some(hops.len());
+            }
+            let a = pair[0].1.as_ref()?;
+            let next = *self.ids.get(&pair[1].0)?;
+            if let Some(slot) = self.action[at].iter().enumerate()
+                .position(|(slot, action)| action == a && self.out[at][slot] == next)
+            {
+                hops.push((at, slot));
+            } else if at != next || !self.ignored[at].contains(a) {
+                return None;
+            }
+            at = next;
+        }
+        if steps.last()?.1.is_some() || path.loop_start().is_some() != knot.is_some() {
+            return None;
+        }
+        Some(Walk { start, hops, end: at, knot })
+    }
+
+    fn check(&self, report: &Report<'_, M>, p: &Property<M>) -> Result<Verdict, String> {
+        let verdict = report.verdict(p.name)?;
+        if verdict == Verdict::Unknown {
+            return Err(format!("no verdict to certify for {:?}", p.name));
+        }
+        let mut goal: Vec<bool> = self.states.iter().map(|s| (p.condition)(report.model(), s)).collect();
+        let path = report.discoveries().get(p.name);
+        let discovery = (verdict == Verdict::Violated) == p.expectation.discovery_is_failure();
+        if discovery != path.is_some() {
+            return Err(format!("verdict and discovery disagree for {:?}", p.name));
+        }
+        let valid = if let Some(path) = path {
+            let walk = self.walk(path).ok_or_else(|| format!("cannot replay discovery for {:?}", p.name))?;
+            match p.expectation {
+                Expectation::Always | Expectation::Sometimes => {
+                    goal[walk.end] == (p.expectation == Expectation::Sometimes)
+                        && sr_kernel::reaches(&self.out, &self.roots, walk.start, &walk.hops, walk.end)
+                }
+                Expectation::Reachable => {
+                    // A state without a finite distance to the goal belongs to a closed trap.
+                    let inside: Vec<bool> = self.ranks(&goal, false).iter().map(|r| *r == 0).collect();
+                    sr_kernel::trapped(&self.out, &self.roots, &goal, walk.start, &walk.hops, walk.end, &inside)
+                }
+                Expectation::Eventually => self.escape(report.model(), p, &goal, walk),
+            }
+        } else {
+            match p.expectation {
+                Expectation::Always | Expectation::Sometimes => {
+                    if p.expectation == Expectation::Sometimes {
+                        for holds in &mut goal {
+                            *holds = !*holds;
+                        }
+                    }
+                    sr_kernel::invariant(&self.out, &self.roots, &vec![true; goal.len()], &goal)
+                }
+                Expectation::Reachable => {
+                    sr_kernel::recovers(&self.out, &self.roots, &goal, &self.ranks(&goal, false))
+                }
+                Expectation::Eventually => {
+                    let roots = match &p.trigger {
+                        Some(trigger) => self.states.iter().enumerate()
+                            .filter_map(|(i, s)| trigger(report.model(), s).then_some(i)).collect(),
+                        None => self.roots.clone(),
+                    };
+                    sr_kernel::eventually(&self.out, &roots, &goal, &self.ranks(&goal, true))
+                }
+            }
+        };
+        if valid { Ok(verdict) } else { Err(format!("certificate rejected for {:?}", p.name)) }
+    }
+
+    /// A dead end stutters. A cycle must close on an equal state, even if the search
+    /// used symmetry. For leads_to we also prove the chosen trigger is reachable.
+    fn escape(&self, model: &M, p: &Property<M>, goal: &[bool], mut walk: Walk) -> bool {
+        let knot = match walk.knot {
+            Some(k) => k,
+            None if self.action[walk.end].is_empty() => {
+                let k = walk.hops.len();
+                walk.hops.push((walk.end, 0));
+                k
+            }
+            None => return false,
+        };
+        let (prefix, cycle) = walk.hops.split_at(knot);
+        if !sr_kernel::lasso(&self.out, &self.roots, walk.start, prefix, cycle) {
+            return false;
+        }
+        let Some(trigger) = &p.trigger else {
+            return sr_kernel::escapes(&self.out, &self.roots, goal, walk.start, prefix, cycle);
+        };
+        let after = prefix.iter().rposition(|(s, _)| goal[*s]).map_or(0, |i| i + 1);
+        let Some(offset) = walk.hops[after..].iter().position(|(s, _)| trigger(model, &self.states[*s])) else {
+            return false;
+        };
+        let i = after + offset;
+        let root = walk.hops[i].0;
+        if !sr_kernel::reaches(&self.out, &self.roots, walk.start, &walk.hops[..i], root) {
+            return false;
+        }
+        if i <= knot {
+            sr_kernel::escapes(&self.out, &[root], goal, root, &prefix[i..], cycle)
+        } else {
+            // A trigger inside the cycle sees the same cycle from a different starting slot.
+            let mut rotated = cycle.to_vec();
+            rotated.rotate_left(i - knot);
+            sr_kernel::escapes(&self.out, &[root], goal, root, &[], &rotated)
+        }
+    }
+
+    /// Untrusted rank search, following certify/src/search.rt. For eventuality, wait
+    /// until all successors reach the goal. For recovery, one such successor suffices.
+    fn ranks(&self, goal: &[bool], all: bool) -> Vec<usize> {
+        let mut back = vec![Vec::new(); self.out.len()];
+        let mut left = Vec::new();
+        let mut rank = vec![0; self.out.len()];
+        let mut queue = Vec::new();
+        for (s, row) in self.out.iter().enumerate() {
+            for &t in row {
+                back[t].push(s);
+            }
+            left.push(if all { row.len() } else { 1 });
+            if goal[s] {
+                rank[s] = if all { 0 } else { 1 };
+                queue.push(s);
+            }
+        }
+        let mut i = 0;
+        while i < queue.len() {
+            let t = queue[i];
+            i += 1;
+            for &s in &back[t] {
+                if !goal[s] && left[s] > 0 {
+                    left[s] -= 1;
+                    if left[s] == 0 {
+                        rank[s] = rank[t] + 1;
+                        queue.push(s);
+                    }
+                }
+            }
+        }
+        rank
+    }
+}

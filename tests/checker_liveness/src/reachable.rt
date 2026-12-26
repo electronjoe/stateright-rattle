@@ -62,6 +62,8 @@ fn agrees_with_a_transitive_closure() {
         }
         let trapped = (0..5usize).any(|s| inits.iter().any(|i| reach[*i][s]) && !reach[s][0]);
         let done = graph.check();
+        let expected = if trapped { sr_checker::Verdict::Violated } else { sr_checker::Verdict::Satisfied };
+        assert_eq!(done.snapshot().certify("zero", 5), Ok(expected));
         let discovery = done.discovery("zero");
         assert_eq!(discovery.is_some(), trapped);
         if let Some(path) = discovery {

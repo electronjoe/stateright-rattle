@@ -241,5 +241,6 @@ fn visitor_and_discovery_replay_after_two_ignored_actions() {
     assert!(visitor.paths().contains(&path));
     assert_eq!(*path.last_state(), 2);
     assert_eq!(path.encode(&IgnoreTwo).unwrap(), "0/0/3/2");
+    assert_eq!(report.snapshot().certify("done", 3), Ok(sr_checker::Verdict::Satisfied));
     assert_eq!(path.into_actions(), vec![0, 3, 2]);
 }

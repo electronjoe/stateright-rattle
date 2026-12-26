@@ -147,6 +147,10 @@ pub fn run() {
             graph.check()
         };
         let discovery = done.discovery("odd");
+        if classes.weak.is_empty() && classes.strong.is_empty() {
+            let expected = if falsified { sr_checker::Verdict::Violated } else { sr_checker::Verdict::Satisfied };
+            assert_eq!(done.snapshot().certify("odd", 7), Ok(expected));
+        }
         assert_eq!(discovery.is_some(), falsified);
         if let Some(path) = discovery {
             found += 1;

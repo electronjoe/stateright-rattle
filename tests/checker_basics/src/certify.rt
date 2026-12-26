@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+//! The kernel sees a fresh graph indexed by state equality. These tests include cases in
+//! which the classic search reports a plausible verdict that its certificate must reject.
+
+use crate::verdicts::Chain;
+use checker_models::{DGraph, Net};
+use sr_checker::{BfsChecker, Check, DfsChecker, Report, Specification, Status, UniformChooser, Verdict};
+use std::hash::{Hash, Hasher};
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use stateright::{Model, Property};
+
+pub fn run() {
+    all_properties_share_one_graph();
+    boundaries_and_dead_ends();
+    refuses_unsupported_or_incomplete_reports();
+    rejects_wrong_symmetry_and_fingerprint_collisions();
+    rejects_changed_evidence();
+    checks_cycles_and_triggered_suffixes();
+}
+
+fn all_properties_share_one_graph() {
+    let graph = DGraph::with_properties(vec![]).with_path(vec![0, 1, 2, 2]).with_path(vec![3, 2]);
+    let spec = Specification::new(&[
+        Property::always("bounded", |_, s| *s <= 3),
+        Property::always("zero", |_, s| *s == 0),
+        Property::sometimes("one", |_, s| *s == 1),
+        Property::sometimes("four", |_, s| *s == 4),
+        Property::always_reachable("can reach two", |_, s| *s == 2),
+        Property::always_reachable("can reach one", |_, s| *s == 1),
+        Property::eventually("must reach two", |_, s| *s == 2),
+        Property::eventually("must reach one", |_, s| *s == 1),
+        Property::leads_to("responds", |_, s| *s == 1, |_, s| *s == 2),
+        Property::leads_to("does not respond", |_, s| *s == 3, |_, s| *s == 1),
+    ]);
+    for report in [
+        BfsChecker::default().threads(2).check(&graph, &spec).unwrap(),
+        DfsChecker::default().check(&graph, &spec).unwrap(),
+    ] {
+        let verdicts = report.certify_all(4).unwrap();
+        assert_eq!(verdicts.len(), spec.properties.len());
+        for (i, p) in spec.properties.iter().enumerate() {
+            let expected = if i % 2 == 0 { Verdict::Satisfied } else { Verdict::Violated };
+            assert_eq!(verdicts.get(p.name), Some(&expected));
+            assert_eq!(report.certify(p.name, 4), Ok(expected));
+        }
+        assert!(report.certify("missing", 4).is_err());
+        assert!(report.certify_all(0).is_err());
+        assert!(report.certify_all(3).unwrap_err().contains("exceeds"));
+    }
+}
+
+fn boundaries_and_dead_ends() {
+    // The first root and both its incident edges are out of bounds. Action 255 is
+    // ignored. The last in-bound state stutters and never reaches the excluded state.
+    let model = Net(vec![3, 0, 0], vec![(3, 0), (0, 255), (0, 1), (1, 3)], Some(3));
+    let spec = Specification::new(&[
+        Property::always("inside", |_, s| *s < 3),
+        Property::sometimes("one", |_, s| *s == 1),
+        Property::eventually("three", |_, s| *s == 3),
+    ]);
+    let report = model.check(&spec).unwrap();
+    assert_eq!(report.certify_all(2).unwrap().len(), 3);
+    assert_eq!(report.certify("three", 2), Ok(Verdict::Violated));
+    assert!(report.certify("inside", 1).is_err());
+}
+
+fn refuses_unsupported_or_incomplete_reports() {
+    let graph = DGraph::with_properties(vec![
+        Property::always("safe", |_, _| true),
+        Property::sometimes("root", |_, s| *s == 0),
+    ]).with_path(vec![0, 1, 2]);
+    let done = graph.checker().target_max_depth(2).spawn_bfs().join();
+    let r = done.snapshot();
+    assert_eq!(r.verdict("safe"), Ok(Verdict::Unknown));
+    assert_eq!(r.verdict("root"), Ok(Verdict::Satisfied));
+    assert!(r.certify_all(3).is_err());
+    assert!(r.certify("root", 3).unwrap_err().contains("Incomplete"));
+    let plain = Chain(0).checker().spawn_bfs().join();
+    assert!(plain.snapshot().certify_all(1).is_err());
+    let repeated = DGraph::with_properties(vec![
+        Property::always("repeated", |_, _| true),
+        Property::always("repeated", |_, _| true),
+    ]).with_path(vec![0]).check();
+    assert!(repeated.snapshot().certify("repeated", 1).is_err());
+
+    let spec = Specification::new(&[Property::always("safe", |_, _| true)]);
+    let model = Chain(usize::MAX);
+    let limited = BfsChecker::default().target_state_count(5).check(&model, &spec).unwrap();
+    assert!(limited.certify("safe", 1).unwrap_err().contains("StateLimit"));
+    let expired = BfsChecker::default().timeout(Duration::from_millis(0)).check(&model, &spec).unwrap();
+    assert!(expired.certify("safe", 1).unwrap_err().contains("Timeout"));
+    let report = DfsChecker::default().timeout(Duration::from_secs(3))
+        .check_with_reporter(&model, &spec, &mut |r: &Report<'_, Chain>| {
+            assert!(r.certify("safe", 1).unwrap_err().contains("Running"));
+            ControlFlow::Break(())
+        }).unwrap();
+    assert!(report.certify_all(1).unwrap_err().contains("Cancelled"));
+
+    let graph = DGraph::with_properties(vec![
+        Property::always("safe", |_, _| true),
+        Property::eventually("fair", |_, s| *s == 1),
+    ]).with_path(vec![0, 0, 1]).with_fairness(|_, a| *a == 1);
+    let done = graph.check();
+    let r = done.snapshot();
+    assert_eq!(r.certify("safe", 2), Ok(Verdict::Satisfied));
+    assert!(r.certify("fair", 2).unwrap_err().contains("fairness"));
+    assert!(r.certify_all(2).is_err());
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct Colliding(u8);
+
+impl Hash for Colliding {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0u8.hash(state);
+    }
+}
+
+struct Collision;
+
+impl Model for Collision {
+    type State = Colliding;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<Colliding> {
+        vec![Colliding(0)]
+    }
+
+    fn actions(&self, state: &Colliding, actions: &mut Vec<()>) {
+        if state.0 == 0 {
+            actions.push(());
+        }
+    }
+
+    fn next_state(&self, _: &Colliding, _: ()) -> Option<Colliding> {
+        Some(Colliding(1))
+    }
+}
+
+fn rejects_wrong_symmetry_and_fingerprint_collisions() {
+    let model = Collision;
+    let spec = Specification::new(&[
+        Property::<Collision>::always("zero", |_, s| s.0 == 0),
+        Property::sometimes("one", |_, s| s.0 == 1),
+    ]);
+    let r = model.check(&spec).unwrap();
+    r.assert_exhaustive();
+    assert_eq!(r.unique_state_count(), 1);
+    assert_eq!(r.verdict("zero"), Ok(Verdict::Satisfied));
+    assert_eq!(r.verdict("one"), Ok(Verdict::Violated));
+    assert!(r.certify("zero", 2).unwrap_err().contains("rejected"));
+    assert!(r.certify("one", 2).is_err());
+
+    let spec = Specification::new(&[Property::always("zero", |_, s| *s == 0)]);
+    let model = Chain(1);
+    let r = DfsChecker::default().symmetry_fn(|_| 0).check(&model, &spec).unwrap();
+    r.assert_properties();
+    assert!(r.certify_all(2).is_err());
+}
+
+struct Switch(Arc<AtomicBool>);
+
+impl Model for Switch {
+    type State = u8;
+    type Action = u8;
+
+    fn init_states(&self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn actions(&self, state: &u8, actions: &mut Vec<u8>) {
+        if *state == 0 {
+            actions.push(if self.0.load(Ordering::SeqCst) { 1 } else { 2 });
+        }
+    }
+
+    fn next_state(&self, _: &u8, _: u8) -> Option<u8> {
+        Some(1)
+    }
+}
+
+fn rejects_changed_evidence() {
+    let action = Arc::new(AtomicBool::new(true));
+    let goal = Arc::new(AtomicBool::new(true));
+    let enabled = Arc::clone(&goal);
+    let model = Switch(Arc::clone(&action));
+    let spec = Specification::new(&[Property::sometimes("one", move |_, s| {
+        *s == 1 && enabled.load(Ordering::SeqCst)
+    })]);
+    let r = model.check(&spec).unwrap();
+    assert_eq!(r.status(), Status::Conclusive);
+    assert_eq!(r.certify("one", 2), Ok(Verdict::Satisfied));
+    // Still leads to state 1, but the action stored in the discovery is now absent.
+    action.store(false, Ordering::SeqCst);
+    assert!(r.certify("one", 2).unwrap_err().contains("replay"));
+    action.store(true, Ordering::SeqCst);
+    goal.store(false, Ordering::SeqCst);
+    assert!(r.certify("one", 2).unwrap_err().contains("rejected"));
+}
+
+fn checks_cycles_and_triggered_suffixes() {
+    // The answer is in the prefix. The trigger recurs inside the cycle, after its start.
+    let graph = DGraph::with_property(Property::leads_to("reply", |_, s| *s == 2, |_, s| *s == 1))
+        .with_path(vec![1, 0, 2, 0]);
+    let done = graph.checker().spawn_simulation(0, UniformChooser).join();
+    assert_eq!(done.snapshot().certify("reply", 3), Ok(Verdict::Violated));
+    // Symmetry alone is insufficient evidence for a concrete cycle.
+    let graph = DGraph::with_property(Property::eventually("odd", |_, s| *s % 2 == 1))
+        .with_path(vec![0, 2, 1]);
+    let done = graph.checker().symmetry_fn(|s| *s % 2).spawn_simulation(0, UniformChooser).join();
+    assert_eq!(done.verdict("odd"), Ok(Verdict::Violated));
+    assert!(done.snapshot().certify("odd", 3).is_err());
+}
