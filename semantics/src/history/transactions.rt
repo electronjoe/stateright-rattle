@@ -1,27 +1,100 @@
 #![dialect(Rust)]
-//! Isolation anomalies of versioned transactions, from cycles in their dependency graph.
+//! Isolation anomalies of versioned transactions, from Stateright-TL's dependency graph.
+//! The translation from versions and accesses to the two edge sets is trusted.
+//! The kernel checks graph walks and invariants. G1a, P4 and Long Fork use
+//! different definitions and are outside the cycle certificate.
 
-use super::{MAX_OPERATIONS, Report, Transaction};
+use super::{History, MAX_OPERATIONS, Report, Transaction, Verdict};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 const MAX_ACCESSES: usize = 64;
+const LIMIT: &str = "at most 64 transactions and 64 accesses per transaction";
 
 /// The writer of each version of each item. Versions can have gaps, and aren't times.
 type Writers<'a> = BTreeMap<&'a str, BTreeMap<u64, usize>>;
 
-/// The successors of each transaction.
-type Graph = Vec<BTreeSet<usize>>;
+/// Sorted successor lists preserve the original search order and give the kernel edge slots.
+type Graph = Vec<Vec<usize>>;
+
+struct Dependencies {
+    flow: Graph,
+    anti: Graph,
+    all: Graph,
+}
+
+impl Dependencies {
+    /// A cycle of dependencies, exactly one antidependency, or at least one.
+    fn classes(&self) -> [(&'static str, &Graph, &Graph); 3] {
+        [
+            ("G1c", &self.flow, &self.flow),
+            ("G-single", &self.anti, &self.flow),
+            ("G2-item", &self.anti, &self.all),
+        ]
+    }
+
+    /// Check the exact witnesses that will appear in the report. An omitted
+    /// class needs a proof that no qualifying first edge can be closed.
+    fn certify(&self, report: &Report) -> Result<(), String> {
+        for (kind, first, rest) in self.classes() {
+            let mut findings = report.findings.iter().filter(|f| f.kind == kind);
+            if let Some(f) = findings.next() {
+                if findings.next().is_some() || !cycle(first, rest, &f.operations) {
+                    return Err(format!("invalid {} cycle witness", kind));
+                }
+            } else if !absent(first, rest) {
+                return Err(format!("could not establish absence of {}", kind));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn too_large(tx: &[Transaction]) -> bool {
+    tx.len() > MAX_OPERATIONS || tx.iter().any(|t| t.reads.len() + t.writes.len() > MAX_ACCESSES)
+}
 
 pub(super) fn check(tx: &[Transaction]) -> Result<Report, String> {
-    let mut large = tx.len() > MAX_OPERATIONS;
-    for t in tx {
-        large = large || t.reads.len() + t.writes.len() > MAX_ACCESSES;
+    if too_large(tx) {
+        return Ok(Report::limit(LIMIT));
     }
-    if large {
-        return Ok(Report::limit("at most 64 transactions and 64 accesses per transaction"));
+    let mut report = Report::clean();
+    let (committed, graph) = dependencies(tx, &mut report)?;
+    for (kind, first, rest) in graph.classes() {
+        find_cycle(&mut report, kind, first, rest);
     }
+    graph.certify(&report)?;
+    long_fork(tx, &committed, &mut report);
+    Ok(report)
+}
 
+/// Check the G1c, G-single and G2-item findings and their absence in a supplied
+/// transaction report. This checks cycle evidence only. It makes no claim about
+/// G1a, P4 or Long Fork, or about the translation of versions into graph edges.
+pub fn certify_transaction_cycles(history: &History, report: &Report) -> Result<(), String> {
+    let History::Transactions { operations } = history else {
+        return Err("expected a transaction history".into());
+    };
+    if too_large(operations) {
+        return Err(LIMIT.into());
+    }
+    if report.verdict == Verdict::Inconclusive || report.order.is_some() || report.reason.is_some()
+        || (report.verdict == Verdict::Verified) != report.findings.is_empty()
+    {
+        return Err("expected a conclusive transaction report".into());
+    }
+    for f in &report.findings {
+        if !matches!(f.kind, "G1c" | "G-single" | "G2-item" | "G1a" | "P4" | "Long Fork") {
+            return Err(format!("unknown transaction finding {}", f.kind));
+        }
+    }
+    let (_, graph) = dependencies(operations, &mut Report::clean())?;
+    graph.certify(report)
+}
+
+fn dependencies<'a>(
+    tx: &'a [Transaction], report: &mut Report,
+) -> Result<(Writers<'a>, Dependencies), String> {
     // Aborted writes are kept only to find G1a.
     let mut writers: Writers<'_> = BTreeMap::new();
     let mut committed: Writers<'_> = BTreeMap::new();
@@ -41,10 +114,9 @@ pub(super) fn check(tx: &[Transaction]) -> Result<Report, String> {
         }
     }
 
-    let mut report = Report::clean();
     // Dependencies (ww and wr), and antidependencies (rw).
-    let mut flow: Graph = vec![BTreeSet::new(); tx.len()];
-    let mut anti: Graph = vec![BTreeSet::new(); tx.len()];
+    let mut flow: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); tx.len()];
+    let mut anti: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); tx.len()];
     for versions in committed.values() {
         let mut last = None;
         for &w in versions.values() {
@@ -101,11 +173,10 @@ pub(super) fn check(tx: &[Transaction]) -> Result<Report, String> {
             all[i].insert(w);
         }
     }
-    find_cycle(&mut report, "G1c", &flow, &flow);
-    find_cycle(&mut report, "G-single", &anti, &flow);
-    find_cycle(&mut report, "G2-item", &anti, &all);
-    long_fork(tx, &committed, &mut report);
-    Ok(report)
+    let slots = |graph: Vec<BTreeSet<usize>>| -> Graph {
+        graph.into_iter().map(|row| row.into_iter().collect()).collect()
+    };
+    Ok((committed, Dependencies { flow: slots(flow), anti: slots(anti), all: slots(all) }))
 }
 
 /// Records the first edge of `first` that a path of `rest` closes to a cycle. The two are separate
@@ -149,6 +220,68 @@ fn shortest_path(graph: &Graph, from: usize, to: usize) -> Option<Vec<usize>> {
         }
     }
     None
+}
+
+/// A cycle lists each operation once and leaves its return to the first implicit.
+/// First check the distinguished edge as a one-hop walk, then the entire path
+/// back in the class's permitted graph. A pair can belong to both graphs.
+fn cycle(first: &Graph, rest: &Graph, operations: &[usize]) -> bool {
+    if operations.len() < 2 || operations.len() > first.len() {
+        return false;
+    }
+    let mut used = vec![false; first.len()];
+    for &id in operations {
+        if id >= used.len() || used[id] {
+            return false;
+        }
+        used[id] = true;
+    }
+    let (from, to) = (operations[0], operations[1]);
+    let Ok(slot) = first[from].binary_search(&to) else { return false; };
+    if !sr_kernel::reaches(first, &[from], from, &[(from, slot)], to) {
+        return false;
+    }
+    let mut hops = Vec::with_capacity(operations.len() - 1);
+    for i in 1..operations.len() {
+        let v = operations[i];
+        let next = operations.get(i + 1).copied().unwrap_or(from);
+        let Ok(slot) = rest[v].binary_search(&next) else { return false; };
+        hops.push((v, slot));
+    }
+    sr_kernel::reaches(rest, &[to], to, &hops, from)
+}
+
+/// For each source, take every permitted first-edge destination as a root.
+/// A closed set containing all of them and excluding the source rules out
+/// every return path. Compute a candidate independently of the BFS that
+/// selected witnesses. Only the kernel's invariant check establishes absence.
+fn absent(first: &Graph, rest: &Graph) -> bool {
+    let n = rest.len();
+    let mut allowed = vec![true; n];
+    for (from, roots) in first.iter().enumerate() {
+        if roots.is_empty() {
+            continue;
+        }
+        let mut inside = vec![false; n];
+        let mut stack = roots.clone();
+        for &root in roots {
+            inside[root] = true;
+        }
+        while let Some(v) = stack.pop() {
+            for &next in &rest[v] {
+                if !inside[next] {
+                    inside[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        allowed[from] = false;
+        if !sr_kernel::invariant(rest, roots, &inside, &allowed) {
+            return false;
+        }
+        allowed[from] = true;
+    }
+    true
 }
 
 /// Two readers that see the updates of two writers in opposite orders. The writers have no item in

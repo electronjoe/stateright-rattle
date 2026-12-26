@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+//! Independent register-history certificates. The kernel checks paths and invariants
+//! relative to this graph. The translation from operations to transitions is trusted.
+
+use super::{History, MAX_CONFIGURATIONS, MAX_OPERATIONS, Op, Operation, Report, Verdict, check_intervals};
+use std::collections::HashMap;
+
+/// Check a register report without trusting the depth-first search in `history::check`.
+/// A verified order needs only the rows along its path. A violation needs all reachable
+/// configurations. Malformed evidence, inconclusive reports and exhausted budgets are errors.
+pub fn certify_register(history: &History, report: &Report) -> Result<Verdict, String> {
+    let History::Register { initial, operations } = history else {
+        return Err("expected a register history".to_string());
+    };
+    if operations.len() > MAX_OPERATIONS {
+        return Err("cannot certify more than 64 register operations".to_string());
+    }
+    check_intervals(operations)?;
+    if report.verdict == Verdict::Inconclusive {
+        return Err("cannot certify an inconclusive register report".to_string());
+    }
+    if report.reason.is_some() {
+        return Err("unexpected reason on a conclusive register report".to_string());
+    }
+
+    let mut graph = Prefixes::new(*initial);
+    match &report.order {
+        Some(order) => {
+            if report.verdict != Verdict::Verified || !report.findings.is_empty() {
+                return Err("unexpected findings or verdict for a register order".to_string());
+            }
+            graph.verify_order(operations, order)?;
+        }
+        None => {
+            if report.verdict != Verdict::Violated || report.findings.len() != 1 {
+                return Err("expected a register order or one linearizability finding".to_string());
+            }
+            let finding = &report.findings[0];
+            if finding.kind != "linearizability"
+                || finding.operations.len() != operations.len()
+                || !finding.operations.iter().enumerate().all(|(i, op)| i == *op)
+            {
+                return Err("invalid linearizability finding".to_string());
+            }
+            graph.verify_violation(operations)?;
+        }
+    }
+    Ok(report.verdict)
+}
+
+/// The set of completed operations and the last register value determine
+/// which continuations are possible.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Configuration {
+    done: u64,
+    value: u64,
+}
+
+struct Prefixes {
+    ids: HashMap<Configuration, usize>,
+    states: Vec<Configuration>,
+    out: Vec<Vec<usize>>,
+}
+
+impl Prefixes {
+    fn new(initial: u64) -> Self {
+        let start = Configuration { done: 0, value: initial };
+        let mut ids = HashMap::new();
+        ids.insert(start, 0);
+        Prefixes { ids, states: vec![start], out: vec![Vec::new()] }
+    }
+
+    fn intern(&mut self, state: Configuration) -> Result<usize, String> {
+        if let Some(&id) = self.ids.get(&state) {
+            return Ok(id);
+        }
+        let id = self.states.len();
+        if id >= MAX_CONFIGURATIONS {
+            return Err(format!("register certificate exceeded {} configurations", MAX_CONFIGURATIONS));
+        }
+        self.ids.insert(state, id);
+        self.states.push(state);
+        self.out.push(Vec::new());
+        Ok(id)
+    }
+
+    /// Enumerate every legal next operation independently of the supplied order. A
+    /// pending operation respects real time exactly if it starts before the earliest
+    /// pending return. A return at its start time has priority, since intervals are half-open.
+    /// Only indices from the validated slice are shifted, never positions from a report.
+    fn expand(&mut self, ops: &[Operation], id: usize, select: Option<usize>) -> Result<Option<usize>, String> {
+        let Configuration { done, value } = self.states[id];
+        let mut first_end = u64::MAX;
+        for (i, op) in ops.iter().enumerate() {
+            if done & (1u64 << i) == 0 {
+                first_end = first_end.min(op.end);
+            }
+        }
+        let mut selected = None;
+        for (i, op) in ops.iter().enumerate() {
+            let bit = 1u64 << i;
+            if done & bit != 0 || op.start >= first_end {
+                continue;
+            }
+            // Reads keep the current value and must have returned it. A write always
+            // succeeds. Neither branch uses the search's SequentialSpec implementation.
+            let next = match op.op {
+                Op::Read if value != op.value => continue,
+                Op::Read => value,
+                Op::Write => op.value,
+            };
+            let target = self.intern(Configuration { done: done | bit, value: next })?;
+            if select == Some(i) {
+                selected = Some(self.out[id].len());
+            }
+            self.out[id].push(target);
+        }
+        Ok(selected)
+    }
+
+    fn verify_order(&mut self, ops: &[Operation], order: &[usize]) -> Result<(), String> {
+        if order.len() != ops.len() {
+            return Err("register order has the wrong length".to_string());
+        }
+        let mut hops = Vec::with_capacity(order.len());
+        let mut at = 0;
+        for &operation in order {
+            let Some(slot) = self.expand(ops, at, Some(operation))? else {
+                return Err(format!("illegal operation {} in register order", operation));
+            };
+            hops.push((at, slot));
+            at = self.out[at][slot];
+        }
+        if self.states[at].done.count_ones() as usize != ops.len()
+            || !sr_kernel::reaches(&self.out, &[0], 0, &hops, at)
+        {
+            return Err("kernel refused the register order".to_string());
+        }
+        Ok(())
+    }
+
+    fn verify_violation(&mut self, ops: &[Operation]) -> Result<(), String> {
+        let mut i = 0;
+        while i < self.states.len() {
+            self.expand(ops, i, None)?;
+            i += 1;
+        }
+        let unfinished: Vec<bool> = self.states.iter()
+            .map(|s| (s.done.count_ones() as usize) < ops.len()).collect();
+        if !sr_kernel::invariant(&self.out, &[0], &vec![true; unfinished.len()], &unfinished) {
+            return Err("kernel refused the linearizability violation".to_string());
+        }
+        Ok(())
+    }
+}

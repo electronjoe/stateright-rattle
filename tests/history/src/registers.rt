@@ -96,6 +96,7 @@ fn permute(events: &mut [usize; 6], depth: usize, seen: &mut usize) {
         }
         let history = History::Register { initial: 0, operations };
         let result = check(&history).unwrap();
+        assert_eq!(sr_semantics::history::certify_register(&history, &result), Ok(result.verdict));
         assert_eq!(result.verdict == Verdict::Verified, tester.is_consistent(), "{:?}", history);
         *seen += 1;
     }

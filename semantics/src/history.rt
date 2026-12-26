@@ -5,7 +5,11 @@
 //! that history only.
 
 mod json;
+mod register_certificate;
 mod transactions;
+
+pub use register_certificate::certify_register;
+pub use transactions::certify_transaction_cycles;
 
 use crate::SequentialSpec;
 use crate::register::{Register, RegisterOp, RegisterRet};

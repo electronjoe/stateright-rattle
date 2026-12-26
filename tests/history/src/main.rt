@@ -3,7 +3,9 @@
 
 mod decoding;
 mod graphs;
+mod register_certificates;
 mod registers;
+mod transaction_certificates;
 
 use sr_semantics::history::{History, Report, Verdict, check};
 
@@ -24,6 +26,8 @@ pub fn anomalies(operations: &str) -> Vec<&'static str> {
 }
 
 fn main() {
+    register_certificates::test();
+    transaction_certificates::test();
     registers::documented_examples();
     registers::register_obeys_real_time_and_returns_serialization();
     registers::register_agrees_with_streaming_oracle();

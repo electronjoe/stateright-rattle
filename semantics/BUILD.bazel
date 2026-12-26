@@ -4,6 +4,7 @@ rattle_library(
     name = "sr_semantics",
     deps = [
         "//json:sr_json",
+        "//kernel:sr_kernel",
         "@rattle//library/std",
     ],
 )

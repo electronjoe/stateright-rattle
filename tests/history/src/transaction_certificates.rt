@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+//! Check cycle evidence against the class of its first edge and the graph of its return path.
+use sr_semantics::history::{
+    Finding, History, Report, Transaction, Verdict, certify_transaction_cycles, check,
+};
+
+pub fn test() {
+    typed_edges_and_ties();
+    false_absence();
+    noncycle_findings();
+    malformed_inputs();
+    bounded_chains();
+    dense_acyclic_graph();
+}
+
+/// Each edge gets a separate item. A wr edge reads the version its
+/// source wrote. An rw edge reads zero before its target writes.
+fn graph(n: usize, flow: &[(usize, usize)], anti: &[(usize, usize)]) -> History {
+    let mut operations = vec![Transaction::default(); n];
+    for i in 0..n {
+        operations[i].writes.insert(format!("own{}", i), 1);
+    }
+    for &(from, to) in flow {
+        let key = format!("w{}-{}", from, to);
+        operations[from].writes.insert(key.clone(), 1);
+        operations[to].reads.insert(key, 1);
+    }
+    for &(from, to) in anti {
+        let key = format!("r{}-{}", from, to);
+        operations[from].reads.insert(key.clone(), 0);
+        operations[to].writes.insert(key, 1);
+    }
+    History::Transactions { operations }
+}
+
+fn checked(h: &History) -> Report {
+    let report = check(h).unwrap();
+    certify_transaction_cycles(h, &report).unwrap();
+    report
+}
+
+fn typed_edges_and_ties() {
+    // The first flow edge (0,1) cannot be closed. Two equally short
+    // returns from 2 are available. Pair (0,2) carries both edge types.
+    let h = graph(6, &[(0, 1), (0, 2), (2, 3), (2, 4), (3, 0), (4, 0)], &[(0, 2), (1, 5), (5, 1)]);
+    let report = checked(&h);
+    assert_eq!(
+        report.to_json().render(),
+        r#"{"verdict":"Violated","findings":[{"kind":"G1c","operations":[0,2,3]},{"kind":"G-single","operations":[0,2,3]},{"kind":"G2-item","operations":[0,2,3]}],"order":null,"reason":null}"#
+    );
+    let replace = |i: usize, ids: &[usize]| {
+        let mut changed = report.clone();
+        changed.findings[i].operations = ids.to_vec();
+        certify_transaction_cycles(&h, &changed).is_ok()
+    };
+    for i in 0..3 {
+        // A real alternative is accepted independently of the search's tie breaking.
+        assert!(replace(i, &[0, 2, 4]));
+        for invalid in [
+            vec![], vec![0], vec![0, 2], vec![0, 2, 1], vec![0, 3, 2], vec![0, usize::MAX],
+            vec![0, 2, 3, 0], vec![0, 2, 3, 0, 2, 3], vec![0, 2, 3, 0, 2, 3, 0],
+        ] {
+            assert!(!replace(i, &invalid), "accepted {invalid:?} for class {i}");
+        }
+        let mut omitted = report.clone();
+        omitted.findings.remove(i);
+        assert!(certify_transaction_cycles(&h, &omitted).is_err());
+        let mut duplicate = report.clone();
+        duplicate.findings.push(report.findings[i].clone());
+        assert!(certify_transaction_cycles(&h, &duplicate).is_err());
+    }
+    // Rotating to a flow-only first edge is valid for G1c alone.
+    assert!(replace(0, &[2, 3, 0]));
+    assert!(!replace(1, &[2, 3, 0]));
+    assert!(!replace(2, &[2, 3, 0]));
+    // A return using a second rw edge is valid for G2-item alone.
+    assert!(!replace(0, &[1, 5]));
+    assert!(!replace(1, &[1, 5]));
+    assert!(replace(2, &[1, 5]));
+}
+
+fn false_absence() {
+    let clean = checked(&graph(0, &[], &[]));
+    assert_eq!(clean.verdict, Verdict::Verified);
+    // For each cycle class, the final first-edge destination can reach
+    // its source. A proof using just the first destination would miss it.
+    for history in [
+        graph(5, &[(0, 1), (0, 2), (2, 3), (3, 4), (4, 0)], &[]),
+        graph(5, &[(2, 3), (3, 4), (4, 0)], &[(0, 1), (0, 2)]),
+        graph(5, &[(2, 3), (4, 0)], &[(0, 1), (0, 2), (3, 4)]),
+    ] {
+        assert_eq!(checked(&history).verdict, Verdict::Violated);
+        assert!(certify_transaction_cycles(&history, &clean).is_err());
+    }
+    // An unrelated cycle among flow edges cannot justify either class with rw.
+    let h = graph(5, &[(0, 1), (1, 0)], &[(2, 3), (3, 4)]);
+    let mut report = checked(&h);
+    assert_eq!(report.findings.len(), 1);
+    for kind in ["G-single", "G2-item"] {
+        report.findings.push(Finding { kind, operations: vec![0, 1] });
+        assert!(certify_transaction_cycles(&h, &report).is_err());
+        report.findings.pop();
+    }
+}
+
+fn noncycle_findings() {
+    // These additional findings keep their original order. Cycle certification
+    // covers only the G1c, G-single and G2-item portions of each report.
+    for (operations, kinds) in [
+        (r#"[{"writes":{"x":1},"aborted":true},{"reads":{"x":1}}]"#, vec!["G1a"]),
+        (r#"[{"reads":{"x":0},"writes":{"x":2}},{"reads":{"x":0},"writes":{"x":1}}]"#,
+         vec!["P4", "G-single", "G2-item"]),
+        (r#"[{"writes":{"x":1}},{"writes":{"y":1}},{"reads":{"x":1,"y":0}},{"reads":{"x":0,"y":1}}]"#,
+         vec!["G2-item", "Long Fork"]),
+    ] {
+        let json = format!(r#"{{"kind":"transactions","operations":{operations}}}"#);
+        let h = History::parse(&json).unwrap();
+        let report = checked(&h);
+        assert_eq!(report.findings.iter().map(|f| f.kind).collect::<Vec<_>>(), kinds);
+    }
+}
+
+fn malformed_inputs() {
+    let h = graph(2, &[(0, 1), (1, 0)], &[]);
+    let honest = checked(&h);
+    let mut unknown = honest.clone();
+    unknown.findings[0].kind = "G-other";
+    for bad in [
+        unknown,
+        Report { verdict: Verdict::Verified, ..honest.clone() },
+        Report { verdict: Verdict::Inconclusive, ..honest.clone() },
+        Report { findings: Vec::new(), ..honest.clone() },
+        Report { order: Some(vec![0]), ..honest.clone() },
+        Report { reason: Some("interrupted".into()), ..honest.clone() },
+    ] {
+        assert!(certify_transaction_cycles(&h, &bad).is_err());
+    }
+    let mut unknown_writer = Transaction::default();
+    unknown_writer.reads.insert("x".into(), 7);
+    let mut write = Transaction::default();
+    write.writes.insert("x".into(), 1);
+    for malformed in [
+        History::Register { initial: 0, operations: Vec::new() },
+        History::Transactions { operations: vec![Transaction::default()] },
+        History::Transactions { operations: vec![unknown_writer] },
+        History::Transactions { operations: vec![write.clone(), write] },
+    ] {
+        assert!(certify_transaction_cycles(&malformed, &honest).is_err());
+    }
+}
+
+/// A chain with a single return edge exercises all 64 transaction IDs.
+fn bounded_chains() {
+    let mut chain = vec![Transaction::default(); 64];
+    for i in 0..64 {
+        chain[i].writes.insert(format!("x{}", i), 1);
+        if i > 0 { chain[i].reads.insert(format!("x{}", i - 1), 1); }
+    }
+    let run = |operations| checked(&History::Transactions { operations });
+    assert_eq!(run(chain.clone()).verdict, Verdict::Verified);
+    chain[0].reads.insert("x63".into(), 1);
+    let report = run(chain.clone());
+    assert_eq!(report.verdict, Verdict::Violated);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].kind, "G1c");
+    assert_eq!(report.findings[0].operations, (0..64).collect::<Vec<_>>());
+    chain[32].aborted = true;
+    let aborted = History::Transactions { operations: chain.clone() };
+    assert_eq!(checked(&aborted).findings, [Finding { kind: "G1a", operations: vec![32, 33] }]);
+    assert!(certify_transaction_cycles(&aborted, &report).is_err());
+    chain.push(Transaction::default());
+    let large = History::Transactions { operations: chain };
+    assert_eq!(check(&large).unwrap().verdict, Verdict::Inconclusive);
+    assert!(certify_transaction_cycles(&large, &report).is_err());
+}
+
+fn dense_acyclic_graph() {
+    // Both edge types on every forward pair, exactly 64 accesses per transaction.
+    let mut operations = vec![Transaction::default(); 64];
+    for i in 0..64 {
+        operations[i].writes.insert(format!("x{i}"), 1);
+        for j in 0..64 {
+            if i != j {
+                operations[i].reads.insert(format!("x{j}"), if j < i { 1 } else { 0 });
+            }
+        }
+    }
+    let clean = checked(&History::Transactions { operations: operations.clone() });
+    assert_eq!(clean.verdict, Verdict::Verified);
+    operations[0].reads.insert("too-many".into(), 0);
+    let large = History::Transactions { operations };
+    assert_eq!(check(&large).unwrap().verdict, Verdict::Inconclusive);
+    assert!(certify_transaction_cycles(&large, &clean).is_err());
+}
