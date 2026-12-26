@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 use sr_actors::{
-    Actor, ActorModel, ActorModelAction, Envelope, Id, Network, Out, Script, model_timeout,
+    Actor, ActorModel, ActorModelAction, Envelope, Id, MessageModel, Network, Out, Script, model_timeout,
 };
 use sr_checker::Check;
 use stateright::{Expectation, Fairness, Model};
@@ -13,6 +13,7 @@ pub fn test() {
     undeliverable();
     ordered_network();
     copies_of_a_message();
+    reliable_messages();
     timers();
     choices();
     replaced_choices();
@@ -184,6 +185,50 @@ fn copies_of_a_message() {
     assert!(s.contains(">>") && !s.contains(">>>"));
     let s = sequences(Network::unordered_nonduplicating(), true);
     assert!(s.contains(">x") && s.contains("xx"));
+}
+
+fn reliable_messages() {
+    let m = MessageModel::new(vec![Twice, Twice], 0usize,
+        |_, h, _| Some(*h + 1), |_, h, _| Some(*h + 10));
+    let mut s = m.init_states().pop().unwrap();
+    assert_eq!(s.history, 20);
+    for remaining in [2, 1] {
+        assert_eq!(s.pending().len(), 1);
+        assert_eq!(s.pending()[0].1, remaining);
+        let mut actions = Vec::new();
+        m.actions(&s, &mut actions);
+        assert_eq!(actions.len(), 1);
+        let a = actions.pop().unwrap();
+        let expected = m.next_state(&s, a.clone()).unwrap();
+        let before = s.clone();
+        for accept in [false, true] {
+            let next = m.next_state_if(&mut s, a.clone(), |candidate| {
+                assert_eq!(candidate, &expected);
+                accept
+            });
+            assert_eq!(next.as_ref(), if accept { Some(&expected) } else { None });
+            assert_eq!(s, before);
+        }
+        s = expected;
+    }
+    assert_eq!(s.history, 22);
+    assert_eq!(s.actors, vec![0, 2]);
+    assert!(s.pending().is_empty());
+    let absent = ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: () };
+    assert!(m.next_state(&s, absent).is_none());
+    assert!(m.next_state(&s, ActorModelAction::Crash(Id(0))).is_none());
+
+    let picky = MessageModel::new(vec![Picky::Client { server: Id(1) }, Picky::Server],
+        (), |_, _, _| None, |_, _, _| None);
+    let mut state = picky.init_states().pop().unwrap();
+    let ignored = ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: Msg::Ignored };
+    assert!(picky.next_state_if(&mut state, ignored, |_| panic!("ignored action")).is_none());
+    assert_eq!(graph(&picky).stats().states, 2);
+}
+
+pub fn reject_timer() {
+    let model = MessageModel::new(vec![Timer], (), |_, _, _| None, |_, _, _| None);
+    model.init_states();
 }
 
 struct Timer;

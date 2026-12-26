@@ -11,6 +11,7 @@
 mod any;
 mod client;
 mod model;
+mod messages;
 pub mod memo;
 mod network;
 pub mod ordered_reliable_link;
@@ -23,6 +24,7 @@ pub mod write_once_register;
 
 pub use client::ClientState;
 pub use model::{ActorModel, ActorModelAction, model_peers, model_timeout};
+pub use messages::{MessageModel, MessageState};
 pub use network::{Envelope, Network};
 pub use spawn::{
     UdpActor, UdpChoices, UdpCodecs, UdpEvent, spawn, spawn_until, spawn_until_with_choices,

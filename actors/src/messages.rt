@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+//! Reliable unordered delivery for actors whose only commands are sends.
+//! This is the message-passing subset of Stateright's actor model.
+
+use crate::{Actor, ActorModelAction, Command, Envelope, Id, Out, react};
+use stateright::{Model, Property};
+
+/// Local states, auxiliary history and the multiset of in-flight messages.
+/// A small sorted row keeps the same delivery order as the general network.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MessageState<S, M, H> {
+    pub actors: Vec<S>,
+    pub history: H,
+    pending: Vec<(Envelope<M>, usize)>,
+}
+
+impl<S, M, H> MessageState<S, M, H> {
+    /// One entry per distinct envelope, with its remaining copy count.
+    pub fn pending(&self) -> &[(Envelope<M>, usize)] { &self.pending }
+}
+
+type Record<M, H> = fn(&(), &H, Envelope<&M>) -> Option<H>;
+
+/// A model for send-only actors on an initially empty, unordered,
+/// nonduplicating network. It omits timers, random choices, storage and
+/// crashes. Use ActorModel for those features. An unsupported command
+/// stops the check instead of silently dropping part of a transition.
+pub struct MessageModel<A: Actor<Msg: Ord>, H: Clone> {
+    actors: Vec<A>,
+    history: H,
+    incoming: Record<A::Msg, H>,
+    outgoing: Record<A::Msg, H>,
+    properties: Vec<Property<Self>>,
+}
+
+impl<A: Actor<Msg: Ord>, H: Clone> MessageModel<A, H> {
+    pub fn new(actors: Vec<A>, history: H, incoming: Record<A::Msg, H>, outgoing: Record<A::Msg, H>) -> Self {
+        MessageModel { actors, history, incoming, outgoing, properties: Vec::new() }
+    }
+
+    pub fn property(mut self, p: Property<Self>) -> Self {
+        assert!(!self.properties.iter().any(|q| q.name == p.name), "duplicate property name");
+        self.properties.push(p);
+        self
+    }
+
+    fn send(&self, history: &mut H, pending: &mut Vec<(Envelope<A::Msg>, usize)>, src: Id, out: Out<A>) {
+        for command in out.commands {
+            let Command::Send(dst, msg) = command else {
+                panic!("MessageModel requires send-only actors");
+            };
+            if let Some(h) = (self.outgoing)(&(), history, Envelope { src, dst, msg: &msg }) {
+                *history = h;
+            }
+            let sent = Envelope { src, dst, msg };
+            match pending.binary_search_by(|(e, _)| e.cmp(&sent)) {
+                Ok(i) => pending[i].1 += 1,
+                Err(i) => pending.insert(i, (sent, 1)),
+            }
+        }
+    }
+
+    fn delivery(
+        &self, s: &MessageState<A::State, A::Msg, H>,
+        action: ActorModelAction<A::Msg, A::Timer, A::Random>,
+    ) -> Option<(usize, Option<A::State>, H, Vec<(Envelope<A::Msg>, usize)>)> {
+        let ActorModelAction::Deliver { src, dst, msg } = action else { return None; };
+        let i = usize::from(dst);
+        let actor = self.actors.get(i)?;
+        let mut out = Out::new();
+        let next = react(&s.actors[i], |state| actor.on_msg(dst, state, src, msg.clone(), &mut out));
+        if next.is_none() && out.commands.is_empty() { return None; }
+        let received = Envelope { src, dst, msg };
+        let at = s.pending.binary_search_by(|(e, _)| e.cmp(&received)).ok()?;
+        let mut history = (self.incoming)(&(), &s.history, Envelope { src, dst, msg: &received.msg })
+            .unwrap_or_else(|| s.history.clone());
+        let copies = s.pending[at].1;
+        let mut pending = Vec::with_capacity(s.pending.len() + out.commands.len() - (copies == 1) as usize);
+        // Copy each retained envelope once, reserving room for the sends.
+        pending.extend_from_slice(&s.pending[..at]);
+        if copies > 1 { pending.push((received, copies - 1)); }
+        pending.extend_from_slice(&s.pending[at + 1..]);
+        self.send(&mut history, &mut pending, dst, out);
+        Some((i, next, history, pending))
+    }
+}
+
+impl<A: Actor<Msg: Ord>, H: Clone> Model for MessageModel<A, H> {
+    type State = MessageState<A::State, A::Msg, H>;
+    type Action = ActorModelAction<A::Msg, A::Timer, A::Random>;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let mut s = MessageState {
+            actors: Vec::with_capacity(self.actors.len()),
+            history: self.history.clone(),
+            pending: Vec::new(),
+        };
+        for (i, actor) in self.actors.iter().enumerate() {
+            let id = Id::from(i);
+            let mut out = Out::new();
+            s.actors.push(actor.on_start(id, &None, &mut out));
+            self.send(&mut s.history, &mut s.pending, id, out);
+        }
+        vec![s]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        actions.reserve(s.pending.len());
+        for (e, _) in &s.pending {
+            if usize::from(e.dst) < self.actors.len() {
+                actions.push(ActorModelAction::Deliver { src: e.src, dst: e.dst, msg: e.msg.clone() });
+            }
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let (i, next, history, pending) = self.delivery(s, action)?;
+        let mut actors = s.actors.clone();
+        if let Some(local) = next { actors[i] = local; }
+        Some(MessageState { actors, history, pending })
+    }
+
+    fn next_state_if(
+        &self, s: &mut Self::State, action: Self::Action, keep: impl FnOnce(&Self::State) -> bool,
+    ) -> Option<Self::State> {
+        let (i, next, history, pending) = self.delivery(s, action)?;
+        // Only the receiver can change. Probe the visited index with
+        // its new value in place before copying the rest of the actors.
+        let old = next.map(|value| std::mem::replace(&mut s.actors[i], value));
+        let old_history = std::mem::replace(&mut s.history, history);
+        let old_pending = std::mem::replace(&mut s.pending, pending);
+        let accept = keep(s);
+        let history = std::mem::replace(&mut s.history, old_history);
+        let pending = std::mem::replace(&mut s.pending, old_pending);
+        let result = if accept {
+            Some(MessageState { actors: s.actors.clone(), history, pending })
+        } else { None };
+        if let Some(old) = old { s.actors[i] = old; }
+        result
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> { self.properties.clone() }
+}

@@ -1,0 +1,3 @@
+{
+  "message-timer": "MessageModel requires send-only actors"
+}
