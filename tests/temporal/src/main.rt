@@ -17,6 +17,9 @@ mod progress;
 mod refinement;
 mod star;
 mod symmetry;
+mod exclude;
+mod verified;
+mod violations;
 mod words;
 
 fn main() {
@@ -31,6 +34,9 @@ fn main() {
     graphs::partial_graph_does_not_justify_a_pass();
     graphs::ranking();
     partial::run();
+    verified::run();
+    violations::run();
+    exclude::run();
     linear::fairness();
     linear::ltl();
     linear::state_atoms_are_evaluated_once_per_state();

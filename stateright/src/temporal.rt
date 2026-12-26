@@ -8,6 +8,7 @@ mod ctl_cert;
 mod ctl_star;
 mod dense;
 mod evidence;
+mod exclude;
 mod disk;
 mod fair;
 mod inclusion;
@@ -22,6 +23,7 @@ mod serial;
 pub mod rows;
 pub mod streett;
 mod symmetry;
+mod violations;
 
 use crate::Model;
 use std::collections::HashMap;
@@ -36,6 +38,7 @@ pub use ctl_cert::{CtlCertificate, CtlEvidence, CtlProblem};
 pub use ctl_star::{CtlStar, CtlStarCertificate, PathWitness};
 pub use dense::dense_eventually;
 pub use evidence::EvidenceValue;
+pub use exclude::Rule;
 pub use disk::{DiskGraph, DiskState};
 pub use fair::Fairness;
 pub use inclusion::{Inclusion, TraceLanguage};
@@ -44,6 +47,7 @@ pub use partial::Partial;
 pub use product::Assuming;
 pub use rows::Rows;
 pub use symmetry::Symmetry;
+pub use violations::{Coverage, Group, Step, Violations};
 
 /// Which states admit implicit stuttering?
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -258,3 +258,44 @@ where
         })
     }
 }
+
+impl Streett {
+    /// At most one accepting tour per original SCC, in least-node order.
+    /// A strong class can split it into several smaller components.
+    pub(super) fn samples(&self, workers: usize, limits: &Limits) -> Result<Vec<Lasso>, Reason> {
+        if workers == 0 { return Err(Reason::Invalid("zero workers".to_string())); }
+        // On tiny products thread startup costs more than the entire traversal.
+        let workers = if self.nodes() < 256 { 1 } else { workers };
+        let labels = partition(&self.rows, &self.hidden, workers, limits)?;
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        let mut job_of = vec![GONE; self.nodes()];
+        for v in 0..self.nodes() {
+            let least = labels[v];
+            if least == GONE || !self.rows.row(v).iter().any(|w| labels[*w as usize] == least) {
+                continue;
+            }
+            if least as usize == v {
+                job_of[v] = groups.len() as u32;
+                groups.push(Vec::new());
+            }
+            groups[job_of[least as usize] as usize].push(v as u32);
+        }
+        if groups.is_empty() { return Ok(Vec::new()); }
+        let count = workers.min(groups.len());
+        let chunk = groups.len().div_ceil(count);
+        let batches = share(groups.len().div_ceil(chunk), |i| {
+            let mut out = Vec::new();
+            for ids in &groups[i * chunk..groups.len().min((i + 1) * chunk)] {
+                limits.poll()?;
+                let parts = Components::new(&self.rows, labels.clone(), self.nodes() as u32);
+                if let Some(found) = self.search(parts, ids.clone(), None, limits)? {
+                    out.push(self.lasso(&found, limits)?);
+                }
+            }
+            Ok(out)
+        })?;
+        let mut all = Vec::new();
+        for mut batch in batches { all.append(&mut batch); }
+        Ok(all)
+    }
+}

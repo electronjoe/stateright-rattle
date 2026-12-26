@@ -514,3 +514,27 @@ impl<'g, 'm, M: Model> Assuming<'g, 'm, M> {
         }
     }
 }
+
+impl<'m, M: Model> Graph<'m, M> {
+    pub(super) fn each_violation(
+        &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>],
+        workers: usize, found: &mut dyn FnMut(Trace) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        if workers == 0 { return Err(Reason::Invalid("zero workers".to_string())); }
+        let tableau = Tableau::negated(p)?;
+        let base = self.classes(fs)?;
+        let product = self.product(&tableau, &base, &base.roots, |test, s, k| {
+            let e = &self.out[s][k];
+            test(&self.states[s], e.action.as_ref(), &self.states[e.to])
+        })?;
+        for lasso in product.graph.samples(workers, &self.limits)? {
+            self.limits.poll()?;
+            let t = product.trace(lasso);
+            if !self.fair(&t, fs) || self.holds(&t, p) != Some(false) {
+                return Err(Reason::Internal("invalid violation sample".to_string()));
+            }
+            found(t)?;
+        }
+        self.limits.poll()
+    }
+}
