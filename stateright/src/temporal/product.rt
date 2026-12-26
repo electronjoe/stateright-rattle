@@ -416,14 +416,6 @@ impl<'a, M: Model> Graph<'a, M> {
         self.decide(p, fs, workers, &tableau, &base)
     }
 
-    fn assumptions(&self, fs: &[Fairness<M::State, M::Action>], workers: usize) -> Result<Streett, Reason> {
-        let base = self.classes(fs)?;
-        if !fs.is_empty() && base.find_parallel(workers, &self.limits)?.is_none() {
-            return Err(Reason::NoFairBehavior);
-        }
-        Ok(base)
-    }
-
     fn decide(
         &self, p: &Formula<M::State, M::Action>, fs: &[Fairness<M::State, M::Action>],
         workers: usize, tableau: &Tableau<'_, M::State, M::Action>, base: &Streett,

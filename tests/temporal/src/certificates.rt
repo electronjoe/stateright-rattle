@@ -56,7 +56,41 @@ fn random(r: &mut Random) -> Streett {
     Streett { roots: vec![0], rows, strong, words: 1, enabled, taken, hidden: Vec::new() }
 }
 
+// Compare the two sufficient rejection conditions in find with the
+// independent SCC decomposition used to generate certificates.
+fn rejection_scan() {
+    let check = |g: &Streett, accepts| {
+        let limits = Limits::none();
+        assert_eq!(g.find(&limits).unwrap().is_some(), accepts);
+        let c = g.certificate(&limits).unwrap();
+        assert_eq!(c.is_none(), accepts);
+        if let Some(c) = c { assert!(g.certifies(&c)); }
+    };
+    // A weak class can be discharged by a visit to a disabled vertex.
+    // Include the high bit of a full word of obligations.
+    let mut g = Streett {
+        roots: vec![0], rows: Rows { start: vec![0, 1, 2], target: vec![1, 0] },
+        strong: vec![false; 64], words: 1, enabled: vec![1u64 << 63; 2],
+        taken: vec![0, 0], hidden: Vec::new(),
+    };
+    check(&g, false);
+    g.enabled[1] = 0;
+    check(&g, true);
+
+    // No single self-loop answers both classes, but alternating does.
+    // The exit can be taken only once and cannot by itself answer a class.
+    let mut g = Streett {
+        roots: vec![0], rows: Rows { start: vec![0, 3, 4], target: vec![0, 0, 1, 1] },
+        strong: vec![false, true], words: 1, enabled: vec![3, 3],
+        taken: vec![1, 2, 2, 2], hidden: Vec::new(),
+    };
+    check(&g, true);
+    g.taken[1] = 0;
+    check(&g, false);
+}
+
 pub fn damaged() {
+    rejection_scan();
     let mut r = Random(1);
     let limits = Limits::none();
     let (mut proved, mut refused) = (0, 0);

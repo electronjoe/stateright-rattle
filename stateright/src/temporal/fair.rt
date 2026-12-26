@@ -44,6 +44,22 @@ impl<'a, M: Model> Graph<'a, M> {
         self.classes_avoiding(fs, &[])
     }
 
+    /// Feasibility on the complete graph, before restricting it or forming a product.
+    /// A finite total graph has a reachable bottom SCC. With derived enabling,
+    /// every class enabled anywhere in that SCC has a taking edge inside it.
+    /// A tour of all its edges therefore satisfies even the strong classes.
+    /// Explicit enabling predicates can break that implication.
+    pub(super) fn assumptions(
+        &self, fs: &[Fairness<M::State, M::Action>], workers: usize,
+    ) -> Result<Streett, Reason> {
+        let base = self.classes(fs)?;
+        self.limits.poll()?;
+        if fs.iter().any(|f| f.enabled.is_some()) && base.find_parallel(workers, &self.limits)?.is_none() {
+            return Err(Reason::NoFairBehavior);
+        }
+        Ok(base)
+    }
+
     // An extra strong class, never taken, prevents recurring at an open state
     // without forbidding a finite prefix that crosses one.
     pub(super) fn classes_avoiding(
@@ -78,23 +94,21 @@ impl<'a, M: Model> Graph<'a, M> {
         strong: Vec<bool>,
         takes: impl Fn(usize, usize, &Edge<M::Action>) -> bool,
     ) -> Result<Streett, Reason> {
-        let rows = self.rows()?;
         let words = words_for(strong.len());
         let mut enabled = vec![0; self.states.len() * words];
-        let mut taken = vec![0; rows.target.len() * words];
-        if words > 0 {
-            for s in 0..self.out.len() {
-                self.limits.poll()?;
-                for k in 0..self.out[s].len() {
-                    for j in 0..strong.len() {
-                        if takes(j, s, &self.out[s][k]) {
-                            put(&mut enabled[s * words..], j, true);
-                            put(&mut taken[(rows.start[s] + k) * words..], j, true);
-                        }
+        let mut taken = vec![0; self.stats.edges * words];
+        let rows = if words == 0 {
+            self.rows()?
+        } else {
+            self.rows_with(|s, index, e| {
+                for j in 0..strong.len() {
+                    if takes(j, s, e) {
+                        put(&mut enabled[s * words..], j, true);
+                        put(&mut taken[index * words..], j, true);
                     }
                 }
-            }
-        }
+            })?
+        };
         let mut roots = Vec::new();
         for &r in &self.roots {
             roots.push(r as u32);
@@ -182,10 +196,7 @@ impl<'a, M: Model> Graph<'a, M> {
         p: impl Fn(&M::State) -> bool,
         fs: &[Fairness<M::State, M::Action>],
     ) -> Result<Verdict, Reason> {
-        let mut g = self.classes(fs)?;
-        if g.find(&self.limits)?.is_none() {
-            return Err(Reason::NoFairBehavior);
-        }
+        let mut g = self.assumptions(fs, 1)?;
         let goal = self.truth(&p)?;
         g.restrict(&goal, &self.limits)?;
         let Some(l) = g.find(&self.limits)? else {

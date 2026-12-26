@@ -310,8 +310,41 @@ impl Streett {
         Ok(None)
     }
 
+    /// Two sufficient reasons for rejection that need no component storage.
+    /// A class enabled everywhere and taken nowhere excludes every run.
+    /// If every step goes forward or stays put, every infinite run eventually
+    /// stays at one vertex. Its self-loops collectively have to answer each
+    /// class enabled there, whether strong or weak.
+    fn rejects_by_scan(&self, limits: &Limits) -> Result<bool, Reason> {
+        if self.words != 1 || !self.hidden.is_empty() { return Ok(false); }
+        let mask = if self.strong.len() == 64 { u64::MAX } else { (1u64 << self.strong.len()) - 1 };
+        let mut missing = mask;
+        let mut ordered = true;
+        for v in 0..self.nodes() {
+            limits.poll()?;
+            let mut unanswered = self.enabled[v] & mask;
+            missing &= unanswered;
+            let mut repeats = false;
+            for e in self.rows.start[v]..self.rows.start[v + 1] {
+                let w = self.rows.target[e] as usize;
+                missing &= !self.taken[e];
+                if w < v {
+                    ordered = false;
+                } else if w == v {
+                    repeats = true;
+                    unanswered &= !self.taken[e];
+                }
+            }
+            if repeats && unanswered == 0 { ordered = false; }
+            if !ordered && missing == 0 { return Ok(false); }
+        }
+        limits.poll()?;
+        Ok(true)
+    }
+
     /// An accepting run, if there is one.
     pub fn find(&self, limits: &Limits) -> Result<Option<Lasso>, Reason> {
+        if self.rejects_by_scan(limits)? { return Ok(None); }
         let (parts, todo) = self.start();
         match self.search(parts, todo, None, limits)? {
             Some(found) => Ok(Some(self.lasso(&found, limits)?)),

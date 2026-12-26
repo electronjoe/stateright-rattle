@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! Flat storage for the search algorithms: adjacency rows, bit sets and dense numbering.
 
-use super::{Graph, Limits, Reason};
+use super::{Edge, Graph, Limits, Reason};
 use crate::Model;
 
 /// The edges of node `v` are `start[v]..start[v + 1]`, and `target` holds where each one leads.
@@ -54,11 +54,19 @@ impl Rows {
 
 impl<'a, M: Model> Graph<'a, M> {
     pub(crate) fn rows(&self) -> Result<Rows, Reason> {
+        self.rows_with(|_, _, _| ())
+    }
+
+    /// Label edges as they are flattened. Pass the source and flat edge index.
+    pub(super) fn rows_with(
+        &self, mut label: impl FnMut(usize, usize, &Edge<M::Action>),
+    ) -> Result<Rows, Reason> {
         let mut rows = Rows { start: Vec::with_capacity(self.out.len() + 1), target: Vec::with_capacity(self.stats.edges) };
         rows.start.push(0);
-        for row in &self.out {
+        for (s, row) in self.out.iter().enumerate() {
             self.limits.poll()?;
             for e in row {
+                label(s, rows.target.len(), e);
                 rows.target.push(e.to as u32);
             }
             rows.close();
