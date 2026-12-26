@@ -4,7 +4,7 @@ A model checker for distributed systems, written in [Rattle](https://github.com/
 with Rust's syntax and machine-checked proofs. You describe a protocol as states and actions. The checker
 explores every reachable state and returns either a verdict or a counterexample that you can replay.
 
-This is a from-scratch port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and of the engine side
+This is a from-scratch port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) and of the engine side
 of [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0`. The Go, C, C++, Java,
 Python and JavaScript clients of the latter work with these engines unchanged.
 
@@ -67,6 +67,11 @@ graphs, a run that hits a limit gives `Inconclusive`, never a pass. The checkers
 instead: after a limit you set, their assertions cover only what was explored. Ask `is_exhaustive()`.
 
 ## How it is checked
+
+The Rust comparison engine uses the [pinned commit](tests/stateright-tl.rev) on
+[Stateright-TL’s development branch](https://github.com/ANRGUSC/stateright-tl/tree/temporal).
+To advance the comparison, update that file with the full commit ID and rerun `tests/reference.sh`.
+The six clients still come from Stateright Frontends 0.4.0.
 
 - Every verdict of the engines agrees with the Rust originals on thousands of random graphs, formulas and histories, and
   each counterexample is checked independently. The scripts are `tests/differential*.py`.

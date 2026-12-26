@@ -1,6 +1,6 @@
 # Working notes
 
-A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) `v0.4` and
+A port of [Stateright-TL](https://github.com/ANRGUSC/stateright-tl) (the `temporal` commit in `tests/stateright-tl.rev`) and
 [Stateright Frontends](https://github.com/ANRGUSC/stateright-frontends) `v0.4.0` to
 [Rattle](https://github.com/anthropics/rattle), written from scratch. x86-64 Linux only.
 

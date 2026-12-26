@@ -1,7 +1,7 @@
 # Semantics
 
 What the exact graphs and temporal checks of [`stateright/`](../stateright/src/temporal.rt) mean. The engines
-and [`frontend/`](../frontend/src/lib.rt) use the same definitions. They follow Stateright-TL `v0.4`.
+and [`frontend/`](../frontend/src/lib.rt) use the same definitions. The reference is [pinned here](../tests/stateright-tl.rev).
 
 ## The graph
 
