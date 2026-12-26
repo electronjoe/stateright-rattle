@@ -87,16 +87,23 @@ pub(super) fn put(bits: &mut [u64], i: usize, value: bool) {
 /// Numbers distinct keys in the order in which they first occur.
 pub(super) struct Ids {
     pub keys: Vec<u64>,
-    /// Open addressing. A slot holds a number plus one, or 0.
+    /// A slot holds a number plus one, or 0.
     slots: Vec<u32>,
+    direct: bool,
 }
 
 impl Ids {
     pub fn new() -> Ids {
-        Ids { keys: Vec::new(), slots: vec![0; 64] }
+        Ids { keys: Vec::new(), slots: vec![0; 64], direct: false }
     }
 
-    fn slot(&self, key: u64) -> usize {
+    /// Products often have one or two obligation sets per state. Start with two
+    /// slots per row and switch to open addressing if the pairs get wide or sparse.
+    pub fn narrow() -> Ids {
+        Ids { direct: true, ..Ids::new() }
+    }
+
+    fn hash_slot(&self, key: u64) -> usize {
         let mask = self.slots.len() - 1;
         let mixed = (key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut at = (mixed >> 32) as usize & mask;
@@ -106,25 +113,49 @@ impl Ids {
         at
     }
 
+    fn rehash(&mut self, capacity: usize) {
+        self.slots.clear();
+        self.slots.resize(capacity, 0);
+        for i in 0..self.keys.len() {
+            let at = self.hash_slot(self.keys[i]);
+            self.slots[at] = i as u32 + 1;
+        }
+    }
+
+    fn slot(&mut self, key: u64) -> usize {
+        if self.direct {
+            let (row, col) = unpair(key);
+            // A row past the buffer must fit the normal growth on insertion.
+            if col < 2 && (row < self.slots.len() / 2 || row <= self.keys.len()) {
+                return 2 * row + col;
+            }
+            self.direct = false;
+            self.rehash(self.slots.len());
+        }
+        self.hash_slot(key)
+    }
+
     /// The key's number. A new key takes the next one, unless there are `limit` keys already.
     pub fn id(&mut self, key: u64, limit: Option<usize>) -> Result<usize, Reason> {
         let at = self.slot(key);
-        if self.slots[at] != 0 {
-            return Ok(self.slots[at] as usize - 1);
+        let existing = self.slots.get(at).copied().unwrap_or(0);
+        if existing != 0 {
+            return Ok(existing as usize - 1);
         }
         let id = self.keys.len();
         if super::over(limit, id) || id >= u32::MAX as usize - 2 {
             return Err(Reason::Product);
         }
         self.keys.push(key);
-        self.slots[at] = id as u32 + 1;
         if self.keys.len() * 2 > self.slots.len() {
-            self.slots = vec![0; self.slots.len() * 2];
-            for i in 0..self.keys.len() {
-                let at = self.slot(self.keys[i]);
-                self.slots[at] = i as u32 + 1;
+            let capacity = 2 * self.slots.len();
+            if !self.direct {
+                self.rehash(capacity);
+                return Ok(id);
             }
+            self.slots.resize(capacity, 0);
         }
+        self.slots[at] = id as u32 + 1;
         Ok(id)
     }
 }

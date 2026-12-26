@@ -177,4 +177,24 @@ pub fn serial_limits() {
         }
         assert_eq!(g.check_parallel(&f, &[], 1), v);
     }
+
+    // Only at state 80 does a third obligation set appear. The delayed branch
+    // then wraps around to states numbered before the switch to hashing.
+    let mut edges = Vec::new();
+    for s in 0..96u8 { edges.push((s, (s + 1) % 96)); }
+    let m = net(&[0], &edges);
+    let late = Formula::state("late", |s: &u8| *s == 80);
+    let f = !late.and(Formula::constant(true).next()).eventually();
+    // Two full laps (waiting and discharged), the root and one next obligation.
+    let nodes = 2 * 96 + 2;
+    for limit in [nodes - 1, nodes] {
+        let limits = Limits { product_nodes: Some(limit), ..Limits::none() };
+        let Ok(g) = Graph::explore(&m, Mode::Terminal, limits) else { panic!("graph"); };
+        let v = g.check(&f, &[]);
+        if limit < nodes {
+            assert_eq!(v, Verdict::Inconclusive(Reason::Product));
+        } else {
+            assert!(g.replay(&refuted(v)));
+        }
+    }
 }

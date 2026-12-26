@@ -223,31 +223,51 @@ impl<'a, M: Model> Graph<'a, M> {
         atom: impl Fn(&Test<S, A>, usize, usize) -> bool,
     ) -> Result<Product, Reason> {
         let limits = &self.limits;
-        // The value of all atoms on each edge. Equal ones share a number.
-        let width = words_for(tableau.atoms.len());
+        // State-only formulas need just one letter per source, regardless of fanout.
+        let local = !tableau.local.contains(&false);
+        let count = if local { self.out.len() } else { base.rows.target.len() };
+        let mut letter_of: Vec<u32> = Vec::with_capacity(count);
         let mut letters: Vec<Vec<u64>> = Vec::new();
+        // For small alphabets, intern letters by their bit pattern without hashing.
+        let mut direct = if tableau.atoms.len() <= 8 {
+            vec![usize::MAX; 1usize << tableau.atoms.len()]
+        } else {
+            Vec::new()
+        };
         let mut letter_ids: HashMap<Vec<u64>, usize> = HashMap::new();
-        let mut letter_of: Vec<u32> = Vec::with_capacity(base.rows.target.len());
-        let mut bits = vec![0u64; width];
+        let mut bits = vec![0u64; words_for(tableau.atoms.len())];
         for s in 0..self.out.len() {
             limits.poll()?;
-            for k in 0..self.out[s].len() {
+            if local && self.out[s].is_empty() {
+                letter_of.push(0); // No outgoing edge will consult this entry.
+                continue;
+            }
+            let slots = if local { 1 } else { self.out[s].len() };
+            for k in 0..slots {
                 for i in 0..tableau.atoms.len() {
                     if k == 0 || !tableau.local[i] {
                         put(&mut bits, i, atom(tableau.atoms[i], s, k));
                     }
                 }
-                let id = match letter_ids.get(&bits) {
-                    Some(id) => *id,
-                    None => {
-                        letter_ids.insert(bits.clone(), letters.len());
+                let id = if !direct.is_empty() {
+                    let pattern = bits.first().copied().unwrap_or(0) as usize;
+                    if direct[pattern] == usize::MAX {
+                        direct[pattern] = letters.len();
                         letters.push(bits.clone());
-                        letters.len() - 1
                     }
+                    direct[pattern]
+                } else if let Some(id) = letter_ids.get(&bits) {
+                    *id
+                } else {
+                    letter_ids.insert(bits.clone(), letters.len());
+                    letters.push(bits.clone());
+                    letters.len() - 1
                 };
                 letter_of.push(id as u32);
             }
         }
+        drop(letter_ids);
+        drop(direct);
 
         let user = base.strong.len();
         let mut strong = base.strong.clone();
@@ -265,12 +285,12 @@ impl<'a, M: Model> Graph<'a, M> {
         let mut set_ids: HashMap<Vec<usize>, usize> = HashMap::new();
         set_ids.insert(vec![tableau.root], 0);
         // Expansions by set and letter: ranges of `moves`, which hold a set, and of `met`.
-        let mut expanded = Ids::new();
+        let mut expanded = Ids::narrow();
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut moves: Vec<usize> = Vec::new();
         let mut met: Vec<u64> = Vec::new();
 
-        let mut ids = Ids::new();
+        let mut ids = Ids::narrow();
         let mut roots = Vec::new();
         for &s in seeds {
             roots.push(ids.id(pair(s as usize, 0), limits.product_nodes)? as u32);
@@ -289,7 +309,7 @@ impl<'a, M: Model> Graph<'a, M> {
             }
             let first = base.rows.start[s];
             for e in first..base.rows.start[s + 1] {
-                let letter = letter_of[e] as usize;
+                let letter = letter_of[if local { s } else { e }] as usize;
                 let key = expanded.id(pair(set, letter), None)?;
                 if key == ranges.len() {
                     let begin = moves.len();
