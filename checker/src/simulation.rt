@@ -1,12 +1,13 @@
 #![dialect(Rust)]
 //! Random simulation. From Stateright's `simulation.rs`.
 
-use crate::Checker;
+use crate::checker::WorkerCheck;
+use crate::{Checker, ProgressReporter, Report};
 use crate::Path;
 use crate::builder::Options;
 use crate::falsify::falsifies;
 use crate::fingerprint::{Prints, fingerprint};
-use crate::shared::{Shared, start};
+use crate::shared::{ModelRef, Shared, start};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -79,33 +80,75 @@ where
     C: Chooser<M>,
 {
     let threads = options.threads;
-    let shared = Arc::new(Shared::new(model, options, threads));
+    let shared = Arc::new(Shared::new(ModelRef::Owned(model), options, threads));
     let mut handles = Vec::new();
     for t in 0..threads {
         let chooser = chooser.clone();
         let first = seed.wrapping_add(t as u64);
-        handles.push(start(&shared, move |c| {
-            // Without a start there is nothing to run. The original panics, or never ends.
-            if c.inits().is_empty() {
-                return;
-            }
-            // The first run gets the seed itself, so that it can be repeated.
-            let mut seed = first;
-            let mut seeds = Random::new(first);
-            while !c.over() {
-                run(c, &chooser, seed);
-                if c.properties.is_empty() && c.options.target_state_count.is_none() {
-                    c.skip(crate::StopReason::Simulation);
-                    return;
-                }
-                if c.enough(c.count_states()) {
-                    return;
-                }
-                seed = seeds.next();
-            }
-        }));
+        handles.push(start(&shared, move |c| work(c, chooser, first)));
     }
     Checker::new(shared, handles, false)
+}
+
+pub(crate) fn scoped<'m, M, C, R>(
+    model: &'m M,
+    options: Options<M>,
+    seed: u64,
+    chooser: C,
+    reporter: &mut R,
+) -> Report<'m, M>
+where
+    M: Model + Send + Sync,
+    M::State: Hash + Clone + PartialEq + Send,
+    M::Action: Clone + PartialEq,
+    C: Chooser<M>,
+    R: ProgressReporter<M>,
+{
+    let threads = options.threads;
+    let shared = Arc::new(Shared::new(ModelRef::Borrowed(model), options, threads));
+    let checker = WorkerCheck::new(Arc::clone(&shared), Vec::new(), false);
+    std::thread::scope(|scope| {
+        let c = &*shared;
+        for t in 0..threads {
+            let chooser = chooser.clone();
+            let first = seed.wrapping_add(t as u64);
+            scope.spawn(move || {
+                work(c, chooser, first);
+                c.end_thread();
+            });
+        }
+        checker.observe(reporter);
+    });
+    let report = checker.snapshot();
+    reporter.finish(&report);
+    report
+}
+
+fn work<M, C>(c: &Shared<M>, chooser: C, first: u64)
+where
+    M: Model,
+    M::State: Hash + Clone + PartialEq,
+    M::Action: Clone + PartialEq,
+    C: Chooser<M>,
+{
+    // Without a start there is nothing to run. The original panics, or never ends.
+    if c.inits().is_empty() {
+        return;
+    }
+    // The first run gets the seed itself, so that it can be repeated.
+    let mut seed = first;
+    let mut seeds = Random::new(first);
+    while !c.over() {
+        run(c, &chooser, seed);
+        if c.properties.is_empty() && c.options.target_state_count.is_none() {
+            c.skip(crate::StopReason::Simulation);
+            return;
+        }
+        if c.enough(c.count_states()) {
+            return;
+        }
+        seed = seeds.next();
+    }
 }
 
 /// Follows one path until it has no more steps, returns to a state or gets too deep.

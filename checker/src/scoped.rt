@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+//! Blocking, reusable checker configurations from Stateright-TL's checker.rs.
+//! Workers may borrow the model until the enclosing thread scope ends. Reports
+//! retain only the model reference, selected specification and observed results.
+
+use crate::builder::Options;
+use crate::search::{self, Order};
+use crate::{CheckerVisitor, Chooser, HasDiscoveries, ProgressReporter, Report, Representative, Specification};
+use std::hash::Hash;
+use std::ops::ControlFlow;
+use std::time::Duration;
+use stateright::Model;
+
+struct Silent;
+
+impl<M: Model> ProgressReporter<M> for Silent {
+    fn progress(&mut self, _: &Report<'_, M>) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn interval(&self) -> Option<Duration> {
+        None
+    }
+}
+
+macro_rules! configuration {
+    ($name:ident) => {
+        #[must_use]
+        pub struct $name<M: Model>(Options<M>);
+
+        impl<M: Model> Default for $name<M> {
+            fn default() -> Self {
+                $name(Options::default())
+            }
+        }
+
+        impl<M: Model> $name<M> {
+            pub fn parallel() -> Self {
+                Self::default().threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
+            }
+
+            pub fn threads(mut self, count: usize) -> Self {
+                self.0.threads = count;
+                self
+            }
+
+            pub fn target_state_count(mut self, count: usize) -> Self {
+                self.0.target_state_count = if count == 0 { None } else { Some(count) };
+                self
+            }
+
+            pub fn target_max_depth(mut self, depth: usize) -> Self {
+                self.0.target_max_depth = if depth == 0 { None } else { Some(depth) };
+                self
+            }
+
+            pub fn finish_when(mut self, when: HasDiscoveries) -> Self {
+                self.0.finish_when = when;
+                self
+            }
+
+            pub fn timeout(mut self, duration: Duration) -> Self {
+                self.0.timeout = Some(duration);
+                self
+            }
+
+            pub fn visitor(mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) -> Self {
+                self.0.set_visitor(visitor);
+                self
+            }
+
+            fn options(&self, spec: &Specification<M>) -> Result<Options<M>, String> {
+                if self.0.threads == 0 {
+                    return Err("a check needs at least one worker".to_string());
+                }
+                spec.validate()?;
+                let mut options = self.0.clone();
+                options.specification = Some(spec.clone());
+                Ok(options)
+            }
+        }
+    };
+}
+
+configuration!(BfsChecker);
+configuration!(DfsChecker);
+configuration!(Simulator);
+
+macro_rules! symmetry {
+    ($name:ident) => {
+        impl<M: Model> $name<M> {
+            pub fn symmetry(self) -> Self
+            where
+                M::State: Representative,
+            {
+                self.symmetry_fn(|s| s.representative())
+            }
+
+            pub fn symmetry_fn(mut self, representative: fn(&M::State) -> M::State) -> Self {
+                self.0.symmetry = Some(representative);
+                self
+            }
+        }
+    };
+}
+
+symmetry!(DfsChecker);
+symmetry!(Simulator);
+
+macro_rules! search_check {
+    ($name:ident, $order:expr) => {
+        impl<M: Model + Send + Sync> $name<M>
+        where
+            M::State: Hash + Clone + Send + PartialEq,
+            M::Action: Clone + PartialEq,
+        {
+            pub fn check<'m>(&self, model: &'m M, spec: &Specification<M>) -> Result<Report<'m, M>, String> {
+                self.check_with_reporter(model, spec, &mut Silent)
+            }
+
+            pub fn check_with_reporter<'m, R: ProgressReporter<M>>(
+                &self, model: &'m M, spec: &Specification<M>, reporter: &mut R,
+            ) -> Result<Report<'m, M>, String> {
+                let options = self.options(spec)?;
+                Ok(search::scoped(model, options, $order, reporter))
+            }
+        }
+    };
+}
+
+search_check!(BfsChecker, Order::Breadth);
+search_check!(DfsChecker, Order::Depth);
+
+impl<M: Model + Send + Sync> Simulator<M>
+where
+    M::State: Hash + Clone + Send + PartialEq,
+    M::Action: Clone + PartialEq,
+{
+    pub fn check<'m, C: Chooser<M>>(
+        &self, model: &'m M, spec: &Specification<M>, seed: u64, chooser: C,
+    ) -> Result<Report<'m, M>, String> {
+        self.check_with_reporter(model, spec, seed, chooser, &mut Silent)
+    }
+
+    pub fn check_with_reporter<'m, C: Chooser<M>, R: ProgressReporter<M>>(
+        &self, model: &'m M, spec: &Specification<M>, seed: u64, chooser: C, reporter: &mut R,
+    ) -> Result<Report<'m, M>, String> {
+        spec.validate_simulation()?;
+        let options = self.options(spec)?;
+        Ok(crate::simulation::scoped(model, options, seed, chooser, reporter))
+    }
+}

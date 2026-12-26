@@ -16,8 +16,34 @@ use stateright::{Expectation, Fairness, Model, Property};
 /// The indices of a path, and if it ends in a cycle, the position of the state it returns to.
 pub(crate) type Discovery = (Vec<usize>, Option<usize>);
 
-pub(crate) struct Shared<M: Model> {
-    pub model: Arc<M>,
+/// Background checks own their model. Blocking checks borrow it for a scoped search.
+pub(crate) enum ModelRef<'m, M> {
+    Owned(Arc<M>),
+    Borrowed(&'m M),
+}
+
+impl<'m, M> Clone for ModelRef<'m, M> {
+    fn clone(&self) -> Self {
+        match self {
+            ModelRef::Owned(model) => ModelRef::Owned(Arc::clone(model)),
+            ModelRef::Borrowed(model) => ModelRef::Borrowed(*model),
+        }
+    }
+}
+
+impl<'m, M> std::ops::Deref for ModelRef<'m, M> {
+    type Target = M;
+
+    fn deref(&self) -> &M {
+        match self {
+            ModelRef::Owned(model) => &**model,
+            ModelRef::Borrowed(model) => *model,
+        }
+    }
+}
+
+pub(crate) struct Shared<'m, M: Model> {
+    pub model: ModelRef<'m, M>,
     pub fairness: Vec<Fairness<M>>,
     pub options: Options<M>,
     pub properties: Vec<Property<M>>,
@@ -36,8 +62,8 @@ pub(crate) struct Shared<M: Model> {
     pub progress: ProgressWaker,
 }
 
-impl<M: Model> Shared<M> {
-    pub fn new(model: Arc<M>, mut options: Options<M>, threads: usize) -> Shared<M> {
+impl<'m, M: Model> Shared<'m, M> {
+    pub fn new(model: ModelRef<'m, M>, mut options: Options<M>, threads: usize) -> Self {
         // A timeout too long for the clock is no timeout.
         let deadline = match options.timeout {
             Some(t) => Instant::now().checked_add(t),
@@ -202,7 +228,7 @@ impl<M: Model> Shared<M> {
         self.control.stop();
     }
 
-    fn end_thread(&self) {
+    pub fn end_thread(&self) {
         self.progress.complete();
     }
 
@@ -248,7 +274,7 @@ impl<M: Model> Shared<M> {
     }
 }
 
-impl<M: Model> Shared<M>
+impl<'m, M: Model> Shared<'m, M>
 where
     M::State: Clone,
     M::Action: Clone,
@@ -273,7 +299,7 @@ where
 }
 
 /// Starts a thread that counts as running until `work` returns.
-pub(crate) fn start<M>(shared: &Arc<Shared<M>>, work: impl FnOnce(&Shared<M>) + Send + 'static) -> JoinHandle<()>
+pub(crate) fn start<M>(shared: &Arc<Shared<'static, M>>, work: impl FnOnce(&Shared<M>) + Send + 'static) -> JoinHandle<()>
 where
     M: Model + Send + Sync + 'static,
 {

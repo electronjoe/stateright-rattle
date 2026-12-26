@@ -6,7 +6,7 @@ use crate::builder::Options;
 use crate::control::Command;
 use crate::fingerprint::fingerprint;
 use crate::market::Market;
-use crate::shared::{Shared, start};
+use crate::shared::{ModelRef, Shared, start};
 use crate::table::Place;
 use crate::{Checker, Fingerprint};
 use std::collections::VecDeque;
@@ -34,7 +34,7 @@ where
 {
     options.symmetry = None;
     let threads = options.threads;
-    let shared = Arc::new(Shared::new(model, options, threads));
+    let shared = Arc::new(Shared::new(ModelRef::Owned(model), options, threads));
     let owed = shared.owed_at_first();
     let mut first = VecDeque::new();
     for (i, state) in shared.inits() {

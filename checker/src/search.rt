@@ -6,10 +6,11 @@ use crate::builder::Options;
 use crate::fingerprint::fingerprint;
 use crate::liveness;
 use crate::market::Market;
-use crate::shared::{Shared, start};
+use crate::shared::{ModelRef, Shared, start};
 use crate::table::{Spine, Steps, Trail};
 use crate::turns::{Side, Turns};
-use crate::{Checker, Fingerprint};
+use crate::{Checker, Fingerprint, ProgressReporter, Report};
+use crate::checker::WorkerCheck;
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -54,31 +55,105 @@ where
     T: Trail<Link: Send + 'static> + Send + 'static,
 {
     let threads = options.threads;
-    let shared = Arc::new(Shared::new(model, options, threads + 1));
-    let mut first = VecDeque::new();
-    for (i, state) in shared.inits() {
-        T::default().add(&shared.tables, key(&shared, &state), 0);
-        shared.states.fetch_add(1, Ordering::Relaxed);
-        first.push_back(Job { state, link: T::initial(i), depth: 1 });
-    }
-    let market: Arc<Market<T, Job<M::State, T::Link>>> = Arc::new(Market::new(threads, first));
+    let shared = Arc::new(Shared::new(ModelRef::Owned(model), options, threads + 1));
+    let market = Arc::new(initial::<M, T>(&shared));
     let turns = Arc::new(Turns::new(threads == 1));
     let mut handles = Vec::new();
     for _ in 0..threads {
         let market = Arc::clone(&market);
         let turns = Arc::clone(&turns);
-        handles.push(start(&shared, move |c| {
-            work(c, &market, &turns, order);
-            market.close();
-            turns.end();
-        }));
+        handles.push(start(&shared, move |c| traverse(c, &market, &turns, order)));
     }
-    handles.push(start(&shared, move |c| {
-        turns.wait(Side::Liveness);
-        liveness::check(c, &turns);
-        turns.end();
-    }));
+    handles.push(start(&shared, move |c| temporal(c, &turns)));
     Checker::new(shared, handles, true)
+}
+
+pub(crate) fn scoped<'m, M, R>(
+    model: &'m M,
+    options: Options<M>,
+    order: Order,
+    reporter: &mut R,
+) -> Report<'m, M>
+where
+    M: Model + Send + Sync,
+    M::State: Hash + Clone + Send,
+    M::Action: Clone,
+    R: ProgressReporter<M>,
+{
+    let threads = options.threads;
+    let shared = Arc::new(Shared::new(ModelRef::Borrowed(model), options, threads + 1));
+    let checker = WorkerCheck::new(Arc::clone(&shared), Vec::new(), true);
+    match order {
+        Order::Breadth => run_scoped::<M, R, Steps>(&checker, order, reporter),
+        Order::Depth => run_scoped::<M, R, Spine>(&checker, order, reporter),
+    }
+    let report = checker.snapshot();
+    reporter.finish(&report);
+    report
+}
+
+fn run_scoped<M, R, T>(checker: &WorkerCheck<M>, order: Order, reporter: &mut R)
+where
+    M: Model + Send + Sync,
+    M::State: Hash + Clone + Send,
+    M::Action: Clone,
+    R: ProgressReporter<M>,
+    T: Trail<Link: Send> + Send,
+{
+    let c = &*checker.shared;
+    let market = initial::<M, T>(c);
+    let turns = Turns::new(c.options.threads == 1);
+    std::thread::scope(|scope| {
+        for _ in 0..c.options.threads {
+            scope.spawn(|| {
+                traverse(c, &market, &turns, order);
+                c.end_thread();
+            });
+        }
+        scope.spawn(|| {
+            temporal(c, &turns);
+            c.end_thread();
+        });
+        checker.observe(reporter);
+    });
+}
+
+fn initial<M, T>(shared: &Shared<M>) -> Market<T, Job<M::State, T::Link>>
+where
+    M: Model,
+    M::State: Hash,
+    T: Trail,
+{
+    let mut first = VecDeque::new();
+    for (i, state) in shared.inits() {
+        T::default().add(&shared.tables, key(shared, &state), 0);
+        shared.states.fetch_add(1, Ordering::Relaxed);
+        first.push_back(Job { state, link: T::initial(i), depth: 1 });
+    }
+    Market::new(shared.options.threads, first)
+}
+
+fn traverse<M, T>(c: &Shared<M>, market: &Market<T, Job<M::State, T::Link>>, turns: &Turns, order: Order)
+where
+    T: Trail,
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    work(c, market, turns, order);
+    market.close();
+    turns.end();
+}
+
+fn temporal<M>(c: &Shared<M>, turns: &Turns)
+where
+    M: Model,
+    M::State: Hash + Clone,
+    M::Action: Clone,
+{
+    turns.wait(Side::Liveness);
+    liveness::check(c, turns);
+    turns.end();
 }
 
 fn key<M: Model>(c: &Shared<M>, state: &M::State) -> Fingerprint

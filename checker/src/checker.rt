@@ -43,24 +43,26 @@ pub enum Verdict {
     Unknown,
 }
 
+pub type Checker<M> = WorkerCheck<'static, M>;
+
 /// What the `spawn` methods of `CheckerBuilder` return. Dropping it stops the check.
 #[must_use = "checkers run on background threads, so call join or report"]
-pub struct Checker<M: Model> {
-    shared: Arc<Shared<M>>,
+pub struct WorkerCheck<'m, M: Model> {
+    pub(crate) shared: Arc<Shared<'m, M>>,
     handles: Vec<JoinHandle<()>>,
     reachability: bool,
     on_demand: bool,
 }
 
-impl<M: Model> Drop for Checker<M> {
+impl<'m, M: Model> Drop for WorkerCheck<'m, M> {
     fn drop(&mut self) {
         self.shared.abandon();
     }
 }
 
-impl<M: Model> Checker<M> {
-    pub(crate) fn new(shared: Arc<Shared<M>>, handles: Vec<JoinHandle<()>>, reachability: bool) -> Self {
-        Checker { shared, handles, reachability, on_demand: false }
+impl<'m, M: Model> WorkerCheck<'m, M> {
+    pub(crate) fn new(shared: Arc<Shared<'m, M>>, handles: Vec<JoinHandle<()>>, reachability: bool) -> Self {
+        WorkerCheck { shared, handles, reachability, on_demand: false }
     }
 
     pub(crate) fn on_demand(mut self) -> Self {
@@ -227,7 +229,7 @@ impl<M: Model> Checker<M> {
     }
 }
 
-impl<M: Model> Checker<M>
+impl<'m, M: Model> WorkerCheck<'m, M>
 where
     M::State: Clone,
     M::Action: Clone,
@@ -285,7 +287,7 @@ where
 }
 
 /// Each `assert_` method panics with the error of the `verify_` method that it is named after.
-impl<M: Model> Checker<M>
+impl<'m, M: Model> WorkerCheck<'m, M>
 where
     M::State: Clone + PartialEq + Debug + Hash,
     M::Action: Clone + PartialEq + Debug,
@@ -343,34 +345,7 @@ where
             return Err(format!("Unknown property \"{}\"", name));
         };
         let found = self.verify_any_discovery(name)?;
-        let model = self.model();
-        let mut info = "";
-        for init in model.init_states() {
-            if let Some(path) = Path::from_actions(model, init, actions) {
-                let valid = match p.expectation {
-                    Expectation::Always => !(p.condition)(model, path.last_state()),
-                    Expectation::Sometimes => (p.condition)(model, path.last_state()),
-                    Expectation::Eventually => {
-                        info = " (incorrect counterexample satisfies eventually property, or \
-                                neither ends nor ends in a fair cycle)";
-                        falsifies(model, &self.shared.fairness, p, path.steps())
-                    }
-                    Expectation::Reachable => {
-                        info = " (a path from its last state satisfies the property)";
-                        !reaches(model, path.last_state(), p.condition)
-                    }
-                };
-                if valid {
-                    return Ok(());
-                }
-            }
-        }
-        Err(format!(
-            "Invalid discovery for \"{}\"{}, but a valid one was found. found={:?}",
-            name,
-            info,
-            found.into_actions()
-        ))
+        validate_discovery(self.model(), &self.shared.fairness, p, actions, found)
     }
 
     pub fn assert_properties(&self) {
@@ -395,4 +370,45 @@ fn expect<T>(result: Result<T, String>) -> T {
         Ok(v) => v,
         Err(why) => panic!("{}", why),
     }
+}
+
+pub(crate) fn validate_discovery<M: Model>(
+    model: &M,
+    fairness: &[stateright::Fairness<M>],
+    p: &Property<M>,
+    actions: &[M::Action],
+    found: Path<M::State, M::Action>,
+) -> Result<(), String>
+where
+    M::State: Clone + PartialEq + Debug + Hash,
+    M::Action: Clone + PartialEq + Debug,
+{
+    let name = p.name;
+    let mut info = "";
+    for init in model.init_states() {
+        if let Some(path) = Path::from_actions(model, init, actions) {
+            let valid = match p.expectation {
+                Expectation::Always => !(p.condition)(model, path.last_state()),
+                Expectation::Sometimes => (p.condition)(model, path.last_state()),
+                Expectation::Eventually => {
+                    info = " (incorrect counterexample satisfies eventually property, or \
+                            neither ends nor ends in a fair cycle)";
+                    falsifies(model, fairness, p, path.steps())
+                }
+                Expectation::Reachable => {
+                    info = " (a path from its last state satisfies the property)";
+                    !reaches(model, path.last_state(), p.condition)
+                }
+            };
+            if valid {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "Invalid discovery for \"{}\"{}, but a valid one was found. found={:?}",
+        name,
+        info,
+        found.into_actions()
+    ))
 }

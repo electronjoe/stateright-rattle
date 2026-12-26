@@ -6,6 +6,8 @@ use std::sync::Arc;
 use stateright::{Fairness, Property};
 
 pub fn run() {
+    simultaneous_checks_borrow_the_same_model();
+    scoped_progress_and_cancellation();
     simultaneous_checks_share_the_same_model();
     one_model_can_be_checked_against_different_properties();
     rejects_duplicate_property_names();
@@ -74,4 +76,95 @@ fn report_retains_fairness_assumptions() {
     report.assert_discovery("one", &[2]);
     // An unfair cycle at zero would be a counterexample under the model's defaults.
     assert!(report.verify_discovery("one", &[0]).is_err());
+}
+
+struct Borrowed<'a> {
+    limit: &'a usize,
+}
+
+impl<'a> stateright::Model for Borrowed<'a> {
+    type State = usize;
+    type Action = ();
+
+    fn init_states(&self) -> Vec<usize> {
+        vec![0]
+    }
+
+    fn actions(&self, state: &usize, out: &mut Vec<()>) {
+        if *state < *self.limit {
+            out.push(());
+        }
+    }
+
+    fn next_state(&self, state: &usize, _: ()) -> Option<usize> {
+        Some(*state + 1)
+    }
+}
+
+fn simultaneous_checks_borrow_the_same_model() {
+    use sr_checker::{BfsChecker, DfsChecker, Simulator};
+
+    let limit = 8;
+    let model = Borrowed { limit: &limit };
+    let spec = Specification::new(&[
+        Property::<Borrowed<'_>>::sometimes("target", |m, s| s == m.limit),
+    ]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let report = model.check(&spec).unwrap();
+            assert!(std::ptr::eq(report.model(), &model));
+            report.assert_discovery("target", &vec![(); limit]);
+        });
+        DfsChecker::default().threads(2).symmetry_fn(|s| *s).check(&model, &spec)
+            .unwrap().assert_properties();
+    });
+    Simulator::default().check(&model, &spec, 42, UniformChooser).unwrap().assert_properties();
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let visits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&visits);
+    let bfs = BfsChecker::default().visitor(move |_: Path<usize, ()>| {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let r = bfs.check(&model, &spec).unwrap();
+    r.assert_properties();
+    assert_eq!(visits.load(Ordering::SeqCst), 9);
+    let r = bfs.check(&model, &Specification::new(&[])).unwrap();
+    r.assert_exhaustive();
+    assert_eq!(visits.load(Ordering::SeqCst), 18);
+    assert!(BfsChecker::default().threads(0).check(&model, &spec).is_err());
+
+    let mixed = Specification::new(&[
+        Property::sometimes("initial", |_, s| *s == 0),
+        Property::always_reachable("zero", |_, s| *s == 0),
+    ]);
+    let result = Simulator::default()
+        .visitor(|_: Path<usize, ()>| panic!("unexpected visit"))
+        .check_with_reporter(&model, &mixed, 42, UniformChooser,
+            &mut |_: &sr_checker::Report<'_, Borrowed<'_>>| panic!("unexpected progress"));
+    assert!(result.is_err());
+}
+
+fn scoped_progress_and_cancellation() {
+    use sr_checker::{BfsChecker, DfsChecker, Simulator, Status, StopReason};
+    let limit = usize::MAX;
+    let model = Borrowed { limit: &limit };
+    let spec = Specification::new(&[]);
+    let mut updates = 0;
+    let mut stop = |r: &sr_checker::Report<'_, Borrowed<'_>>| {
+        assert!(std::ptr::eq(r.model(), &model));
+        updates += 1;
+        std::ops::ControlFlow::Break(())
+    };
+    let timeout = std::time::Duration::from_secs(5);
+    let bfs = BfsChecker::default().timeout(timeout).check_with_reporter(&model, &spec, &mut stop).unwrap();
+    let dfs = DfsChecker::default().timeout(timeout).check_with_reporter(&model, &spec, &mut stop).unwrap();
+    let sim = Simulator::default().timeout(timeout)
+        .check_with_reporter(&model, &spec, 42, UniformChooser, &mut stop).unwrap();
+    assert_eq!(updates, 3);
+    for r in [bfs, dfs, sim] {
+        assert!(std::ptr::eq(r.model(), &model));
+        assert_eq!(r.status(), Status::Incomplete(StopReason::Cancelled));
+        assert!(r.verify_properties().is_err());
+    }
 }

@@ -12,6 +12,16 @@ use stateright::Model;
 pub trait Check: Model {
     fn checker(self) -> CheckerBuilder<Self>;
 
+    /// A blocking breadth-first check. The model may borrow data from its caller.
+    fn check<'m>(&'m self, spec: &Specification<Self>) -> Result<crate::Report<'m, Self>, String>
+    where
+        Self: Send + Sync,
+        Self::State: Hash + Clone + Send + PartialEq,
+        Self::Action: Clone + PartialEq,
+    {
+        crate::BfsChecker::default().check(self, spec)
+    }
+
     /// All transitions that the model does not ignore, in enumeration order.
     fn next_steps(&self, state: &Self::State) -> Vec<(Self::Action, Self::State)>
     where
@@ -55,10 +65,48 @@ pub(crate) struct Options<M: Model> {
     pub target_max_depth: Option<usize>,
     pub threads: usize,
     /// A closure, since Rattle can't call a `dyn CheckerVisitor<M>`, whose method takes an `M::State`.
-    pub visitor: Option<Box<dyn Fn(&M, Path<M::State, M::Action>) + Send + Sync>>,
+    pub visitor: Option<Arc<Box<dyn Fn(&M, Path<M::State, M::Action>) + Send + Sync>>>,
     pub finish_when: HasDiscoveries,
     pub timeout: Option<Duration>,
     pub specification: Option<Specification<M>>,
+}
+
+impl<M: Model> Default for Options<M> {
+    fn default() -> Self {
+        Options {
+            symmetry: None,
+            target_state_count: None,
+            target_max_depth: None,
+            threads: 1,
+            visitor: None,
+            finish_when: HasDiscoveries::All,
+            timeout: None,
+            specification: None,
+        }
+    }
+}
+
+impl<M: Model> Clone for Options<M> {
+    fn clone(&self) -> Self {
+        Options {
+            symmetry: self.symmetry,
+            target_state_count: self.target_state_count,
+            target_max_depth: self.target_max_depth,
+            threads: self.threads,
+            visitor: self.visitor.clone(),
+            finish_when: self.finish_when.clone(),
+            timeout: self.timeout,
+            specification: self.specification.clone(),
+        }
+    }
+}
+
+impl<M: Model> Options<M> {
+    pub fn set_visitor(&mut self, visitor: impl CheckerVisitor<M> + Send + Sync + 'static) {
+        self.visitor = Some(Arc::new(Box::new(move |model: &M, path: Path<M::State, M::Action>| {
+            visitor.visit(model, path)
+        })));
+    }
 }
 
 /// How to check a model. Each `spawn` method starts threads and returns at once.
@@ -74,17 +122,7 @@ impl<M: Model> CheckerBuilder<M> {
 
     /// Use the same model instance for simultaneous searches and separate specifications.
     pub fn shared(model: Arc<M>) -> Self {
-        let options = Options {
-            symmetry: None,
-            target_state_count: None,
-            target_max_depth: None,
-            threads: 1,
-            visitor: None,
-            finish_when: HasDiscoveries::All,
-            timeout: None,
-            specification: None,
-        };
-        CheckerBuilder { model, options }
+        CheckerBuilder { model, options: Options::default() }
     }
 
     /// Replace the model's specification for this check only.
@@ -145,9 +183,7 @@ impl<M: Model> CheckerBuilder<M> {
     where
         M: 'static,
     {
-        self.options.visitor = Some(Box::new(move |model: &M, path: Path<M::State, M::Action>| {
-            visitor.visit(model, path)
-        }));
+        self.options.set_visitor(visitor);
         self
     }
 

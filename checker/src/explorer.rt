@@ -54,7 +54,7 @@ where
 pub struct View<'a, M: Model> {
     model: &'a M,
     properties: &'a [Property<M>],
-    checker: Option<&'a Checker<M>>,
+    checker: Option<&'a crate::checker::WorkerCheck<'a, M>>,
     name: &'a str,
 }
 

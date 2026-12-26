@@ -3,7 +3,9 @@
 //! The Rattle checker already owns the workers. A single condition variable coordinates
 //! completion, periodic updates and explicit requests without retaining a model in the waker.
 
-use crate::{Checker, DiscoveryClassification, Path, Specification, Status, Verdict};
+use crate::checker::WorkerCheck;
+use crate::shared::ModelRef;
+use crate::{DiscoveryClassification, Path, Specification, Status, Verdict};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex};
@@ -75,7 +77,9 @@ impl ProgressWaker {
 /// A snapshot on the calling thread. Worker updates after capture do not change the verdicts,
 /// counts or discovery paths visible in the callback.
 pub struct Report<'a, M: Model> {
-    checker: &'a Checker<M>,
+    model: ModelRef<'a, M>,
+    specification: Specification<M>,
+    reachability: bool,
     status: Status,
     states: usize,
     unique: usize,
@@ -87,11 +91,11 @@ pub struct Report<'a, M: Model> {
 
 impl<'a, M: Model> Report<'a, M> {
     pub fn model(&self) -> &M {
-        self.checker.model()
+        &self.model
     }
 
     pub fn specification(&self) -> Specification<M> {
-        self.checker.specification()
+        self.specification.clone()
     }
 
     pub fn status(&self) -> Status {
@@ -99,7 +103,7 @@ impl<'a, M: Model> Report<'a, M> {
     }
 
     pub fn checks_reachability(&self) -> bool {
-        self.checker.checks_reachability()
+        self.reachability
     }
 
     pub fn state_count(&self) -> usize {
@@ -172,7 +176,12 @@ where
     }
 
     pub fn discovery_classification(&self, name: &str) -> Option<DiscoveryClassification> {
-        self.checker.discovery_classification(name)
+        let p = self.specification.properties.iter().find(|p| p.name == name)?;
+        Some(if p.expectation.discovery_is_failure() {
+            DiscoveryClassification::Counterexample
+        } else {
+            DiscoveryClassification::Example
+        })
     }
 
     pub fn assert_any_discovery(&self, name: &str) -> Path<M::State, M::Action> {
@@ -201,12 +210,12 @@ impl<M: Model, F: FnMut(&Report<'_, M>) -> ControlFlow<()>> ProgressReporter<M> 
     }
 }
 
-impl<M: Model> Checker<M>
+impl<'m, M: Model> WorkerCheck<'m, M>
 where
     M::State: Clone,
     M::Action: Clone,
 {
-    pub fn snapshot(&self) -> Report<'_, M> {
+    pub fn snapshot(&self) -> Report<'m, M> {
         let status = self.status();
         let paths = self.discoveries();
         let mut verdicts = BTreeMap::new();
@@ -215,7 +224,9 @@ where
             verdicts.insert(p.name, v);
         }
         Report {
-            checker: self,
+            model: self.shared.model.clone(),
+            specification: self.specification(),
+            reachability: self.checks_reachability(),
             status,
             states: self.state_count(),
             unique: self.unique_state_count(),
@@ -227,6 +238,13 @@ where
     }
 
     pub fn check_with_reporter<R: ProgressReporter<M>>(self, reporter: &mut R) -> Self {
+        self.observe(reporter);
+        let done = self.join();
+        reporter.finish(&done.snapshot());
+        done
+    }
+
+    pub(crate) fn observe<R: ProgressReporter<M>>(&self, reporter: &mut R) {
         let waker = self.progress_waker();
         reporter.set_waker(waker.clone());
         while !waker.has_ended() {
@@ -240,9 +258,6 @@ where
             }
             waker.wait(reporter.interval());
         }
-        let done = self.join();
-        reporter.finish(&done.snapshot());
-        done
     }
 }
 
@@ -252,10 +267,13 @@ where
     M::Action: Clone + PartialEq + std::fmt::Debug,
 {
     pub fn verify_discovery(&self, name: &str, actions: &[M::Action]) -> Result<(), String> {
-        if !self.paths.contains_key(name) {
+        let Some(p) = self.specification.properties.iter().find(|p| p.name == name) else {
+            return Err(format!("Unknown property {:?}", name));
+        };
+        let Some(found) = self.discovery(name) else {
             return Err(format!("Discovery for {:?} not found", name));
-        }
-        self.checker.verify_discovery(name, actions)
+        };
+        crate::checker::validate_discovery(self.model(), &self.specification.assuming, p, actions, found)
     }
 
     pub fn assert_discovery(&self, name: &str, actions: &[M::Action]) {
