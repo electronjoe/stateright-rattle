@@ -117,6 +117,10 @@ fn action_order_and_crashes() {
         select("x", 6), select("z", 2), select("z", 4),
     ];
     let mut alternate = s.clone();
+    assert!(alternate.timers_set[0].cancel(&5));
+    assert!(s.timers_set[0].contains(&5));
+    assert!(alternate.timers_set[0].set(2));
+    assert!(!s.timers_set[0].contains(&2));
     alternate.timers_set[0] = [1, 5, 7].into_iter().collect();
     alternate.random_choices[0].map.clear();
     alternate.random_choices[0].insert("x".into(), vec![6]);

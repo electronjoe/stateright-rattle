@@ -207,7 +207,7 @@ where
         let mut state = ActorModelState {
             actor_states: Vec::with_capacity(n),
             network: self.init_network.clone(),
-            timers_set: vec![Timers::new(); n],
+            timers_set: vec![Timers::for_model(); n],
             random_choices: vec![RandomChoices::default(); n],
             crashed: vec![false; n],
             history: self.init_history.clone(),
