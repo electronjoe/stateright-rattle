@@ -38,11 +38,12 @@ pub struct Id(pub u64);
 impl Id {
     /// The first `n` identifiers.
     pub fn first(n: usize) -> Vec<Id> {
-        let mut ids = Vec::new();
-        for i in 0..n {
-            ids.push(Id::from(i));
-        }
-        ids
+        Self::vec_from(0..n)
+    }
+
+    /// Collect identifiers from model indices or socket addresses.
+    pub fn vec_from<T: Into<Id>>(ids: impl IntoIterator<Item = T>) -> Vec<Id> {
+        ids.into_iter().map(|id| id.into()).collect()
     }
 }
 
@@ -87,6 +88,14 @@ impl<A: Actor> Out<A> {
         Out { commands: Vec::new() }
     }
 
+    /// Move a nested actor's commands into this reaction, preserving their order.
+    pub fn append<B>(&mut self, other: &mut Out<B>)
+    where
+        B: Actor<Msg = A::Msg, Timer = A::Timer, Random = A::Random, Storage = A::Storage>,
+    {
+        self.commands.append(&mut other.commands);
+    }
+
     /// Lets an actor inside this one add its commands, if it has the same types of them.
     pub fn nest<B, T>(&mut self, react: impl FnOnce(&mut Out<B>) -> T) -> T
     where
@@ -109,7 +118,7 @@ impl<A: Actor> Out<A> {
         self.commands.push(Command::Send(recipient, msg));
     }
 
-    pub fn broadcast(&mut self, recipients: &[Id], msg: &A::Msg) {
+    pub fn broadcast<'a>(&mut self, recipients: impl IntoIterator<Item = &'a Id>, msg: &A::Msg) {
         for &recipient in recipients {
             self.send(recipient, msg.clone());
         }
@@ -117,11 +126,11 @@ impl<A: Actor> Out<A> {
 
     /// Branches over `choices`, and replaces an earlier choice under `key` that wasn't taken yet.
     /// See [`Actor::on_random`].
-    pub fn choose_random(&mut self, key: &str, choices: Vec<A::Random>) {
-        self.commands.push(Command::ChooseRandom(key.to_string(), choices));
+    pub fn choose_random(&mut self, key: impl Into<String>, choices: Vec<A::Random>) {
+        self.commands.push(Command::ChooseRandom(key.into(), choices));
     }
 
-    pub fn remove_random(&mut self, key: &str) {
+    pub fn remove_random(&mut self, key: impl Into<String>) {
         self.choose_random(key, Vec::new());
     }
 
@@ -137,6 +146,49 @@ impl<A: Actor> Out<A> {
             _ => false,
         }
     }
+}
+
+impl<A: Actor> Default for Out<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: Actor> Debug for Out<A> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.commands.fmt(f)
+    }
+}
+
+impl<A: Actor> std::ops::Deref for Out<A> {
+    type Target = [Command<A::Msg, A::Timer, A::Random, A::Storage>];
+    fn deref(&self) -> &Self::Target {
+        self.commands.as_slice()
+    }
+}
+
+impl<A: Actor> IntoIterator for Out<A> {
+    type Item = Command<A::Msg, A::Timer, A::Random, A::Storage>;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.commands.into_iter()
+    }
+}
+
+impl<A: Actor> FromIterator<Command<A::Msg, A::Timer, A::Random, A::Storage>> for Out<A> {
+    fn from_iter<I: IntoIterator<Item = Command<A::Msg, A::Timer, A::Random, A::Storage>>>(items: I) -> Self {
+        Out { commands: Vec::from_iter(items) }
+    }
+}
+
+/// A reaction that retained its borrowed state and emitted no commands.
+pub fn is_no_op<A: Actor>(state: &Cow<A::State>, out: &Out<A>) -> bool {
+    matches!(state, Cow::Borrowed(_)) && out.commands.is_empty()
+}
+
+/// A reaction whose only effect was to rearm the same timer.
+pub fn is_no_op_with_timer<A: Actor>(state: &Cow<A::State>, out: &Out<A>, timer: &A::Timer) -> bool {
+    matches!(state, Cow::Borrowed(_)) && out.only_renews(timer)
 }
 
 /// [`Out::nest`] for commands alone. Unlike a caller of that, a generic caller needs no proof that
@@ -241,4 +293,25 @@ impl<Msg: Clone + Debug + Ord + Hash> Actor for Script<Msg> {
 /// How many nodes make a majority of a cluster.
 pub fn majority(cluster_size: usize) -> usize {
     cluster_size / 2 + 1
+}
+
+/// All peers in the supplied order, excluding every occurrence of the caller.
+pub fn peer_ids<'a, T: PartialEq + 'a>(
+    own: T,
+    ids: impl IntoIterator<Item = &'a T>,
+) -> impl Iterator<Item = &'a T> {
+    ids.into_iter().filter(move |id| **id != own)
+}
+
+/// Whether a model explicitly explores losing messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossyNetwork {
+    Yes,
+    No,
+}
+
+impl<A: Actor, C, H: Clone> ActorModel<A, C, H> {
+    pub fn lossy_network(self, loss: LossyNetwork) -> Self {
+        self.lossy(loss == LossyNetwork::Yes)
+    }
 }
