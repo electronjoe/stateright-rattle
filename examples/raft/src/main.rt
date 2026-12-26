@@ -23,7 +23,7 @@ fn raft(args: &mut Args) -> Result<(), String> {
             let depth = args.next_or(12)?;
             let network = args.next_or(Network::unordered_nonduplicating())?;
             println!("Model checking Raft with {} servers.", servers);
-            model(servers, network)
+            raft_model::cached_model(servers, network)
                 .checker()
                 .target_max_depth(depth)
                 .threads(example_cli::threads())

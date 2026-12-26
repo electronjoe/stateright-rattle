@@ -318,14 +318,48 @@ fn paxos() {
 }
 
 fn raft() {
-    use raft_model::model;
+    use raft_model::{Role, model};
+    use std::sync::Arc;
+    use test_support::property;
 
-    let check = |servers, network, depth| {
-        let checker = model(servers, network).checker().target_max_depth(depth).spawn_bfs().join();
+    // Search normally finds no safety violation. Exercise conflicting
+    // terms and applied messages directly as well as comparing the runs.
+    let m = model(3, Network::ordered());
+    let mut s = m.init_states().pop().unwrap();
+    let election = property(&m, "Election Safety");
+    for i in 0..3 {
+        let node = Arc::make_mut(&mut s.actor_states[i]);
+        node.current_role = Role::Leader;
+        node.current_term = i + 1;
+    }
+    assert!((election.condition)(&m, &s));
+    for duplicate in [1, 2] {
+        Arc::make_mut(&mut s.actor_states[2]).current_term = duplicate;
+        assert!(!(election.condition)(&m, &s));
+    }
+    let agreement = property(&m, "State Machine Safety");
+    for (i, n) in [(0, 1), (1, 3), (2, 2)] {
+        Arc::make_mut(&mut s.actor_states[i]).delivered_messages = vec![vec![1]; n];
+    }
+    assert!((agreement.condition)(&m, &s));
+    // The mismatch is beyond the shortest log, but shared by the other two.
+    Arc::make_mut(&mut s.actor_states[2]).delivered_messages[1] = vec![2];
+    assert!(!(agreement.condition)(&m, &s));
+
+    let check = |servers, network: Network<raft_model::RaftMessage>, depth| {
+        let checker = model(servers, network.clone()).checker().target_max_depth(depth).spawn_bfs().join();
+        let cached = raft_model::cached_model(servers, network)
+            .checker().target_max_depth(depth).spawn_bfs().join();
+        assert_eq!(counts(&cached), counts(&checker));
+        for name in ["Election Safety", "State Machine Safety", "Election Liveness", "Log Liveness"] {
+            assert_eq!(cached.discovery(name).map(|p| p.into_actions()),
+                checker.discovery(name).map(|p| p.into_actions()));
+        }
         assert!(checker.discovery("Election Safety").is_none());
         assert!(checker.discovery("State Machine Safety").is_none());
         checker
     };
+    check(2, Network::ordered(), 7);
     let checker = check(2, Network::unordered_duplicating(), 7);
     assert!(checker.unique_state_count() == 1_360);
 

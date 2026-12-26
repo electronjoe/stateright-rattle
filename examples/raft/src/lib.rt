@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 //! The Raft consensus algorithm, with crashes. Ported from Stateright's `examples/raft.rs`.
 
+use sr_actors::memo::{Local, Memoized};
 use sr_actors::{Actor, ActorModel, Id, Network, Out, model_timeout};
 use stateright::Expectation;
 use std::borrow::Cow;
@@ -318,37 +319,72 @@ impl Actor for RaftActor {
 
 /// The terms have no bound, so nor has the model. Limit the depth.
 pub fn model(server_count: usize, network: Network<RaftMessage>) -> ActorModel<RaftActor> {
-    let mut model = ActorModel::new((), ()).max_crashes(server_count.saturating_sub(1) / 2);
+    build(server_count, network, |a| a)
+}
+
+/// The same protocol and properties, reusing local reactions across global states.
+pub fn cached_model(server_count: usize, network: Network<RaftMessage>) -> ActorModel<Memoized<RaftActor>> {
+    build(server_count, network, |a| Memoized::new(a, 128).with_timeouts(64))
+}
+
+trait Replica {
+    fn node(&self) -> &NodeState;
+}
+
+impl Replica for NodeState {
+    fn node(&self) -> &NodeState { self }
+}
+
+impl Replica for Local<NodeState> {
+    fn node(&self) -> &NodeState { self }
+}
+
+fn build<A>(
+    server_count: usize, network: Network<RaftMessage>, wrap: impl Fn(RaftActor) -> A,
+) -> ActorModel<A>
+where
+    A: Actor<Msg = RaftMessage, Timer = RaftTimer> + 'static,
+    A::State: Replica,
+{
+    let mut model = ActorModel::<A>::new((), ()).max_crashes(server_count.saturating_sub(1) / 2);
     for _ in 0..server_count {
-        model = model.actor(RaftActor { nodes: server_count });
+        model = model.actor(wrap(RaftActor { nodes: server_count }));
     }
     model
         .init_network(network)
         .property(Expectation::Sometimes, "Election Liveness", |_, state| {
-            state.actor_states.iter().any(|s| s.current_role == Role::Leader)
+            state.actor_states.iter().any(|s| s.node().current_role == Role::Leader)
         })
         .property(Expectation::Sometimes, "Log Liveness", |_, state| {
-            state.actor_states.iter().any(|s| s.commit_length > 0)
+            state.actor_states.iter().any(|s| s.node().commit_length > 0)
         })
-        // A term has at most one leader.
+        // A term has at most one leader. Avoid allocating a set when
+        // there is just one leader, as in most snapshots.
         .property(Expectation::Always, "Election Safety", |_, state| {
-            let mut terms = BTreeSet::new();
+            let mut first = None;
+            let mut others = BTreeSet::new();
             for s in &state.actor_states {
-                if s.current_role == Role::Leader && !terms.insert(s.current_term) {
-                    return false;
+                let node = s.node();
+                if node.current_role != Role::Leader { continue; }
+                if let Some(term) = first {
+                    if term == node.current_term || !others.insert(node.current_term) {
+                        return false;
+                    }
+                } else {
+                    first = Some(node.current_term);
                 }
             }
             true
         })
-        // No two servers apply different entries at the same position.
+        // A collection of logs agrees at all shared positions iff each
+        // is a prefix of a longest one. Check this invariant as we scan.
         .property(Expectation::Always, "State Machine Safety", |_, state| {
-            for a in &state.actor_states {
-                for b in &state.actor_states {
-                    let common = a.delivered_messages.len().min(b.delivered_messages.len());
-                    if a.delivered_messages[..common] != b.delivered_messages[..common] {
-                        return false;
-                    }
-                }
+            let mut longest: &[Vec<u8>] = &[];
+            for s in &state.actor_states {
+                let applied = s.node().delivered_messages.as_slice();
+                let common = longest.len().min(applied.len());
+                if longest[..common] != applied[..common] { return false; }
+                if applied.len() > longest.len() { longest = applied; }
             }
             true
         })
