@@ -2,20 +2,20 @@
 //! Port of Stateright's `HashableHashMap` and `HashableHashSet`: equal collections have equal
 //! hashes, however they were built. Entries are hashed one by one and the sorted hashes are hashed.
 //!
-//! Unlike the originals, they iterate in the same order in each run, since the seed is fixed.
+//! By default iteration is repeatable. A caller can supply its own hash builder.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, FoldState, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 
 #[derive(Clone)]
-pub struct HashableHashSet<V>(HashSet<V>);
+pub struct HashableHashSet<V, S = FoldState>(HashSet<V, S>);
 
 #[derive(Clone)]
-pub struct HashableHashMap<K, V>(HashMap<K, V>);
+pub struct HashableHashMap<K, V, S = FoldState>(HashMap<K, V, S>);
 
 /// A `Vec` hashes its length first, so adjacent collections keep the boundary between them.
 fn sorted(mut hashes: Vec<u64>) -> Vec<u64> {
@@ -39,39 +39,49 @@ impl<V> HashableHashSet<V> {
     }
 }
 
-impl<V> Default for HashableHashSet<V> {
-    fn default() -> Self {
-        HashableHashSet::new()
+impl<V, S> HashableHashSet<V, S> {
+    pub fn with_hasher(hasher: S) -> Self {
+        HashableHashSet(HashSet::with_hasher(hasher))
+    }
+
+    pub fn with_capacity_and_hasher(capacity: usize, hasher: S) -> Self {
+        HashableHashSet(HashSet::with_capacity_and_hasher(capacity, hasher))
     }
 }
 
-impl<V: Debug> Debug for HashableHashSet<V> {
+impl<V, S: Default> Default for HashableHashSet<V, S> {
+    fn default() -> Self {
+        HashableHashSet(HashSet::default())
+    }
+}
+
+impl<V: Debug, S> Debug for HashableHashSet<V, S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl<V> Deref for HashableHashSet<V> {
-    type Target = HashSet<V>;
+impl<V, S> Deref for HashableHashSet<V, S> {
+    type Target = HashSet<V, S>;
 
-    fn deref(&self) -> &HashSet<V> {
+    fn deref(&self) -> &HashSet<V, S> {
         &self.0
     }
 }
 
-impl<V> DerefMut for HashableHashSet<V> {
-    fn deref_mut(&mut self) -> &mut HashSet<V> {
+impl<V, S> DerefMut for HashableHashSet<V, S> {
+    fn deref_mut(&mut self) -> &mut HashSet<V, S> {
         &mut self.0
     }
 }
 
-impl<V: Hash + Eq> FromIterator<V> for HashableHashSet<V> {
+impl<V: Hash + Eq, S: BuildHasher + Default> FromIterator<V> for HashableHashSet<V, S> {
     fn from_iter<I: IntoIterator<Item = V>>(items: I) -> Self {
         HashableHashSet(HashSet::from_iter(items))
     }
 }
 
-impl<'a, V> IntoIterator for &'a HashableHashSet<V> {
+impl<'a, V, S> IntoIterator for &'a HashableHashSet<V, S> {
     type Item = &'a V;
     type IntoIter = std::collections::hash_set::Iter<'a, V>;
 
@@ -80,7 +90,7 @@ impl<'a, V> IntoIterator for &'a HashableHashSet<V> {
     }
 }
 
-impl<V: Hash> Hash for HashableHashSet<V> {
+impl<V: Hash, S> Hash for HashableHashSet<V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let mut hashes = Vec::with_capacity(self.0.len());
         for v in &self.0 {
@@ -90,22 +100,22 @@ impl<V: Hash> Hash for HashableHashSet<V> {
     }
 }
 
-impl<V: Hash + Eq> PartialEq for HashableHashSet<V> {
+impl<V: Hash + Eq, S: BuildHasher> PartialEq for HashableHashSet<V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<V: Hash + Eq> Eq for HashableHashSet<V> {}
+impl<V: Hash + Eq, S: BuildHasher> Eq for HashableHashSet<V, S> {}
 
 /// By hash, so the order means nothing but is the same in each run.
-impl<V: Hash + Eq> Ord for HashableHashSet<V> {
+impl<V: Hash + Eq, S: BuildHasher> Ord for HashableHashSet<V, S> {
     fn cmp(&self, other: &Self) -> Ordering {
         hash_of(self).cmp(&hash_of(other))
     }
 }
 
-impl<V: Hash + Eq> PartialOrd for HashableHashSet<V> {
+impl<V: Hash + Eq, S: BuildHasher> PartialOrd for HashableHashSet<V, S> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -121,39 +131,49 @@ impl<K, V> HashableHashMap<K, V> {
     }
 }
 
-impl<K, V> Default for HashableHashMap<K, V> {
-    fn default() -> Self {
-        HashableHashMap::new()
+impl<K, V, S> HashableHashMap<K, V, S> {
+    pub fn with_hasher(hasher: S) -> Self {
+        HashableHashMap(HashMap::with_hasher(hasher))
+    }
+
+    pub fn with_capacity_and_hasher(capacity: usize, hasher: S) -> Self {
+        HashableHashMap(HashMap::with_capacity_and_hasher(capacity, hasher))
     }
 }
 
-impl<K: Debug, V: Debug> Debug for HashableHashMap<K, V> {
+impl<K, V, S: Default> Default for HashableHashMap<K, V, S> {
+    fn default() -> Self {
+        HashableHashMap(HashMap::default())
+    }
+}
+
+impl<K: Debug, V: Debug, S> Debug for HashableHashMap<K, V, S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl<K, V> Deref for HashableHashMap<K, V> {
-    type Target = HashMap<K, V>;
+impl<K, V, S> Deref for HashableHashMap<K, V, S> {
+    type Target = HashMap<K, V, S>;
 
-    fn deref(&self) -> &HashMap<K, V> {
+    fn deref(&self) -> &HashMap<K, V, S> {
         &self.0
     }
 }
 
-impl<K, V> DerefMut for HashableHashMap<K, V> {
-    fn deref_mut(&mut self) -> &mut HashMap<K, V> {
+impl<K, V, S> DerefMut for HashableHashMap<K, V, S> {
+    fn deref_mut(&mut self) -> &mut HashMap<K, V, S> {
         &mut self.0
     }
 }
 
-impl<K: Hash + Eq, V> FromIterator<(K, V)> for HashableHashMap<K, V> {
+impl<K: Hash + Eq, V, S: BuildHasher + Default> FromIterator<(K, V)> for HashableHashMap<K, V, S> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(items: I) -> Self {
         HashableHashMap(HashMap::from_iter(items))
     }
 }
 
-impl<'a, K, V> IntoIterator for &'a HashableHashMap<K, V> {
+impl<'a, K, V, S> IntoIterator for &'a HashableHashMap<K, V, S> {
     type Item = (&'a K, &'a V);
     type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
 
@@ -162,7 +182,7 @@ impl<'a, K, V> IntoIterator for &'a HashableHashMap<K, V> {
     }
 }
 
-impl<K: Hash, V: Hash> Hash for HashableHashMap<K, V> {
+impl<K: Hash, V: Hash, S> Hash for HashableHashMap<K, V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let mut hashes = Vec::with_capacity(self.0.len());
         for entry in &self.0 {
@@ -172,22 +192,22 @@ impl<K: Hash, V: Hash> Hash for HashableHashMap<K, V> {
     }
 }
 
-impl<K: Hash + Eq, V: PartialEq> PartialEq for HashableHashMap<K, V> {
+impl<K: Hash + Eq, V: PartialEq, S: BuildHasher> PartialEq for HashableHashMap<K, V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<K: Hash + Eq, V: Eq> Eq for HashableHashMap<K, V> {}
+impl<K: Hash + Eq, V: Eq, S: BuildHasher> Eq for HashableHashMap<K, V, S> {}
 
 /// By hash, so the order means nothing but is the same in each run.
-impl<K: Hash + Eq, V: Hash + Eq> Ord for HashableHashMap<K, V> {
+impl<K: Hash + Eq, V: Hash + Eq, S: BuildHasher> Ord for HashableHashMap<K, V, S> {
     fn cmp(&self, other: &Self) -> Ordering {
         hash_of(self).cmp(&hash_of(other))
     }
 }
 
-impl<K: Hash + Eq, V: Hash + Eq> PartialOrd for HashableHashMap<K, V> {
+impl<K: Hash + Eq, V: Hash + Eq, S: BuildHasher> PartialOrd for HashableHashMap<K, V, S> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }

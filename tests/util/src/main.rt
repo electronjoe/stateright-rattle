@@ -21,6 +21,7 @@ fn main() {
         dense::panics_on_out_of_order_insertion();
         return;
     }
+    boundaries::custom_hash_builders();
     boundaries::set_hashing_is_order_independent();
     boundaries::hashing_preserves_set_boundaries();
     boundaries::map_hashing_is_order_independent();

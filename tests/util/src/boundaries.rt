@@ -56,3 +56,23 @@ pub fn hashing_preserves_nested_collection_boundaries() {
         input(nested(HashableHashSet::new(), single()))
     );
 }
+
+pub fn custom_hash_builders() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::BuildHasherDefault;
+    type Builder = BuildHasherDefault<DefaultHasher>;
+    let mut a = HashableHashMap::with_hasher(Builder::default());
+    let mut b = HashableHashMap::with_capacity_and_hasher(40, Builder::default());
+    let mut c = HashableHashSet::with_hasher(Builder::default());
+    let mut d = HashableHashSet::with_capacity_and_hasher(40, Builder::default());
+    for k in 1..10 {
+        a.insert(k, k + 1);
+        b.insert(10 - k, 11 - k);
+        c.insert(k);
+        d.insert(10 - k);
+    }
+    assert_eq!(a, b);
+    assert_eq!(input(a), input(b));
+    assert_eq!(c, d);
+    assert_eq!(input(c), input(d));
+}
