@@ -34,7 +34,7 @@ import runpy
 source = open("tests/labs.py").read()
 extra = 'PROGRAMS["rattle"] = ["{BIN}/lab"]\\n'
 source = source.replace('if __name__ == "__main__":', extra + 'if __name__ == "__main__":')
-sys.argv = ["labs.py", "--graphs", "%d", "--jobs", "2"]
+sys.argv = ["labs.py", "--graphs", "%d", "--jobs", "%d"]
 exec(compile(source, "tests/labs.py", "exec"), dict(__name__="__main__", __file__="tests/labs.py"))
 """
 
@@ -43,7 +43,7 @@ def suites(args):
     py = sys.executable
     return {
         "conformance": [py, "-c", CONFORMANCE],
-        "labs": [py, "-c", LABS % args.graphs],
+        "labs": [py, "-c", LABS % (args.graphs, min(args.jobs, 2))],
         "oracle": [py, "tests/oracle.py", "--count", str(args.oracle)],
         "ctlstar": [py, "tests/ctlstar.py"],
         "faults": [py, "tests/faults.py"],
@@ -59,8 +59,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--graphs", type=int, default=64)
     parser.add_argument("--oracle", type=int, default=2000)
+    parser.add_argument("--jobs", type=int, default=3, help="concurrent suites (default 3)")
     parser.add_argument("suite", nargs="*")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if not REFERENCE.is_dir():
         sys.exit("run tests/reference.sh first")
     env = dict(os.environ)
@@ -78,7 +81,7 @@ def main():
         return name, done, time.time() - start
 
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for name, done, seconds in pool.map(one, chosen):
             print(f"{'ok' if done.returncode == 0 else 'FAILED':7} {name} ({seconds:.0f} s)")
             text = (done.stdout + done.stderr).strip()

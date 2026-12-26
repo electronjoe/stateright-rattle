@@ -115,7 +115,11 @@ def main():
     ap.add_argument("--cpu", default=min(os.sched_getaffinity(0)), type=int)
     ap.add_argument("--only", choices=CASES, nargs="+")
     ap.add_argument("--save", type=Path, help="write samples as JSON")
+    ap.add_argument("--check", action="store_true",
+                    help="require 30%% less total time and limit peak RSS growth per case")
     args = ap.parse_args()
+    if args.check and not args.after:
+        ap.error("--check needs a candidate bin directory")
     if args.rounds < 1:
         ap.error("need at least one round")
     os.sched_setaffinity(0, {args.cpu})
@@ -124,6 +128,7 @@ def main():
     totals = [0] * len(folders)
     peaks = [0] * len(folders)
     ratios = []
+    memory_failures = []
     with tempfile.TemporaryDirectory() as tmp:
         measure = Path(tmp) / "measure"
         subprocess.run(["cc", "-O2", ROOT / "tools/measure.c", "-o", measure], check=True)
@@ -146,6 +151,9 @@ def main():
                 totals[i] += medians[i]
                 peaks[i] = max(peaks[i], memory[i])
             ratios.append(medians[-1] / medians[0])
+            # Allow for the loader, page rounding and small binary size changes.
+            if memory[-1] - memory[0] > max(1024, memory[0] * 0.05):
+                memory_failures.append(name)
             print(f"{name:16}", *(f"{t/1e9:7.3f}s {m:8} KiB" for t, m in zip(medians, memory)),
                   f"{ratios[-1]-1:+7.1%}", flush=True)
             if args.save:
@@ -154,6 +162,11 @@ def main():
           f"{totals[-1]/totals[0]-1:+.1%}")
     print("Max peak RSS (KiB)", *peaks)
     print(f"Geometric mean wall time change {statistics.geometric_mean(ratios)-1:+.1%}")
+    if args.check:
+        if memory_failures:
+            raise SystemExit("peak RSS exceeded tolerance: " + ", ".join(memory_failures))
+        if totals[-1] > 0.7 * totals[0]:
+            raise SystemExit("wall time improvement below 30%")
 
 
 if __name__ == "__main__":
