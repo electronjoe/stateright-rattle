@@ -248,7 +248,7 @@ where
     let mut stack: Vec<usize> = Vec::new();
     let mut count = 0;
     while let Some((state, place, depth)) = roots.pending.pop_front() {
-        if let Some(trigger) = p.trigger {
+        if let Some(trigger) = &p.trigger {
             count += 1;
             if outcome.stop(c, count) {
                 return None;

@@ -16,9 +16,10 @@ use sr_checker::report::WriteReporter;
 use stateright::Property;
 
 let clock = BinaryClock;
+let target = 1;
 let spec = Specification::new(&[
     Property::always("binary", |_, state| *state == 0 || *state == 1),
-    Property::sometimes("high", |_, state| *state == 1),
+    Property::sometimes("high", move |_, state| *state == target),
 ]);
 let report = clock.check(&spec).unwrap();
 report.assert_properties();
@@ -38,11 +39,15 @@ assert!(sample.verify_properties().is_err());
 `Check::check` uses `BfsChecker::default()`. Each reusable checker borrows the model,
 starts scoped workers and waits for them to finish. You can run several checks on
 the same model, even when it contains a reference to a local variable. Each report
-keeps the chosen specification and a model reference for replay. Rattle property
-and fairness predicates are function pointers taking the model and a state or action.
-Put borrowed settings in the model so predicates can read them. An explicit
-`Specification::new` starts with no fairness assumptions. Add them with `.assuming`
-or use `Specification::from_model` for both lists from the model.
+keeps the chosen specification and a model reference for replay.
+
+Property and fairness constructors accept functions and closures taking the model
+and a state or action. Use `move` to capture owned settings as in the clock example.
+Workers and reports share each callback, so it must be `Send + Sync + 'static`.
+For settings borrowed from a local variable, put the reference in the model and
+read it through the first argument. An explicit `Specification::new` starts with
+no fairness assumptions. Add them with `.assuming` or use `Specification::from_model`
+for both lists from the model.
 
 The blocking calls return `Err` for duplicate property names, zero workers and
 `always_reachable` in simulation. They check the specification before visiting a

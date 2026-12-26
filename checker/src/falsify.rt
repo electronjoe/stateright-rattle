@@ -7,7 +7,7 @@ use std::hash::Hash;
 use stateright::{Fairness, Model, Property};
 
 /// Whether some path from `state` reaches the condition.
-pub(crate) fn reaches<M>(model: &M, state: &M::State, condition: fn(&M, &M::State) -> bool) -> bool
+pub(crate) fn reaches<M>(model: &M, state: &M::State, property: &Property<M>) -> bool
 where
     M: Model,
     M::State: Hash + Clone,
@@ -16,7 +16,7 @@ where
     let mut seen: Prints<()> = Prints::default();
     let mut pending = vec![state.clone()];
     while let Some(s) = pending.pop() {
-        if condition(model, &s) {
+        if (property.condition)(model, &s) {
             return true;
         }
         if seen.insert(fingerprint(&s), ()).is_none() {
@@ -82,7 +82,7 @@ fn avoids<M: Model>(
         clear -= 1;
     }
     for i in 0..path.len() {
-        let starts = match p.trigger {
+        let starts = match &p.trigger {
             Some(trigger) => trigger(model, &path[i].0),
             None => i == 0,
         };

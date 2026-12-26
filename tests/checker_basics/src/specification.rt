@@ -8,6 +8,7 @@ use stateright::{Fairness, Property};
 pub fn run() {
     unit_model_and_discovery_names();
     simultaneous_checks_borrow_the_same_model();
+    captures_survive_replay_and_parallel_search();
     scoped_progress_and_cancellation();
     simultaneous_checks_share_the_same_model();
     one_model_can_be_checked_against_different_properties();
@@ -108,7 +109,7 @@ fn simultaneous_checks_borrow_the_same_model() {
     let limit = 8;
     let model = Borrowed { limit: &limit };
     let spec = Specification::new(&[
-        Property::<Borrowed<'_>>::sometimes("target", |m, s| s == m.limit),
+        Property::<Borrowed<'_>>::sometimes("target", move |_, s| *s == limit),
     ]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -194,4 +195,44 @@ fn unit_model_and_discovery_names() {
         assert!(condition.matches(&names, &spec.properties));
         assert!(condition.matches(report.discoveries(), &spec.properties));
     }
+}
+
+fn captures_survive_replay_and_parallel_search() {
+    use sr_checker::{BfsChecker, DfsChecker};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let goal = 1;
+    let trigger = 0;
+    let model = DGraph::with_properties(vec![]).with_path(vec![0, 0, 1]).with_path(vec![2, 2]);
+    let visits = Arc::new(AtomicUsize::new(0));
+    let report = {
+        let seen = Arc::clone(&visits);
+        let allowed = vec![0u8, 1, 2];
+        let goals = vec![goal];
+        let spec = Specification::new(&[
+            Property::always("inside", move |_, state| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                allowed.contains(state)
+            }),
+            Property::sometimes("target", move |_, s| goals.contains(s)),
+            Property::eventually("finish", move |_, s| *s == goal),
+            Property::leads_to("progress", move |_, s| *s == trigger, move |_, s| *s == goal),
+            Property::always_reachable("reachable", move |_, s| *s == goal),
+        ]).assuming(&[
+            Fairness::weak(move |_, action| *action == goal),
+            Fairness::strong(move |_, action| *action == goal),
+        ]);
+        BfsChecker::default().threads(3).check(&model, &spec).unwrap()
+    };
+    assert_eq!(visits.load(Ordering::SeqCst), 3);
+    assert_eq!(report.verdict("progress"), Ok(Verdict::Satisfied));
+    assert_eq!(report.verdict("finish"), Ok(Verdict::Violated));
+    assert!(report.verify_discovery("finish", &[0]).is_err());
+    report.assert_discovery("finish", &[2]);
+    report.assert_discovery("target", &[goal]);
+    report.assert_discovery("reachable", &[]);
+    report.assert_no_discovery("inside");
+    let again = DfsChecker::default().check(&model, &report.specification()).unwrap();
+    assert_eq!(again.verdict("progress"), Ok(Verdict::Satisfied));
+    assert_eq!(visits.load(Ordering::SeqCst), 6);
 }

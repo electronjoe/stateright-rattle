@@ -397,7 +397,7 @@ where
                 }
                 Expectation::Reachable => {
                     info = " (a path from its last state satisfies the property)";
-                    !reaches(model, path.last_state(), p.condition)
+                    !reaches(model, path.last_state(), p)
                 }
             };
             if valid {

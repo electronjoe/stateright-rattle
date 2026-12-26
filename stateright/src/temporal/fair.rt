@@ -236,7 +236,7 @@ impl<'a, M: Model> Graph<'a, M> {
         let mut g = self.streett(strong, |j, _, e| takes(j, e))?;
         let condition = |s: &M::State| (p.condition)(self.model, s);
         let goal = self.truth(&condition)?;
-        if let Some(trigger) = p.trigger {
+        if let Some(trigger) = &p.trigger {
             g.roots.clear();
             for s in 0..self.states.len() {
                 if !goal[s] && trigger(self.model, &self.states[s]) {
@@ -251,7 +251,7 @@ impl<'a, M: Model> Graph<'a, M> {
         let mut t = self.lift(&g, l);
         let from = self.path(t.start);
         let at = from.prefix.len();
-        let begins = match p.trigger {
+        let begins = match &p.trigger {
             Some(trigger) => trigger(self.model, &self.states[t.start]),
             None => at == 0,
         };

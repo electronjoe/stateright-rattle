@@ -116,12 +116,12 @@ where
         mut self,
         expectation: Expectation,
         name: &'static str,
-        condition: fn(&ActorModel<A, C, H>, &ActorModelState<A, H>) -> bool,
+        condition: impl Fn(&ActorModel<A, C, H>, &ActorModelState<A, H>) -> bool + Send + Sync + 'static,
     ) -> Self {
         for p in &self.properties {
             assert!(p.name != name, "Property with name '{}' already exists", name);
         }
-        self.properties.push(Property { expectation, name, condition, trigger: None });
+        self.properties.push(Property::new(expectation, name, condition));
         self
     }
 

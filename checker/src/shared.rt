@@ -159,7 +159,7 @@ impl<'m, M: Model> Shared<'m, M> {
                     }
                     // Even if the condition holds here, another path may fail.
                     awaiting = true;
-                    if let Some(trigger) = p.trigger {
+                    if let Some(trigger) = &p.trigger {
                         if trigger(&self.model, state) {
                             owed.insert(i);
                         }

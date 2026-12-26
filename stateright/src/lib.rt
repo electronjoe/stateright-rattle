@@ -6,6 +6,8 @@
 
 pub mod temporal;
 
+use std::sync::Arc;
+
 /// A nondeterministic transition system. Enumeration has to be finite, deterministic and stable,
 /// since replay asks for the same rows again.
 pub trait Model: Sized {
@@ -94,40 +96,67 @@ impl Expectation {
     }
 }
 
+/// Share an owned callback across workers and report snapshots. Rattle represents
+/// a callable trait object with a Box. The Arc allows an inexpensive, independent clone.
+pub type Predicate<M, T> = Arc<Box<dyn Fn(&M, &T) -> bool + Send + Sync>>;
+
 /// A named predicate and how to evaluate it.
 pub struct Property<M: Model> {
     pub expectation: Expectation,
     pub name: &'static str,
-    pub condition: fn(&M, &M::State) -> bool,
+    pub condition: Predicate<M, M::State>,
     /// Where an `Eventually` obligation starts, or the initial states if `None`.
-    pub trigger: Option<fn(&M, &M::State) -> bool>,
+    pub trigger: Option<Predicate<M, M::State>>,
 }
 
 impl<M: Model> Property<M> {
-    pub fn always(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
-        Property { expectation: Expectation::Always, name, condition, trigger: None }
+    /// Build a state predicate, sharing owned captures across all its uses.
+    pub fn new(
+        expectation: Expectation,
+        name: &'static str,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+    ) -> Property<M> {
+        Property { expectation, name, condition: Arc::new(Box::new(condition)), trigger: None }
     }
 
-    pub fn eventually(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
-        Property { expectation: Expectation::Eventually, name, condition, trigger: None }
+    pub fn always(
+        name: &'static str,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+    ) -> Property<M> {
+        Self::new(Expectation::Always, name, condition)
+    }
+
+    pub fn eventually(
+        name: &'static str,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+    ) -> Property<M> {
+        Self::new(Expectation::Eventually, name, condition)
     }
 
     /// Each state that satisfies `trigger` is followed by one that satisfies `condition`,
     /// which may be the same state.
     pub fn leads_to(
         name: &'static str,
-        trigger: fn(&M, &M::State) -> bool,
-        condition: fn(&M, &M::State) -> bool,
+        trigger: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
     ) -> Property<M> {
-        Property { expectation: Expectation::Eventually, name, condition, trigger: Some(trigger) }
+        let mut p = Self::eventually(name, condition);
+        p.trigger = Some(Arc::new(Box::new(trigger)));
+        p
     }
 
-    pub fn always_reachable(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
-        Property { expectation: Expectation::Reachable, name, condition, trigger: None }
+    pub fn always_reachable(
+        name: &'static str,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+    ) -> Property<M> {
+        Self::new(Expectation::Reachable, name, condition)
     }
 
-    pub fn sometimes(name: &'static str, condition: fn(&M, &M::State) -> bool) -> Property<M> {
-        Property { expectation: Expectation::Sometimes, name, condition, trigger: None }
+    pub fn sometimes(
+        name: &'static str,
+        condition: impl Fn(&M, &M::State) -> bool + Send + Sync + 'static,
+    ) -> Property<M> {
+        Self::new(Expectation::Sometimes, name, condition)
     }
 }
 
@@ -136,8 +165,8 @@ impl<M: Model> Clone for Property<M> {
         Property {
             expectation: self.expectation,
             name: self.name,
-            condition: self.condition,
-            trigger: self.trigger,
+            condition: self.condition.clone(),
+            trigger: self.trigger.clone(),
         }
     }
 }
@@ -145,24 +174,24 @@ impl<M: Model> Clone for Property<M> {
 /// A fairness assumption about a class of actions. The class is enabled in a state if one of its
 /// actions leads to a state within the boundary.
 pub struct Fairness<M: Model> {
-    pub taken: fn(&M, &M::Action) -> bool,
+    pub taken: Predicate<M, M::Action>,
     pub strong: bool,
 }
 
 impl<M: Model> Fairness<M> {
     /// If the class stays enabled, one of its actions is eventually taken.
-    pub fn weak(taken: fn(&M, &M::Action) -> bool) -> Self {
-        Fairness { taken, strong: false }
+    pub fn weak(taken: impl Fn(&M, &M::Action) -> bool + Send + Sync + 'static) -> Self {
+        Fairness { taken: Arc::new(Box::new(taken)), strong: false }
     }
 
     /// If the class is enabled infinitely often, its actions are taken infinitely often.
-    pub fn strong(taken: fn(&M, &M::Action) -> bool) -> Self {
-        Fairness { taken, strong: true }
+    pub fn strong(taken: impl Fn(&M, &M::Action) -> bool + Send + Sync + 'static) -> Self {
+        Fairness { taken: Arc::new(Box::new(taken)), strong: true }
     }
 }
 
 impl<M: Model> Clone for Fairness<M> {
     fn clone(&self) -> Self {
-        Fairness { taken: self.taken, strong: self.strong }
+        Fairness { taken: self.taken.clone(), strong: self.strong }
     }
 }
