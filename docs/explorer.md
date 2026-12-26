@@ -47,7 +47,11 @@ can finish before the first request. The report and all discoveries stay availab
 A search limit can leave some properties `Unknown` while others have a definitive verdict.
 `Checker::status()` and `Checker::verdict(name)` provide the same results in code.
 For explicit shutdown use `explorer::Server::bind` and `Server::shutdown` from another thread.
-`Server::serve_with_check` cancels and joins workers before returning.
+`Server::serve_with_check` cancels and joins workers before returning. For an existing
+background checker, `Server::serve_check(&checker)` requests cancellation on shutdown.
+Call `checker.join().snapshot()` afterwards to inspect the [final report](checker.md).
+A controlling task can call `Server::shutdown_with_error` to return an error from the
+serving call after requesting cancellation.
 
 Override `Model::format_action`, `Model::format_step` and `Model::as_svg` to customize a view.
 The last argument of `as_svg` is a slice of states paired with their outgoing actions, ending

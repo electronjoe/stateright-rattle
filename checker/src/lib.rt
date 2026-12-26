@@ -3,8 +3,9 @@
 //! and depth-first search, search on demand and random simulation.
 //!
 //! ```text
-//! let checker = CheckerBuilder::new(model).threads(4).spawn_bfs().join();
-//! checker.assert_properties();
+//! let spec = Specification::from_model(&model);
+//! let report = BfsChecker::default().threads(4).check(&model, &spec).unwrap();
+//! report.assert_properties();
 //! ```
 //!
 //! Two states with one fingerprint count as one state, so a pass isn't a proof. An exact graph
