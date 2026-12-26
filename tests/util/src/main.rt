@@ -27,6 +27,7 @@ fn main() {
     boundaries::hashing_preserves_map_boundaries();
     boundaries::hashing_preserves_nested_collection_boundaries();
     dense::can_construct_and_insert();
+    dense::can_rewrite();
     dense::can_look_up_and_replace();
     map::different_hash_if_items_differ();
     map::insertion_order_is_irrelevant();

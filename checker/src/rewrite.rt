@@ -147,3 +147,27 @@ impl<R, K: Ord + Rewrite<R>, V: Rewrite<R>> Rewrite<R> for BTreeMap<K, V> {
         out
     }
 }
+
+// Sort by the IDs of the source map. Fields indexed by an unrelated ID
+// type retain their order when that type's rewrite is the identity.
+impl<R, V> From<&sr_util::DenseNatMap<R, V>> for RewritePlan<R, Vec<R>>
+where
+    R: Copy + From<usize> + 'static,
+    usize: From<R>,
+    V: Ord,
+{
+    fn from(values: &sr_util::DenseNatMap<R, V>) -> Self {
+        Self::from_values_to_sort(&values.values().collect::<Vec<_>>())
+    }
+}
+
+impl<R, K, V> Rewrite<R> for sr_util::DenseNatMap<K, V>
+where
+    K: From<usize> + Rewrite<R>,
+    V: Rewrite<R>,
+    usize: From<K>,
+{
+    fn rewrite<S>(&self, plan: &RewritePlan<R, S>) -> Self {
+        self.iter().map(|(k, v)| (k.rewrite(plan), v.rewrite(plan))).collect()
+    }
+}

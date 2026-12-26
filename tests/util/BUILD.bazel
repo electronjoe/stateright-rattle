@@ -4,6 +4,7 @@ rattle_binary(
     name = "test_util",
     deps = [
         "//util:sr_util",
+        "//checker:sr_checker",
         "@rattle//library/std",
     ],
 )
