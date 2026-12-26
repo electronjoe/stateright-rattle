@@ -60,6 +60,10 @@ def root_of(folder, is_program):
 def build(all_crates, name, optimize, out):
     words = [str(RATTLE / "build/rattle"), "build", "--unproved", "--crate-name", name]
     words += ["--library-crates", ",".join(LIBRARY), "--output", str(out)]
+    # The scale experiment runs under a 96 MiB address-space cap. Its disk
+    # checker needs only a small fraction of the default runtime table.
+    if name == "scale":
+        words += ["--table-space", "16777216"]
     if optimize:
         words += ["-O3"]
     words += [f"{c}={RATTLE}/bazel-bin/library/{c}/{c}.rti" for c in LIBRARY]
