@@ -8,6 +8,16 @@ use std::hash::Hasher;
 use stateright::{Model, Property};
 
 pub fn run() {
+    let _ = WriteReporter::stdout();
+    let chain = || DGraph::with_property(Property::always("small", |_, s| *s < 4)).with_path(vec![0, 1, 2]);
+    let (states, snapshot) = sr_checker::StateRecorder::new_with_accessor();
+    assert!(snapshot().is_empty());
+    let n = chain().checker().visitor(states).spawn_bfs().join().unique_state_count();
+    assert_eq!(snapshot().len(), n);
+    let (paths, collected) = sr_checker::PathRecorder::new_with_accessor();
+    assert!(collected().is_empty());
+    chain().checker().visitor(paths).spawn_dfs().join();
+    assert_eq!(collected().len(), n);
     reports();
     fingerprints();
     let done = TwoPhaseSys(3).checker().spawn_bfs().join();

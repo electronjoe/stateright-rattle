@@ -42,6 +42,13 @@ where
     M::State: Eq + Hash + Clone,
     M::Action: Eq + Hash + Clone,
 {
+    /// The accessor can outlive the checker and snapshots the current collection.
+    pub fn new_with_accessor() -> (Self, impl Fn() -> HashSet<Path<M::State, M::Action>>) {
+        let recorder = Self::new();
+        let access = recorder.clone();
+        (recorder, move || access.paths())
+    }
+
     pub fn paths(&self) -> HashSet<Path<M::State, M::Action>> {
         self.paths.lock().unwrap().clone()
     }
@@ -78,6 +85,13 @@ impl<M: Model> StateRecorder<M>
 where
     M::State: Clone,
 {
+    /// The accessor can outlive the checker and snapshots the current collection.
+    pub fn new_with_accessor() -> (Self, impl Fn() -> Vec<M::State>) {
+        let recorder = Self::new();
+        let access = recorder.clone();
+        (recorder, move || access.states())
+    }
+
     pub fn states(&self) -> Vec<M::State> {
         self.states.lock().unwrap().clone()
     }

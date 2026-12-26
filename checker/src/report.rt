@@ -51,14 +51,36 @@ pub trait Reporter<M: Model> {
     }
 }
 
+enum Output<'a, W> {
+    Borrowed(&'a mut W),
+    Owned(W),
+}
+
 /// Writes text, and ignores errors in doing so.
 pub struct WriteReporter<'a, W> {
-    writer: &'a mut W,
+    output: Output<'a, W>,
 }
 
 impl<'a, W> WriteReporter<'a, W> {
     pub fn new(writer: &'a mut W) -> Self {
-        WriteReporter { writer }
+        WriteReporter { output: Output::Borrowed(writer) }
+    }
+
+    pub fn owned(writer: W) -> Self {
+        WriteReporter { output: Output::Owned(writer) }
+    }
+
+    fn writer(&mut self) -> &mut W {
+        match &mut self.output {
+            Output::Borrowed(w) => *w,
+            Output::Owned(w) => w,
+        }
+    }
+}
+
+impl WriteReporter<'static, std::io::Stdout> {
+    pub fn stdout() -> Self {
+        Self::owned(std::io::stdout())
     }
 }
 
@@ -75,18 +97,18 @@ where
             data.total_states, data.unique_states, data.max_depth
         );
         let _ = if data.done {
-            writeln!(self.writer, "Done. {}, sec={}", counts, data.duration.as_secs())
+            writeln!(self.writer(), "Done. {}, sec={}", counts, data.duration.as_secs())
         } else {
-            writeln!(self.writer, "Checking. {}", counts)
+            writeln!(self.writer(), "Checking. {}", counts)
         };
     }
 
     fn report_discoveries(&mut self, model: &M, found: BTreeMap<&'static str, ReportDiscovery<M>>) {
         for (name, d) in found {
-            let _ = write!(self.writer, "Discovered \"{}\" {} {}", name, d.classification, d.path);
+            let _ = write!(self.writer(), "Discovered \"{}\" {} {}", name, d.classification, d.path);
             let _ = match d.path.encode(model) {
-                Ok(text) => writeln!(self.writer, "Action index path: {}", text),
-                Err(why) => writeln!(self.writer, "No action index path: {}", why),
+                Ok(text) => writeln!(self.writer(), "Action index path: {}", text),
+                Err(why) => writeln!(self.writer(), "No action index path: {}", why),
             };
         }
     }
@@ -102,23 +124,23 @@ where
     W: Write,
 {
     fn progress(&mut self, r: &Report<'_, M>) -> std::ops::ControlFlow<()> {
-        let _ = writeln!(self.writer, "Checking. states={}, unique={}, depth={}",
+        let _ = writeln!(self.writer(), "Checking. states={}, unique={}, depth={}",
             r.state_count(), r.unique_state_count(), r.max_depth());
         std::ops::ControlFlow::Continue(())
     }
 
     fn finish(&mut self, r: &Report<'_, M>) {
-        let _ = writeln!(self.writer, "{:?}. states={}, unique={}, depth={}, sec={}",
+        let _ = writeln!(self.writer(), "{:?}. states={}, unique={}, depth={}, sec={}",
             r.status(), r.state_count(), r.unique_state_count(), r.max_depth(), r.duration().as_secs());
         for property in r.specification().properties {
             let name = property.name;
-            let _ = writeln!(self.writer, "{:?} {:?}", r.verdict(name).unwrap(), name);
+            let _ = writeln!(self.writer(), "{:?} {:?}", r.verdict(name).unwrap(), name);
             if let Some(path) = r.discoveries().get(name) {
                 let kind = r.discovery_classification(name).unwrap();
-                let _ = write!(self.writer, "Discovered {:?} {} {}", name, kind, path);
+                let _ = write!(self.writer(), "Discovered {:?} {} {}", name, kind, path);
                 let _ = match path.encode(r.model()) {
-                    Ok(text) => writeln!(self.writer, "Action index path: {}", text),
-                    Err(why) => writeln!(self.writer, "No action index path: {}", why),
+                    Ok(text) => writeln!(self.writer(), "Action index path: {}", text),
+                    Err(why) => writeln!(self.writer(), "No action index path: {}", why),
                 };
             }
         }
