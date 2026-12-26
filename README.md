@@ -98,10 +98,13 @@ tools/prove.sh                               # Machine-check the proofs, see doc
 
 ## Speed and memory
 
-Across [16 serial workloads](docs/benchmarks.md), the sum of median wall times
-fell **34.7%** from 18.086 to 11.808 seconds compared with Rattle commit
-`62372cc`. Peak RSS fell **14.4%** from 627.5 to 537.0 MiB. Each build ran five
-times per workload on one CPU. Individual results vary by workload.
+In the [second serial comparison](docs/benchmarks-round-2.md), the same 16 workloads
+took **28.7% less time** than the first optimized build. The sum of the medians
+fell from 12.098 to 8.625 seconds. Peak RSS fell **16.6%**, from 536.8
+to 447.5 MiB. Each build ran five times per workload on one CPU.
+A direct comparison against `62372cc`, the baseline before the
+[first round](docs/benchmarks.md), measured **53.6% less time** and
+**28.7% lower peak RSS** across both rounds.
 
 The following historical measurements used Stateright-TL v0.4, 4 CPUs and 15 GB of memory.
 

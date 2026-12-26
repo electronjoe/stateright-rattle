@@ -1,5 +1,10 @@
 # Benchmarks
 
+In the [second serial comparison](benchmarks-round-2.md), the same 16 workloads
+took **28.7% less time** than the first optimized build. The sum of the medians
+fell from 12.098 to 8.625 seconds. Peak RSS fell **16.6%**, from 536.8
+to 447.5 MiB.
+
 ## Serial performance comparison on 26 December 2026
 
 The baseline is [62372cc](https://github.com/electronjoe/stateright-rattle/commit/62372cc973ef14b65bb4bd4a899d263bc07ad463).

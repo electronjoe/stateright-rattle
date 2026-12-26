@@ -139,10 +139,12 @@ kernel lines per clause**. Using all production `.rt` lines (22,988 to 24,473) g
 Production excludes `tests/`, `examples/` and `integration/`. The inventory reports
 AnTT lines separately.
 
-The [performance changes](benchmarks.md) brought the production count to 25,151
-lines, or 174.66 lines per kernel clause. They left the kernel, its 144 clauses
-and its 11.67 lines per clause unchanged. The search optimizations are outside
-the proof boundary.
+The [first performance changes](benchmarks.md) brought the production count
+to 25,151 lines, or 174.66 lines per kernel clause. The
+[second round](benchmarks-round-2.md) brought it to 25,385 lines, or 176.28
+lines per kernel clause. Both rounds left the kernel, its 144 clauses and its
+11.67 lines per clause unchanged. The search optimizations are outside the
+proof boundary.
 
 One clause can require several proofs or follow immediately from the code.
 Use these counts to inspect changes in scope. Evaluate the strength of each claim
