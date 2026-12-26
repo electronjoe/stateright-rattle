@@ -31,6 +31,31 @@ startup and a reporter failure. The process boundary cannot recover a Rust
 payload or observe a sibling join after the abort. Use
 `tests/parity.py --strict` to fail while these gaps remain.
 
+## Results for 26 December 2026
+
+The complete paired run passed on x86-64 Linux. The Rust harness ran all 322
+tests plus 42 documentation cases with zero ignored. The eight fault groups
+also passed. Rattle ran 23 test programs, both expected compilation failures
+and the mock and real worker suites. The strict inventory check exited with
+status 1 for the nine cases above.
+
+| Comparison | Result |
+|---|---|
+| Temporal engine against the pinned Rust library | 2,000 cases agreed, including 800 product-edge and 800 product-node limit checks |
+| Separate upstream engine and history controls | 2,000 upstream cases and 5,000 histories agreed |
+| Frontend integration | All ten suites passed, including 50,000 decisive oracle verdicts and 4,000 CTL* verdicts |
+| Finite graphs | 2,024 queries agreed across Rust and Rattle's serial, parallel and disk modes |
+| Subset oracle | 6,912 exhaustive and 10,000 generated queries agreed, including a rerun with disk and four parallel workers |
+| Leader and heartbeat | Rattle and the real Lean worker agreed on all 132 paired queries |
+| Protocol examples | 112 mutation groups matched. Both wireless traces passed the independent validator. |
+| Live interfaces | Four UDP examples passed against both trees. Chromium passed the Explorer browser tests. |
+
+These suites overlap and use different units. Adding the row counts would
+overstate independent coverage. The initial temporal comparison had 168
+disagreements. Resolving local subformulas before branching and retaining
+signed obligations brought serial product limits into agreement without
+changing the differential test or the client wire protocol.
+
 ## Reproduce the comparison
 
 Use x86-64 Linux with the [Rattle toolchain](toolchain.md), Python 3.10 or
@@ -53,6 +78,12 @@ The full comparison includes ignored tests, builds the examples in both
 languages, runs Rattle's test programs, checks the worker's source digest,
 compares [temporal examples](temporal-examples.md) and [UDP examples](actors.md),
 then runs the upstream subset and wireless-trace validators on Rattle output.
+To repeat the extra disk and parallel comparison, run the following command.
+
+```sh
+FINITE="$PWD/bin/finite" COMPARE_DISK=1 COMPARE_PARALLEL=4 python3 ../stateright-tl/validation/oracle.py
+```
+
 A normal `tools/test.py` run works offline after setup. It includes the inventory,
 the two negative compilation checks and the mock worker suite. For the optional
 live [Explorer](explorer.md) checks, run `tests/checker_explorer/browser.py`
