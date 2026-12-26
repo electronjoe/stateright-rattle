@@ -28,6 +28,21 @@ fn map(keys: &[u8]) -> HashableHashMap<u8, u8> {
     keys.iter().map(|&k| (k, k)).collect()
 }
 
+/// Compact hashes must feed exactly the same bytes to the outer hasher
+/// as the original sorted vector for every collection size.
+pub fn sorted_hash_inputs() {
+    let keys = [9, 4, 7, 2, 1];
+    for n in 0..=keys.len() {
+        let items = &keys[..n];
+        let mut hashes: Vec<_> = items.iter().map(|k| crate::fingerprint(k)).collect();
+        hashes.sort_unstable();
+        assert_eq!(input(set(items)), input(hashes));
+        let mut entries: Vec<_> = items.iter().map(|k| crate::fingerprint(&(k, k))).collect();
+        entries.sort_unstable();
+        assert_eq!(input(map(items)), input(entries));
+    }
+}
+
 pub fn set_hashing_is_order_independent() {
     assert_eq!(input(set(&[1, 2])), input(set(&[2, 1])));
 }

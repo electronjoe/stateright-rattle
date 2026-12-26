@@ -223,44 +223,47 @@ where
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        let deliverable = state.network.deliverable();
+        actions.reserve(state.network.delivery_bound());
         if self.lossy {
-            for e in &deliverable {
+            state.network.for_each_delivery(|e| {
                 actions.push(ActorModelAction::Drop(e.to_cloned_msg()));
-            }
+            });
         }
-        for e in deliverable {
+        state.network.for_each_delivery(|e| {
             if usize::from(e.dst) < self.actors.len() {
                 let msg = e.msg.clone();
                 actions.push(ActorModelAction::Deliver { src: e.src, dst: e.dst, msg });
             }
-        }
+        });
         for i in 0..state.timers_set.len() {
             // A replay path indexes the actions. Preserve their order independently
-            // of how the timer set or choice map was populated.
-            let mut timers: Vec<_> = state.timers_set[i].iter().collect();
-            timers.sort_unstable();
+            // of how the timer set or choice map was populated. Sort only the
+            // appended range, so small timer sets need no temporary vector.
+            let timers = &state.timers_set[i];
+            if timers.is_empty() { continue; }
+            let start = actions.len();
             for timer in timers {
                 actions.push(ActorModelAction::Timeout(Id::from(i), timer.clone()));
             }
+            actions[start..].sort_unstable();
         }
-        let mut down = 0;
-        for &crashed in &state.crashed {
-            if crashed {
-                down += 1;
+        let down = state.crashed.iter().filter(|v| **v).count();
+        if down < self.max_crashes {
+            for i in 0..state.crashed.len() {
+                if !state.crashed[i] {
+                    actions.push(ActorModelAction::Crash(Id::from(i)));
+                }
             }
         }
-        for i in 0..state.crashed.len() {
-            if !state.crashed[i] && down < self.max_crashes {
-                actions.push(ActorModelAction::Crash(Id::from(i)));
-            }
-        }
-        for i in 0..state.crashed.len() {
-            if state.crashed[i] {
-                actions.push(ActorModelAction::Recover(Id::from(i)));
+        if down > 0 {
+            for i in 0..state.crashed.len() {
+                if state.crashed[i] {
+                    actions.push(ActorModelAction::Recover(Id::from(i)));
+                }
             }
         }
         for i in 0..state.random_choices.len() {
+            if state.random_choices[i].map.is_empty() { continue; }
             let mut decisions: Vec<_> = state.random_choices[i].map.iter().collect();
             decisions.sort_unstable_by(|a, b| a.0.cmp(b.0));
             for (key, choices) in decisions {
@@ -298,11 +301,10 @@ where
                 if next.is_none() && out.commands.is_empty() && !ordered {
                     return None;
                 }
-                let mut state = last.clone();
                 let received = Envelope { src, dst, msg: &msg };
-                if let Some(history) = (self.record_msg_in)(&self.cfg, &last.history, received) {
-                    state.history = history;
-                }
+                let history = (self.record_msg_in)(&self.cfg, &last.history, received)
+                    .unwrap_or_else(|| last.history.clone());
+                let mut state = last.clone_with_history(history);
                 state.network.deliver(Envelope { src, dst, msg })?;
                 self.finish(i, next, out, state)
             }

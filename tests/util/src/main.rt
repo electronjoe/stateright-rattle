@@ -22,6 +22,7 @@ fn main() {
         return;
     }
     boundaries::custom_hash_builders();
+    boundaries::sorted_hash_inputs();
     boundaries::set_hashing_is_order_independent();
     boundaries::hashing_preserves_set_boundaries();
     boundaries::map_hashing_is_order_independent();

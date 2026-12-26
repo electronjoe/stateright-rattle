@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 //! Public timer and pending-choice APIs from Stateright-TL's actor module.
 use sr_actors::{
-    Actor, ActorModel, ActorModelAction, Id, Out, RandomChoices, Timers, model_timeout,
+    Actor, ActorModel, ActorModelAction, Envelope, Id, Network, Out, RandomChoices, Timers, model_timeout,
 };
 use sr_checker::{Rewrite, RewritePlan};
 use stateright::Model;
@@ -128,6 +128,17 @@ fn action_order_and_crashes() {
         model.actions(state, &mut actions);
         assert_eq!(actions, expected);
     }
+    // Appending a sorted timer range must leave the caller's existing
+    // actions and the preceding drops and deliveries at their replay indices.
+    let incoming = Envelope { src: id, dst: id, msg: () };
+    let outside = Envelope { src: id, dst: Id(9), msg: () };
+    let mut mixed = s.clone();
+    mixed.network = Network::new_unordered_nonduplicating([outside, incoming, incoming]);
+    let mut actions = vec![Recover(id)];
+    let lossy = ActorModel::new((), ()).actor(Scheduled).max_crashes(1).lossy(true);
+    lossy.actions(&mixed, &mut actions);
+    assert_eq!(&actions[..4], &[Recover(id), Drop(incoming), Drop(outside), Deliver { src: id, dst: id, msg: () }]);
+    assert_eq!(&actions[4..], expected.as_slice());
     let down = model.next_state(&s, Crash(id)).unwrap();
     assert!(down.timers_set[0].is_empty());
     assert!(down.random_choices[0].map.is_empty());

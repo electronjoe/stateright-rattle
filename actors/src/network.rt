@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 use crate::Id;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
@@ -77,27 +78,42 @@ impl<Msg: Ord> Network<Msg> {
 
     /// Every distinct message that can arrive next, in order.
     pub fn deliverable(&self) -> Vec<Envelope<&Msg>> {
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(self.delivery_bound());
+        self.for_each_delivery(|e| list.push(e));
+        list
+    }
+
+    /// Each key contributes one deliverable message, even for repeated sends.
+    /// A manually constructed ordered network can also contain empty flows.
+    pub(crate) fn delivery_bound(&self) -> usize {
+        match self {
+            Network::UnorderedDuplicating(set, _) => set.len(),
+            Network::UnorderedNonDuplicating(counts) => counts.len(),
+            Network::Ordered(flows) => flows.len(),
+        }
+    }
+
+    /// The checker can append actions directly to its reusable buffer.
+    pub(crate) fn for_each_delivery<'a>(&'a self, mut visit: impl FnMut(Envelope<&'a Msg>)) {
         match self {
             Network::UnorderedDuplicating(set, _) => {
                 for e in set {
-                    list.push(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
+                    visit(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
                 }
             }
             Network::UnorderedNonDuplicating(counts) => {
                 for (e, _) in counts {
-                    list.push(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
+                    visit(Envelope { src: e.src, dst: e.dst, msg: &e.msg });
                 }
             }
             Network::Ordered(flows) => {
                 for (&(src, dst), flow) in flows {
                     if let Some(msg) = flow.first() {
-                        list.push(Envelope { src, dst, msg });
+                        visit(Envelope { src, dst, msg });
                     }
                 }
             }
         }
-        list
     }
 
     /// Every message, with a copy for each time that it is in flight.
@@ -190,10 +206,12 @@ impl<Msg: Ord> Network<Msg> {
                 }
             }
             Network::UnorderedNonDuplicating(counts) => {
-                let n = counts.get_mut(&e)?;
-                *n -= 1;
-                if *n == 0 {
-                    counts.remove(&e);
+                // Most messages have one copy. Remove it at the position we just found.
+                let Entry::Occupied(mut entry) = counts.entry(e) else { return None; };
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
                 }
             }
             Network::Ordered(flows) => {

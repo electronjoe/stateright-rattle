@@ -17,10 +17,24 @@ pub struct HashableHashSet<V, S = FoldState>(HashSet<V, S>);
 #[derive(Clone)]
 pub struct HashableHashMap<K, V, S = FoldState>(HashMap<K, V, S>);
 
-/// A `Vec` hashes its length first, so adjacent collections keep the boundary between them.
-fn sorted(mut hashes: Vec<u64>) -> Vec<u64> {
-    hashes.sort_unstable();
-    hashes
+/// Always hash the sorted slice, including its length. Actor snapshots
+/// usually have zero, one or two timers and no pending random choices.
+fn with_sorted(len: usize, hashes: impl Iterator<Item = u64>, visit: impl FnOnce(&[u64])) {
+    if len <= 2 {
+        let mut pair = [0u64; 2];
+        for (i, h) in hashes.enumerate() {
+            pair[i] = h;
+        }
+        if len == 2 && pair[0] > pair[1] {
+            pair.swap(0, 1);
+        }
+        visit(&pair[..len]);
+    } else {
+        let mut values = Vec::with_capacity(len);
+        values.extend(hashes);
+        values.sort_unstable();
+        visit(&values);
+    }
 }
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
@@ -92,11 +106,7 @@ impl<'a, V, S> IntoIterator for &'a HashableHashSet<V, S> {
 
 impl<V: Hash, S> Hash for HashableHashSet<V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut hashes = Vec::with_capacity(self.0.len());
-        for v in &self.0 {
-            hashes.push(hash_of(v));
-        }
-        sorted(hashes).hash(state);
+        with_sorted(self.0.len(), self.0.iter().map(|v| hash_of(v)), |sorted| sorted.hash(state));
     }
 }
 
@@ -184,11 +194,7 @@ impl<'a, K, V, S> IntoIterator for &'a HashableHashMap<K, V, S> {
 
 impl<K: Hash, V: Hash, S> Hash for HashableHashMap<K, V, S> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut hashes = Vec::with_capacity(self.0.len());
-        for entry in &self.0 {
-            hashes.push(hash_of(&entry));
-        }
-        sorted(hashes).hash(state);
+        with_sorted(self.0.len(), self.0.iter().map(|entry| hash_of(&entry)), |sorted| sorted.hash(state));
     }
 }
 
