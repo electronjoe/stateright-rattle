@@ -17,6 +17,10 @@ pub fn fingerprint<T: Hash>(v: &T) -> u64 {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("panics_on_out_of_order_insertion") {
+        dense::panics_on_out_of_order_insertion();
+        return;
+    }
     boundaries::set_hashing_is_order_independent();
     boundaries::hashing_preserves_set_boundaries();
     boundaries::map_hashing_is_order_independent();

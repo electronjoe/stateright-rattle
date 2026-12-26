@@ -1,6 +1,4 @@
 #![dialect(Rust)]
-//! The original's test of a panic on an insertion out of order is left out, since a panic ends the
-//! process. Its `can_rewrite` belongs with `Rewrite`.
 use sr_util::DenseNatMap;
 use std::collections::BTreeSet;
 
@@ -42,4 +40,9 @@ pub fn can_look_up_and_replace() {
     assert_eq!(m.len(), 2);
     assert_eq!(m.iter().collect::<Vec<_>>(), vec![(Id(0), &'d'), (Id(1), &'c')]);
     assert_eq!(m.values().collect::<Vec<_>>(), vec![&'d', &'c']);
+}
+
+pub fn panics_on_out_of_order_insertion() {
+    let mut m = DenseNatMap::new();
+    m.insert(Id(1), "second");
 }

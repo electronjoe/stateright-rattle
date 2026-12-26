@@ -5,6 +5,7 @@ A test is a program that exits with 0. It runs as a child of its own, so a panic
 """
 
 import concurrent.futures
+import json
 import subprocess
 import sys
 import time
@@ -34,8 +35,23 @@ def main():
             done = subprocess.run([out], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return name, "timed out", "", 120
-        status = "ok" if done.returncode == 0 else f"failed with {done.returncode}"
-        return name, status, done.stdout + done.stderr, time.time() - start
+        if done.returncode:
+            return name, f"failed with {done.returncode}", done.stdout + done.stderr, time.time() - start
+
+        # Rattle panics terminate the process. Run each expected panic separately
+        # and require the specific diagnostic, including in a full suite run.
+        cases = all_crates[name][0] / "panics.json"
+        if cases.exists():
+            for case, expected in json.loads(cases.read_text()).items():
+                try:
+                    run = subprocess.run([out, case], capture_output=True, text=True,
+                                         timeout=30, stdin=subprocess.DEVNULL)
+                except subprocess.TimeoutExpired:
+                    return name, "timed out", case, time.time() - start
+                if not run.returncode or not expected or expected not in run.stderr:
+                    reason = f"{case} expected failure with {expected!r}, got {run.returncode}\n"
+                    return name, "panic mismatch", reason + run.stdout + run.stderr, time.time() - start
+        return name, "ok", "", time.time() - start
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
