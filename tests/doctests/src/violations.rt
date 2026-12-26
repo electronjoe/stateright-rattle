@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+//! Stateright-TL's violations guide and Graph::invariant_violations example.
+use stateright::{Model, temporal::*};
+
+pub fn run() {
+    lock();
+    tank();
+}
+
+struct Lock;
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Act { Acquire(usize), Release(usize), Barge(usize), Expire }
+type State = ([bool; 2], bool);
+
+impl Model for Lock {
+    type State = State;
+    type Action = Act;
+    fn init_states(&self) -> Vec<State> { vec![([false; 2], false)] }
+    fn actions(&self, s: &State, out: &mut Vec<Act>) {
+        for i in 0..2 {
+            if s.0[i] { out.push(Act::Release(i)); }
+            if !s.0[i] && !s.1 { out.push(Act::Acquire(i)); }
+            if !s.0[i] && s.0[1 - i] { out.push(Act::Barge(i)); }
+        }
+        if s.1 { out.push(Act::Expire); }
+    }
+    fn next_state(&self, s: &State, a: Act) -> Option<State> {
+        let mut n = *s;
+        match a {
+            Act::Acquire(i) => { n.0[i] = true; n.1 = true; }
+            Act::Release(i) => { n.0[i] = false; n.1 = false; }
+            Act::Barge(i) => n.0[i] = true,
+            Act::Expire => n.1 = false,
+        }
+        Some(n)
+    }
+}
+
+fn exclusive(s: &State) -> bool { s.0 != [true; 2] }
+fn kind(a: &Act) -> &'static str {
+    match a {
+        Act::Barge(_) => "barge",
+        Act::Acquire(_) => "acquire after expiry",
+        _ => panic!("unexpected cause of lost mutual exclusion"),
+    }
+}
+
+fn lock() {
+    let graph = Graph::explore(&Lock, Mode::Terminal, Limits::default()).unwrap();
+    assert!(matches!(graph.invariant(exclusive), Verdict::Violated(_)));
+    let all = graph.invariant_violations(exclusive, |_, action, _| kind(action.unwrap()));
+    assert_eq!(all.groups.len(), 2);
+    assert_eq!(all.coverage, Coverage::Complete);
+    for group in &all.groups {
+        assert!(group.seen > 0);
+        assert!(graph.replay(&group.trace));
+        assert!(!graph.display(&group.trace).unwrap().is_empty());
+    }
+
+    let property = Formula::state("exclusive", exclusive).always();
+    let found = graph.sample_violations(&property, &[], 2, |trace| {
+        let broke = graph.first_step(trace, |s, _, t| exclusive(s) && !exclusive(t));
+        broke.and_then(|(_, action, _)| action.map(kind))
+    });
+    assert_eq!(found.coverage, Coverage::AtLeast);
+    assert!(!found.groups.is_empty());
+    assert!(found.groups.iter().all(|g| g.key.is_some()));
+    let rule = Rule::first_break(exclusive, |_, action: Option<&Act>, _| action.map(kind));
+    let exhaustive = graph.all_violations(&property, &[], &rule, 100, 2);
+    assert_eq!(exhaustive.coverage, Coverage::Complete);
+    assert_eq!(exhaustive.groups.len(), 2);
+    for earlier in all.groups {
+        assert!(exhaustive.groups.iter().any(|g| g.key == Some(Some(earlier.key))));
+    }
+}
+
+struct Tank;
+impl Model for Tank {
+    type State = i8;
+    type Action = &'static str;
+    fn init_states(&self) -> Vec<i8> { vec![0] }
+    fn actions(&self, s: &i8, out: &mut Vec<Self::Action>) {
+        if (0..3).contains(s) { out.extend(["fill", "drain"]); }
+    }
+    fn next_state(&self, s: &i8, a: Self::Action) -> Option<i8> {
+        Some(if a == "fill" { *s + 1 } else { *s - 1 })
+    }
+}
+
+fn tank() {
+    let graph = Graph::explore(&Tank, Mode::Terminal, Limits::default()).unwrap();
+    let all = graph.invariant_violations(|s| (0..3).contains(s), |_, action, _| action.copied());
+    let keys: Vec<_> = all.groups.iter().map(|g| g.key.unwrap()).collect();
+    assert_eq!(keys, vec!["drain", "fill"]);
+    assert_eq!(all.coverage, Coverage::Complete);
+}

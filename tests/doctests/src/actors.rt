@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+//! Stateright-TL actor.rs and actor/spawn.rs.
+use sr_actors::{Actor, ActorModel, ActorModelAction, Id, Out, spawn};
+use sr_checker::{Check, Specification};
+use sr_json::{Value, parse};
+use stateright::Property;
+use std::borrow::Cow;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
+
+pub fn run() {
+    assert_eq!(Id::vec_from(0usize..3), vec![Id(0), Id(1), Id(2)]);
+    associated_types();
+    logical_clock();
+    // Like Rustdoc's no_run example, type-check without binding the two ports.
+    let _example = spawn_actors;
+}
+
+struct LogicalClockActor { bootstrap_to_id: Option<Id> }
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Timestamp(u32);
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct MsgWithTimestamp(u32);
+
+impl Actor for LogicalClockActor {
+    type Msg = MsgWithTimestamp;
+    type State = Timestamp;
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+    fn on_start(&self, _: Id, _: &Option<()>, out: &mut Out<Self>) -> Timestamp {
+        if let Some(id) = self.bootstrap_to_id {
+            out.send(id, MsgWithTimestamp(1));
+            Timestamp(1)
+        } else {
+            Timestamp(0)
+        }
+    }
+    fn on_msg(&self, _: Id, s: &mut Cow<Timestamp>, src: Id, msg: Self::Msg, out: &mut Out<Self>) {
+        if msg.0 > s.0 {
+            out.send(src, MsgWithTimestamp(msg.0 + 1));
+            *s.to_mut() = Timestamp(msg.0 + 1);
+        }
+    }
+}
+
+fn logical_clock() {
+    let model = ActorModel::new((), ())
+        .actor(LogicalClockActor { bootstrap_to_id: None })
+        .actor(LogicalClockActor { bootstrap_to_id: Some(Id(0)) });
+    let spec = Specification::<ActorModel<LogicalClockActor, (), ()>>::new(&[
+        Property::always("less than max", |_, s| s.actor_states.iter().all(|clock| clock.0 < 3)),
+    ]);
+    let report = model.check(&spec).unwrap();
+    report.assert_discovery("less than max", &[
+        ActorModelAction::Deliver { src: Id(1), dst: Id(0), msg: MsgWithTimestamp(1) },
+        ActorModelAction::Deliver { src: Id(0), dst: Id(1), msg: MsgWithTimestamp(2) },
+    ]);
+    let path = report.discovery("less than max").unwrap();
+    assert_eq!(path.last_state().actor_states, vec![Arc::new(Timestamp(2)), Arc::new(Timestamp(3))]);
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Msg { Msg1(u64), Msg2(char) }
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Timer { Event1, Event2 }
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct State { sequencer: u64 }
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Storage { sequencer: u64 }
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Random { Choice1, Choice2 }
+
+struct MyActor;
+impl Actor for MyActor {
+    type Msg = Msg;
+    type State = State;
+    type Storage = Storage;
+    type Timer = Timer;
+    type Random = Random;
+    fn on_start(&self, _: Id, saved: &Option<Storage>, _: &mut Out<Self>) -> State {
+        State { sequencer: saved.as_ref().map_or(0, |s| s.sequencer) }
+    }
+}
+
+fn associated_types() {
+    let mut out = Out::<MyActor>::new();
+    let saved = Some(Storage { sequencer: 7 });
+    assert_eq!(MyActor.on_start(Id(0), &saved, &mut out), State { sequencer: 7 });
+    assert_ne!(Timer::Event1, Timer::Event2);
+    assert!(Random::Choice1 < Random::Choice2);
+    for msg in [Msg::Msg1(42), Msg::Msg2('x')] {
+        let json = match msg {
+            Msg::Msg1(n) => Value::object(vec![("Msg1", Value::Uint(n))]),
+            Msg::Msg2(c) => Value::object(vec![("Msg2", Value::Text(c.to_string()))]),
+        };
+        let value = parse(&json.render()).unwrap();
+        let copy = if let Some(n) = value.get("Msg1") {
+            Msg::Msg1(n.as_u64().unwrap())
+        } else {
+            Msg::Msg2(value.get("Msg2").unwrap().as_str().unwrap().chars().next().unwrap())
+        };
+        assert_eq!(msg, copy);
+    }
+}
+
+struct Idle;
+impl Actor for Idle {
+    type Msg = ();
+    type State = ();
+    type Timer = ();
+    type Random = ();
+    type Storage = ();
+    fn on_start(&self, _: Id, _: &Option<()>, _: &mut Out<Self>) {}
+}
+
+fn spawn_actors() -> Result<(), String> {
+    let address = |port| Id::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let encode = |_: &()| Ok::<Vec<u8>, ()>(Vec::new());
+    let decode = |_: &[u8]| Ok::<(), ()>(());
+    spawn(encode, decode, encode, decode, vec![(address(3001), Idle), (address(3002), Idle)])
+}

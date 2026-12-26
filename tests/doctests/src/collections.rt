@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+//! Stateright-TL util.rs, util/densenatmap.rs and checker/representative.rs.
+use sr_actors::Id;
+use sr_checker::{Check, Representative, Rewrite, RewritePlan, Specification};
+use sr_util::{DenseNatMap, HashableHashSet};
+use stateright::Model;
+
+pub fn run() {
+    hashable_set();
+    typed_indices();
+    rewrite();
+}
+
+struct MyModel;
+impl Model for MyModel {
+    type State = HashableHashSet<u64>;
+    type Action = String;
+    fn init_states(&self) -> Vec<Self::State> { vec![HashableHashSet::new()] }
+    fn actions(&self, _: &Self::State, _: &mut Vec<String>) {}
+    fn next_state(&self, _: &Self::State, _: String) -> Option<Self::State> { None }
+}
+
+fn hashable_set() {
+    let report = MyModel.check(&Specification::new(&[])).unwrap();
+    assert_eq!(report.unique_state_count(), 1);
+}
+
+struct Metadata(u8);
+struct RawBytes(Vec<u8>);
+struct Vectors {
+    file_metadata: Vec<Metadata>,
+    file_contents: Vec<RawBytes>,
+    process_metadata: Vec<Metadata>,
+    process_memory: Vec<RawBytes>,
+}
+struct Tables {
+    file_metadata: DenseNatMap<FileId, Metadata>,
+    file_contents: DenseNatMap<FileId, RawBytes>,
+    process_metadata: DenseNatMap<ProcessId, Metadata>,
+    process_memory: DenseNatMap<ProcessId, RawBytes>,
+}
+struct FileId(usize);
+struct ProcessId(usize);
+impl From<usize> for FileId { fn from(n: usize) -> Self { FileId(n) } }
+impl From<usize> for ProcessId { fn from(n: usize) -> Self { ProcessId(n) } }
+impl From<FileId> for usize { fn from(i: FileId) -> Self { i.0 } }
+impl From<ProcessId> for usize { fn from(i: ProcessId) -> Self { i.0 } }
+
+fn typed_indices() {
+    let raw = Vectors {
+        file_metadata: vec![Metadata(1)], file_contents: vec![RawBytes(vec![2])],
+        process_metadata: vec![Metadata(3)], process_memory: vec![RawBytes(vec![4])],
+    };
+    let tables = Tables {
+        file_metadata: DenseNatMap::from(raw.file_metadata),
+        file_contents: DenseNatMap::from(raw.file_contents),
+        process_metadata: DenseNatMap::from(raw.process_metadata),
+        process_memory: DenseNatMap::from(raw.process_memory),
+    };
+    assert_eq!(tables.file_metadata[FileId(0)].0, 1);
+    assert_eq!(tables.file_contents[FileId(0)].0, vec![2]);
+    assert_eq!(tables.process_metadata[ProcessId(0)].0, 3);
+    assert_eq!(tables.process_memory[ProcessId(0)].0, vec![4]);
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct ProcessState { program_counter: usize, parent: Id }
+impl Rewrite<Id> for ProcessState {
+    fn rewrite<S>(&self, plan: &RewritePlan<Id, S>) -> Self {
+        Self {
+            program_counter: self.program_counter.rewrite(plan),
+            parent: self.parent.rewrite(plan),
+        }
+    }
+}
+struct SystemState {
+    process_states: DenseNatMap<Id, ProcessState>,
+    time_slice_sequence: Vec<Id>,
+}
+impl Representative for SystemState {
+    fn representative(&self) -> Self {
+        let plan = RewritePlan::from(&self.process_states);
+        Self {
+            process_states: self.process_states.rewrite(&plan),
+            time_slice_sequence: self.time_slice_sequence.rewrite(&plan),
+        }
+    }
+}
+
+fn rewrite() {
+    let state = SystemState {
+        process_states: DenseNatMap::from(vec![
+            ProcessState { program_counter: 2, parent: Id(1) },
+            ProcessState { program_counter: 1, parent: Id(1) },
+        ]),
+        time_slice_sequence: vec![Id(0), Id(1), Id(1)],
+    }.representative();
+    assert_eq!(state.time_slice_sequence, vec![Id(1), Id(0), Id(0)]);
+    assert_eq!(state.process_states[Id(0)].program_counter, 1);
+    assert_eq!(state.process_states[Id(1)].parent, Id(0));
+}

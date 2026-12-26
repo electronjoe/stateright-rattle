@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+//! Stateright-TL util.rs. An ordinary hash set cannot be a fingerprinted state.
+use sr_checker::{Check, Specification};
+use stateright::Model;
+use std::collections::HashSet;
+
+struct MyModel;
+
+impl Model for MyModel {
+    type State = HashSet<u64>;
+    type Action = String;
+
+    fn init_states(&self) -> Vec<Self::State> { vec![HashSet::new()] }
+    fn actions(&self, _: &Self::State, _: &mut Vec<String>) {}
+    fn next_state(&self, _: &Self::State, _: String) -> Option<Self::State> { None }
+}
+
+fn main() {
+    MyModel.check(&Specification::new(&[])).unwrap();
+}

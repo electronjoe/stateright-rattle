@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+//! Stateright-TL temporal guides and public API examples.
+use sr_json::parse;
+use stateright::{Model, Property, temporal::*};
+
+pub fn run() {
+    delivery();
+    ctl();
+    backends();
+    ctl_star();
+    fair_ctl_star();
+    counter();
+    tickets();
+}
+
+struct Retry;
+impl Model for Retry {
+    type State = bool;
+    type Action = bool;
+    fn init_states(&self) -> Vec<bool> { vec![false] }
+    fn actions(&self, done: &bool, out: &mut Vec<bool>) {
+        if !*done { out.extend([false, true]); }
+    }
+    fn next_state(&self, _: &bool, a: bool) -> Option<bool> { Some(a) }
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::eventually("delivered", |_, s| *s)]
+    }
+}
+
+fn delivery() {
+    let graph = Graph::explore(&Retry, Mode::Terminal, Limits::default()).unwrap();
+    let results = graph.properties();
+    let Verdict::Violated(t) = &results[0].1 else { panic!() };
+    assert!(graph.replay(t));
+    assert!(!graph.display(t).unwrap().is_empty());
+    let delivery = Fairness::weak("delivery", |_, a: &bool, _| *a);
+    let goal = Formula::state("done", |s: &bool| *s).eventually();
+    assert_eq!(graph.check(&goal, &[delivery]), Verdict::Verified);
+}
+
+fn ctl() {
+    let graph = Graph::explore(&Retry, Mode::Terminal, Limits::default()).unwrap();
+    let healthy = Ctl::state("healthy", |s: &bool| *s);
+    assert_eq!(graph.check_ctl(&healthy.clone().ef().ag()), Verdict::Verified);
+    assert!(matches!(graph.check_ctl(&healthy.clone().af()), Verdict::Violated(_)));
+    assert_eq!(graph.ctl_labels(&healthy.eg()).unwrap(), vec![false, true]);
+}
+
+fn backends() {
+    let graph = Graph::explore(&Retry, Mode::Tlc, Limits::default()).unwrap();
+    let fairness = [Fairness::weak("delivery", |_, a: &bool, _| *a)];
+    let done = Formula::state("done", |s: &bool| *s);
+    let property = done.clone().eventually();
+    assert_eq!(graph.check(&property, &fairness), Verdict::Verified);
+    // Run the optional no_run example when launched through tools/lasso.py.
+    let backend = if std::env::var("SR_LASSO_PORT").is_ok() {
+        assert!(graph.check_with_backend(&property, &fairness, Backend::Lasso).is_verified());
+        assert!(graph.check_with_backend(&property, &fairness, Backend::Both).is_verified());
+        Backend::Both
+    } else {
+        Backend::Rattle
+    };
+    let mut session = graph.assuming(&fairness).with_backend(backend, LassoOptions::default()).replaying();
+    for (i, p) in [property, done.clone().always().eventually(), done.always()].iter().enumerate() {
+        let report = session.check(p);
+        if i < 2 {
+            assert!(report.is_verified());
+        } else {
+            let trace = report.trace().unwrap();
+            assert!(graph.replay(trace));
+            assert!(!graph.display(trace).unwrap().is_empty());
+        }
+    }
+}
+
+struct Checkpoints;
+impl Model for Checkpoints {
+    type State = u8;
+    type Action = u8;
+    fn init_states(&self) -> Vec<u8> { vec![1] }
+    fn actions(&self, s: &u8, out: &mut Vec<u8>) {
+        if *s < 3 { out.extend([3 - *s, 3]); }
+    }
+    fn next_state(&self, _: &u8, a: u8) -> Option<u8> { Some(a) }
+}
+
+fn checked(graph: &Graph<'_, Checkpoints>) -> Result<bool, Reason> {
+    let f = Ctl::state("healthy", |s: &u8| *s == 1).ef();
+    let bytes = graph.ctl_certificate(&f)?.to_json().render();
+    let problem = graph.ctl_problem(&f)?;
+    let evidence = CtlCertificate::from_json(&parse(&bytes).unwrap())?;
+    problem.satisfies(&evidence)
+}
+
+fn audit(graph: &Graph<'_, Checkpoints>, fs: &[Fairness<u8, u8>]) -> Result<Verdict, Reason> {
+    let exit = CtlStar::state("exit", |s: &u8| *s == 3);
+    let f = exit.eventually().exists().always().forall();
+    let cert = graph.ctl_star_certificate(&f, fs)?;
+    assert_eq!(cert.labels, graph.fair_ctl_star_labels(&f, fs)?);
+    let bytes = cert.to_json().render();
+    let copy = CtlStarCertificate::from_json(&parse(&bytes).unwrap())?;
+    graph.validate_ctl_star(&f, fs, copy)
+}
+
+fn ctl_star() {
+    let graph = Graph::explore(&Checkpoints, Mode::Terminal, Limits::default()).unwrap();
+    let a = CtlStar::state("checkpoint A", |s: &u8| *s == 1);
+    let b = CtlStar::state("checkpoint B", |s: &u8| *s == 2);
+    let exit = CtlStar::state("exit", |s: &u8| *s == 3);
+    let path = a.eventually().always().and(b.eventually().always()).and(exit.eventually().exists().always());
+    assert_eq!(graph.check_ctl_star(&path.exists()), Verdict::Verified);
+    assert_eq!(checked(&graph), Ok(true));
+    assert_eq!(audit(&graph, &[]), Ok(Verdict::Verified));
+    let fairness = Fairness::weak("exit", |_, action: &u8, _| *action == 3);
+    assert_eq!(audit(&graph, &[fairness]), Ok(Verdict::Verified));
+}
+
+struct Proposers;
+impl Model for Proposers {
+    type State = bool;
+    type Action = u8;
+    fn init_states(&self) -> Vec<bool> { vec![false] }
+    fn actions(&self, _: &bool, out: &mut Vec<u8>) { out.extend([0, 1]); }
+    fn next_state(&self, s: &bool, a: u8) -> Option<bool> { Some(*s || a == 1) }
+}
+
+fn fair_ctl_star() {
+    let graph = Graph::explore(&Proposers, Mode::Terminal, Limits::default()).unwrap();
+    let progress = CtlStar::state("decided", |s: &bool| *s).eventually().always();
+    let attainable = progress.forall().eventually().exists().always().forall();
+    let scheduling = [0, 1].map(|i| Fairness::weak("proposer", move |_, a: &u8, _| *a == i));
+    assert_eq!(graph.check_fair_ctl_star(&attainable, &scheduling), Verdict::Verified);
+}
+
+struct Counter;
+impl Model for Counter {
+    type State = u64;
+    type Action = ();
+    fn init_states(&self) -> Vec<u64> { vec![0] }
+    fn actions(&self, _: &u64, out: &mut Vec<()>) { out.push(()); }
+    fn next_state(&self, s: &u64, _: ()) -> Option<u64> { Some(*s + 1) }
+}
+
+fn counter() {
+    let limits = || Limits { states: Some(1000), ..Limits::default() };
+    assert!(Graph::explore(&Counter, Mode::Terminal, limits()).is_err());
+    let part = Partial::explore(&Counter, Mode::Terminal, limits()).unwrap();
+    assert!(matches!(part.invariant(|s| *s < 500), Verdict::Violated(_)));
+    assert_eq!(part.invariant(|s| *s < 5000), Verdict::Inconclusive(Reason::States));
+}
+
+struct Tickets;
+impl Model for Tickets {
+    type State = (u64, bool);
+    type Action = &'static str;
+    fn init_states(&self) -> Vec<Self::State> { vec![(0, false)] }
+    fn actions(&self, _: &Self::State, out: &mut Vec<Self::Action>) { out.extend(["next", "wait"]); }
+    fn next_state(&self, s: &Self::State, a: Self::Action) -> Option<Self::State> {
+        Some(if a == "next" { (s.0 + 1, false) } else { (s.0, true) })
+    }
+}
+
+fn tickets() {
+    let limits = Limits { states: Some(10000), ..Limits::default() };
+    let part = Partial::explore(&Tickets, Mode::Terminal, limits).unwrap();
+    let Verdict::Violated(trace) = part.invariant(|s| s.0 != 1000) else { panic!() };
+    assert!(part.replay(&trace));
+    let goal = Formula::state("ten", |s: &(u64, bool)| s.0 >= 10).eventually();
+    assert!(matches!(part.check(&goal, &[]), Verdict::Violated(_)));
+    assert_eq!(part.invariant(|s| s.0 != 1_000_000), Verdict::Inconclusive(Reason::States));
+}

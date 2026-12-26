@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+//! Stateright-TL explorer.rs and lib.rs. Type-check the blocking launchers,
+//! then exercise each configuration through the same in-process views.
+use crate::Unit;
+use sr_checker::{Check, explorer};
+use stateright::{Model, Property};
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum Word { Fizz, Buzz, FizzBuzz }
+struct FizzBuzz { max: usize }
+impl Model for FizzBuzz {
+    type State = Vec<(usize, Option<Word>)>;
+    type Action = Option<Word>;
+    fn init_states(&self) -> Vec<Self::State> { vec![Vec::new()] }
+    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
+        out.push(if s.len() % 15 == 0 {
+            Some(Word::FizzBuzz)
+        } else if s.len() % 5 == 0 {
+            Some(Word::Buzz)
+        } else if s.len() % 3 == 0 {
+            Some(Word::Fizz)
+        } else {
+            None
+        });
+    }
+    fn next_state(&self, s: &Self::State, a: Self::Action) -> Option<Self::State> {
+        let mut next = s.clone();
+        next.push((s.len(), a));
+        Some(next)
+    }
+    fn within_boundary(&self, s: &Self::State) -> bool { s.len() <= self.max }
+}
+
+fn ready() -> Property<Unit> { Property::sometimes("ready", |_, _| true) }
+
+pub fn run() {
+    let url = "127.0.0.1:3000";
+    let _serve = || FizzBuzz { max: 30 }.explore(url);
+    let _explore = || Unit.explore(url);
+    let _serve_spec = || explorer::serve_with_spec(url, &Unit, &[ready()]);
+    let _serve_check = || explorer::serve_with_check(url, || Unit.checker().parallel().spawn_dfs());
+
+    let game = FizzBuzz { max: 30 };
+    let view = explorer::View::browse(&game, &[]);
+    for (n, word) in [(0, "Some(FizzBuzz)"), (1, "None"), (3, "Some(Fizz)"), (5, "Some(Buzz)") ] {
+        let choices = view.states(&"/0".repeat(n + 1)).unwrap();
+        assert_eq!(choices.as_list().unwrap()[0].get("action").unwrap().as_str(), Some(word));
+    }
+    // The shared builder accepts symmetry, but selecting BFS must disable it.
+    let report = game.checker().symmetry_fn(|_| panic!("BFS used symmetry")).spawn_bfs().join();
+    assert_eq!(report.unique_state_count(), 31);
+    let plain = explorer::View::browse(&Unit, &[]);
+    assert!(plain.status().get("check").is_none());
+    let properties = [ready()];
+    let spec = explorer::View::browse(&Unit, &properties);
+    assert!(spec.states("").unwrap().render().contains("ready"));
+    let dfs = Unit.checker().threads(2).spawn_dfs().join();
+    assert!(explorer::View::checking(&dfs).status().get("check").is_some());
+}

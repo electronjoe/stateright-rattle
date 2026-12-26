@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+//! Stateright-TL checker.rs. A selected breadth-first checker has no symmetry method.
+use sr_checker::BfsChecker;
+use stateright::Model;
+
+struct Unit;
+
+impl Model for Unit {
+    type State = ();
+    type Action = ();
+
+    fn init_states(&self) -> Vec<()> { vec![()] }
+    fn actions(&self, _: &(), _: &mut Vec<()>) {}
+    fn next_state(&self, _: &(), _: ()) -> Option<()> { None }
+}
+
+fn main() {
+    BfsChecker::<Unit>::default().symmetry_fn(|s| *s);
+}

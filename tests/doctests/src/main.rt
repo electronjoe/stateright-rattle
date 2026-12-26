@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+//! Runnable ports of Stateright-TL's Rustdoc examples. History and map insertion
+//! are in the existing history and util suites. See ../compile_fail.py for the
+//! two examples that must not type-check.
+mod actors;
+mod collections;
+mod explorer;
+mod temporal;
+mod violations;
+
+use sr_checker::{Check, DfsChecker, Path, PathRecorder, Report, Specification, StateRecorder, Verdict};
+use sr_checker::report::WriteReporter;
+use stateright::{Fairness, Model, Property};
+use std::ops::ControlFlow;
+
+fn main() {
+    puzzle();
+    specification();
+    visitors();
+    reports();
+    actors::run();
+    collections::run();
+    explorer::run();
+    temporal::run();
+    violations::run();
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Slide { Down, Up, Right, Left }
+
+struct Puzzle([u8; 9]);
+impl Model for Puzzle {
+    type State = [u8; 9];
+    type Action = Slide;
+    fn init_states(&self) -> Vec<Self::State> { vec![self.0] }
+    fn actions(&self, _: &Self::State, out: &mut Vec<Slide>) {
+        out.extend([Slide::Down, Slide::Up, Slide::Right, Slide::Left]);
+    }
+    fn next_state(&self, board: &Self::State, slide: Slide) -> Option<Self::State> {
+        let i = board.iter().position(|x| *x == 0)?;
+        let j = match slide {
+            Slide::Down if i >= 3 => i - 3,
+            Slide::Up if i < 6 => i + 3,
+            Slide::Right if i % 3 > 0 => i - 1,
+            Slide::Left if i % 3 < 2 => i + 1,
+            _ => return None,
+        };
+        let mut next = *board;
+        next.swap(i, j);
+        Some(next)
+    }
+}
+
+fn puzzle() {
+    let model = Puzzle([1, 4, 2, 3, 5, 8, 6, 7, 0]);
+    let spec = Specification::<Puzzle>::new(&[
+        Property::always("one empty square", |_, s| s.iter().filter(|x| **x == 0).count() == 1),
+        Property::sometimes("solved", |_, s| *s == [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ]);
+    let report = model.check(&spec).unwrap();
+    report.assert_properties();
+    report.assert_discovery("solved", &[Slide::Down, Slide::Right, Slide::Down, Slide::Right]);
+    assert_eq!(report.unique_state_count(), 181440);
+}
+
+struct Client(usize);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct State { waiting: Vec<usize>, owner: Option<usize> }
+#[derive(Clone, Debug, PartialEq)]
+enum Action { Acquire(usize), Release(usize) }
+impl Model for Client {
+    type State = State;
+    type Action = Action;
+    fn init_states(&self) -> Vec<State> {
+        vec![State { waiting: vec![self.0], owner: Some(0) }]
+    }
+    fn actions(&self, s: &State, out: &mut Vec<Action>) {
+        if let Some(owner) = s.owner {
+            out.push(Action::Release(owner));
+            out.push(Action::Acquire(owner));
+        } else {
+            out.push(Action::Acquire(self.0));
+        }
+    }
+    fn next_state(&self, s: &State, a: Action) -> Option<State> {
+        let mut n = s.clone();
+        match a {
+            Action::Acquire(i) => {
+                n.owner = Some(i);
+                n.waiting.retain(|j| *j != i);
+            }
+            Action::Release(_) => n.owner = None,
+        }
+        Some(n)
+    }
+}
+
+fn specification() {
+    let unrestricted = Specification::<Client>::new(&[
+        Property::leads_to("progress", |m, s| s.waiting.contains(&m.0), |m, s| s.owner == Some(m.0)),
+    ]);
+    let fair = unrestricted.clone().assuming(&[Fairness::weak(|_, a| matches!(a, Action::Release(_)))]);
+    let run = |spec| Client(3).check(spec).unwrap();
+    assert_eq!(run(&unrestricted).verdict("progress"), Ok(Verdict::Violated));
+    assert_eq!(run(&fair).verdict("progress"), Ok(Verdict::Satisfied));
+}
+
+struct Unit;
+impl Model for Unit {
+    type State = ();
+    type Action = ();
+    fn init_states(&self) -> Vec<()> { vec![()] }
+    fn actions(&self, _: &(), _: &mut Vec<()>) {}
+    fn next_state(&self, _: &(), _: ()) -> Option<()> { None }
+}
+
+fn visitors() {
+    let spec = Specification::new(&[]);
+    DfsChecker::default().visitor(|p: Path<(), ()>| println!("{:?}", p.last_state()))
+        .check(&Unit, &spec).unwrap();
+    let (recorder, states) = StateRecorder::new_with_accessor();
+    DfsChecker::default().visitor(recorder).check(&Unit, &spec).unwrap();
+    assert_eq!(states(), vec![()]);
+    let (recorder, paths) = PathRecorder::new_with_accessor();
+    DfsChecker::default().visitor(recorder).check(&Unit, &spec).unwrap();
+    let expected = Path::from_actions(&Unit, (), &[]).unwrap();
+    assert_eq!(paths().len(), 1);
+    assert!(paths().contains(&expected));
+}
+
+fn reports() {
+    let spec = Specification::<Unit>::new(&[Property::sometimes("goal", |_, _| true)]);
+    let report = Unit.check(&spec).unwrap();
+    assert_eq!(report.verdict("goal"), Ok(Verdict::Satisfied));
+    report.assert_properties();
+    let dfs = DfsChecker::parallel();
+    dfs.check_with_reporter(&Unit, &Specification::new(&[]), &mut WriteReporter::stdout()).unwrap();
+    let report = dfs.check_with_reporter(&Unit, &spec, &mut |p: &Report<'_, Unit>| {
+        if p.discoveries().is_empty() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    }).unwrap();
+    assert_eq!(report.state_count(), 1);
+    report.assert_properties();
+}
