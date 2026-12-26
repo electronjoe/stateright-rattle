@@ -119,12 +119,12 @@ all 8,000 additional cases. The kernel confirmed all 78,524 decisive verdicts. T
 
 ### Comparing declared contracts
 
-`tools/proof_inventory.py ae1dd8c` and `tools/proof_inventory.py` read the baseline
-and HEAD directly from Git. Each named or unnamed `ensures` clause counts once,
+`tools/proof_inventory.py ae1dd8c` and `tools/proof_inventory.py 62372cc` read the
+baseline and the proof coverage update directly from Git. Each named or unnamed `ensures` clause counts once,
 including clauses on private helpers. Public clauses form a subset. They express
 postconditions on the functions a caller can use.
 
-| Kernel | Baseline clauses | Now | Baseline public clauses | Now public |
+| Kernel | Baseline clauses | At `62372cc` | Baseline public clauses | Public at `62372cc` |
 |---|---:|---:|---:|---:|
 | Graph | 33 | 46 | 15 | 30 |
 | Word | 27 | 30 | 5 | 8 |
@@ -138,6 +138,11 @@ kernel lines per clause**. Using all production `.rt` lines (22,988 to 24,473) g
 196.48 to 169.95 lines per kernel clause. Both counts include blanks and comments.
 Production excludes `tests/`, `examples/` and `integration/`. The inventory reports
 AnTT lines separately.
+
+The [performance changes](benchmarks.md) brought the production count to 25,151
+lines, or 174.66 lines per kernel clause. They left the kernel, its 144 clauses
+and its 11.67 lines per clause unchanged. The search optimizations are outside
+the proof boundary.
 
 One clause can require several proofs or follow immediately from the code.
 Use these counts to inspect changes in scope. Evaluate the strength of each claim

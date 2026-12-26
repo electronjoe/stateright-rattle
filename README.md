@@ -98,6 +98,11 @@ tools/prove.sh                               # Machine-check the proofs, see doc
 
 ## Speed and memory
 
+Across [16 serial workloads](docs/benchmarks.md), the sum of median wall times
+fell **34.7%** from 18.086 to 11.808 seconds compared with Rattle commit
+`62372cc`. Peak RSS fell **14.4%** from 627.5 to 537.0 MiB. Each build ran five
+times per workload on one CPU. Individual results vary by workload.
+
 The following historical measurements used Stateright-TL v0.4, 4 CPUs and 15 GB of memory.
 
 | Model | Distinct states | Rust | This port | Rust memory | Port's memory |
